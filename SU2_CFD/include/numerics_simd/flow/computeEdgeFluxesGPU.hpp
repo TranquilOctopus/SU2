@@ -91,9 +91,9 @@ struct EdgeFluxTiming {
  *        (built once), the colours, and the staging buffers of the data that is not (yet) on the device.
  * \details The kernel is launched once per colour, so that each point is updated by one edge at a time: no atomics,
  *          and the order in which the edges add to a point is that of the colours, the same as the CPU loop (which
- *          also adds colour by colour), so the sums are the same for the same fluxes. Roe (+MUSCL) and JST, 2D and 3D,
- *          with and without the compressible viscous terms of an ideal gas are implemented, the other schemes of
- *          ef::FluxScheme return false. Not thread safe, one thread drives the object.
+ *          also adds colour by colour), so the sums are the same for the same fluxes. Roe (+MUSCL), MSW (+MUSCL), JST,
+ *          JST_KE, JST_MAT and LAX, 2D and 3D, with and without the compressible viscous terms of an ideal gas are
+ *          implemented (every scheme of ef::FluxScheme); a scheme that is not one of them returns false. Not thread safe, one thread drives the object.
  */
 class CEdgeFluxDevice {
  public:

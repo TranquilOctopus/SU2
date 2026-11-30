@@ -176,6 +176,16 @@ class CFlowStateDevice {
    */
   void ComputeSensorAndLaplacian(const double* solution, const double* primitives);
 
+  /*!
+   * \brief Pressure sensor of the domain points and its halo exchange: the one of JST, JST_KE and JST_MAT
+   *        (SetCentered_Dissipation_Sensor_impl), or, with msw, the one of the MSW scheme (largest relative pressure
+   *        difference to a neighbor).
+   */
+  void ComputeSensor(const double* primitives, bool msw);
+
+  /*! \brief Undivided Laplacian (CEulerSolver::SetUndivided_Laplacian) of the domain points and its halo exchange. */
+  void ComputeLaplacian(const double* solution, const double* primitives);
+
   const double* Lambda() const;     /*!< \brief Spectral radius of the points (JST). */
   const double* Sensor() const;     /*!< \brief Pressure sensor of the points (JST). */
   const double* Laplacian() const;  /*!< \brief Undivided Laplacian of the points (JST), nVar columns. */
@@ -212,6 +222,18 @@ class CFlowStateDevice {
    *        increment), and halo exchange of the new solution.
    */
   void UpdateSolution(double* solution, const double* solutionOld, const double* increment);
+
+  /*!
+   * \brief Update of the explicit schemes (CFVMFlowSolverBase::Explicit_Iteration_impl without preconditioner, on the
+   *        finest grid, where the truncation error of the multigrid is zero): for the domain points the solution is
+   *        the old one minus alpha * dt / Vol * residual (CVariable::AddSolution), then the halo exchange of the
+   *        solution. Also the norms of the residual, as the CPU accumulates them in the same loop.
+   * \param[in,out] solution - Device solution, nPoint x nVar.
+   * \param[in] solutionOld - Device old solution (the strong boundary conditions have been applied to it).
+   * \param[in] residual - Device residual, with the contributions of the boundary conditions.
+   * \param[in] alpha - Coefficient of the Runge-Kutta stage (1 for the explicit Euler scheme).
+   */
+  ResidualNorms ExplicitUpdate(double* solution, const double* solutionOld, const double* residual, double alpha);
 
   /*! \brief Rows of the old solution of the projected points, to the host and back (the symmetry planes and Euler
    *         walls read and modify them). */

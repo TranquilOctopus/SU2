@@ -627,6 +627,9 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
 
     Space_Integration(geometry_fine, solver_container_fine, numerics_fine, config, iMesh, NO_RK_ITER, RunTime_EqSystem);
 
+    /*--- The restriction reads the residual of the fine grid on the host (CUDA_OFFLOAD= FLUXES). ---*/
+    solver_fine->SyncHostResidual();
+
     /*--- LinSysRes = R(u_N) here, before tau is added by SetResidual_Term. ---*/
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
       lastPreSmoothRMS[iMesh][1] = ComputeLinSysResRMS(solver_fine);

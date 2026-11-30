@@ -26,6 +26,8 @@
 
 #pragma once
 
+#include <numeric>
+
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 #include "../gradients/computeGradientsGreenGaussGPU.hpp"
@@ -79,6 +81,15 @@ class CFVMFlowSolverBase : public CSolver {
   /*!< \brief CUDA_OFFLOAD= (FLUXES): host staging of the residual of the edges, downloaded from the device (the
    * evaluation of the residual for the multigrid restriction, the only one that the host reads everywhere). */
   std::vector<double> edgeResidualHost;
+
+  /*!< \brief CUDA_OFFLOAD= (FLUXES), explicit evaluation of the residual: the device holds the residual of the edges
+   * and the host only the rows of the boundary points. True until the explicit update consumes the residual or
+   * SyncHostResidual completes the one of the host. */
+  bool edgeResidualPending = false;
+
+  /*!< \brief CUDA_OFFLOAD= (FLUXES): one flag per point, the rows of the residual that the host boundary
+   * conditions own (the rest of the host residual is zero until SyncHostResidual). */
+  std::vector<uint8_t> hostResidualRow;
 
   /*!< \brief CUDA_OFFLOAD= (FLUXES): kernels, staging and boundary rows of the flow state that lives on the device,
    * created by the first preprocessing of the finest grid. */
@@ -362,7 +373,7 @@ class CFVMFlowSolverBase : public CSolver {
    *                instead of the ones of the variables.
    * \param[out] timing - Optional, kernel timings.
    * \return False, without doing anything, if the numerics, the scheme or the state of the device are not supported
-   *         (not the finest grid, no device matrix, quantized matrix, real gas, UQ, schemes other than Roe and JST).
+   *         (not the finest grid, no device matrix for the implicit scheme, quantized matrix, real gas, UQ).
    */
   bool EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config, ef_device::ClearMode clear,
                               int8_t* counters = nullptr, ef_device::EdgeFluxTiming* timing = nullptr,
@@ -413,6 +424,15 @@ class CFVMFlowSolverBase : public CSolver {
    */
   void DeviceCommonPreprocessing(CGeometry* geometry, CSolver** solvers, CConfig* config, bool output);
 
+  /*!
+   * \brief The update of the explicit schemes (explicit Euler, multi-stage Runge-Kutta) on the device: the host
+   *        results at the boundary points (residual rows, old solution of the points where the strong boundary
+   *        conditions change it) are joined, then the solution is the old one minus alpha * dt / Vol * residual, with
+   *        the halo exchange and the residual norms (including the reduction over the ranks), as
+   *        Explicit_Iteration_impl does. Nothing else is moved between the host and the device.
+   */
+  void DeviceExplicitIteration(CGeometry* geometry, CConfig* config, unsigned short iRKStep, ENUM_TIME_INT scheme);
+
   /*! \brief Local time step of the finest grid on the device, with the reductions over the ranks of the CPU. */
   void DeviceSetTimeStep(CConfig* config);
 
@@ -436,6 +456,7 @@ class CFVMFlowSolverBase : public CSolver {
   void Set_OldSolution() override;
   void SyncHostFlowState(const CConfig* config) override;
   void SyncHostSolution() override;
+  void SyncHostResidual() override;
   void SolutionModifiedOnHost() override;
 
   /*!
@@ -1104,6 +1125,17 @@ class CFVMFlowSolverBase : public CSolver {
    */
   template<ENUM_TIME_INT IntegrationType>
   FORCEINLINE void Explicit_Iteration(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iRKStep) {
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+    /*--- CUDA_OFFLOAD= (FLUXES): the flow state of the finest grid is on the device, so is the update (the
+     *    classical RK4 scheme is rejected by the configuration). ---*/
+    if constexpr (IntegrationType != CLASSICAL_RK4_EXPLICIT) {
+      if (UseDeviceState(config) && !config->GetContinuous_Adjoint()) {
+        DeviceExplicitIteration(geometry, config, iRKStep, IntegrationType);
+        return;
+      }
+    }
+#endif
+
     struct Identity {
       FORCEINLINE void compute(const CConfig*, unsigned long) {}
       FORCEINLINE su2double apply(unsigned short iVar, const su2double* res, const su2double* resTrunc) {

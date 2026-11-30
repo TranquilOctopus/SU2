@@ -572,6 +572,44 @@ void CheckKernelAll() {
   p.dynamicGrid = true;
   CheckKernel<nDim, ef::JSTFlux<nDim>, ViscousTerms<nDim>, false>("JST viscous dynamic grid", ef::FluxScheme::JST, true,
                                                                   p);
+
+  /*--- The other schemes of the SIMD numerics: JST_KE, JST_MAT, LAX (centered) and MSW (upwind, with the sensor). ---*/
+  p = BaseParams();
+  CheckKernel<nDim, ef::JSTkeFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST_KE", ef::FluxScheme::JST_KE, false, p);
+  CheckKernel<nDim, ef::JSTkeFlux<nDim>, ViscousTerms<nDim>, false>("JST_KE viscous", ef::FluxScheme::JST_KE, true, p);
+  CheckKernel<nDim, ef::JSTkeFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST_KE explicit", ef::FluxScheme::JST_KE,
+                                                                          false, p, false);
+  CheckKernel<nDim, ef::JSTmatFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST_MAT", ef::FluxScheme::JST_MAT, false, p);
+  CheckKernel<nDim, ef::JSTmatFlux<nDim>, ViscousTerms<nDim>, false>("JST_MAT viscous", ef::FluxScheme::JST_MAT, true,
+                                                                     p);
+  CheckKernel<nDim, ef::JSTmatFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST_MAT explicit", ef::FluxScheme::JST_MAT,
+                                                                           false, p, false);
+  CheckKernel<nDim, ef::LaxFlux<nDim>, ef::NoViscousTerms<nDim>, false>("LAX", ef::FluxScheme::LAX, false, p);
+  CheckKernel<nDim, ef::LaxFlux<nDim>, ViscousTerms<nDim>, false>("LAX viscous", ef::FluxScheme::LAX, true, p);
+  CheckKernel<nDim, ef::LaxFlux<nDim>, ef::NoViscousTerms<nDim>, false>("LAX explicit", ef::FluxScheme::LAX, false, p,
+                                                                        false);
+  p.dynamicGrid = true;
+  CheckKernel<nDim, ef::JSTmatFlux<nDim>, ViscousTerms<nDim>, false>("JST_MAT viscous dynamic grid",
+                                                                     ef::FluxScheme::JST_MAT, true, p);
+
+  p = BaseParams();
+  p.muscl = false;
+  CheckKernel<nDim, ef::MSWFlux<nDim>, ef::NoViscousTerms<nDim>, true>("MSW", ef::FluxScheme::MSW, false, p);
+  CheckKernel<nDim, ef::MSWFlux<nDim>, ViscousTerms<nDim>, true>("MSW viscous", ef::FluxScheme::MSW, true, p);
+  CheckKernel<nDim, ef::MSWFlux<nDim>, ef::NoViscousTerms<nDim>, true>("MSW explicit", ef::FluxScheme::MSW, false, p,
+                                                                       false);
+  for (auto limiter : {LIMITER::VENKATAKRISHNAN, LIMITER::VAN_ALBADA_EDGE, LIMITER::NONE}) {
+    p.muscl = true;
+    p.umusclKappa = 0.25;
+    p.limiterType = limiter;
+    CheckKernel<nDim, ef::MSWFlux<nDim>, ef::NoViscousTerms<nDim>, true>("MSW MUSCL", ef::FluxScheme::MSW, false, p, true,
+                                                                         0.9);
+    CheckKernel<nDim, ef::MSWFlux<nDim>, ViscousTerms<nDim>, true>("MSW MUSCL viscous", ef::FluxScheme::MSW, true, p,
+                                                                   true, 0.9);
+  }
+  p.dynamicGrid = true;
+  CheckKernel<nDim, ef::MSWFlux<nDim>, ef::NoViscousTerms<nDim>, true>("MSW MUSCL dynamic grid", ef::FluxScheme::MSW,
+                                                                       false, p);
 }
 
 /*--- (2) ---*/
@@ -682,6 +720,18 @@ void CheckAssemblyAll() {
   p = BaseParams();
   CheckAssembly<nDim, ef::JSTFlux<nDim>, ViscousTerms<nDim>, false>("JST viscous", ef::FluxScheme::JST, true, p, false);
   CheckAssembly<nDim, ef::JSTFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST", ef::FluxScheme::JST, false, p, true);
+  CheckAssembly<nDim, ef::JSTkeFlux<nDim>, ViscousTerms<nDim>, false>("JST_KE viscous", ef::FluxScheme::JST_KE, true, p,
+                                                                      false);
+  CheckAssembly<nDim, ef::JSTmatFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST_MAT", ef::FluxScheme::JST_MAT, false,
+                                                                             p, true);
+  CheckAssembly<nDim, ef::LaxFlux<nDim>, ViscousTerms<nDim>, false>("LAX viscous", ef::FluxScheme::LAX, true, p, false);
+  p.muscl = true;
+  p.umusclKappa = 0.25;
+  p.limiterType = LIMITER::VENKATAKRISHNAN;
+  CheckAssembly<nDim, ef::MSWFlux<nDim>, ViscousTerms<nDim>, true>("MSW MUSCL viscous", ef::FluxScheme::MSW, true, p,
+                                                                   false);
+  CheckAssembly<nDim, ef::MSWFlux<nDim>, ef::NoViscousTerms<nDim>, true>("MSW MUSCL", ef::FluxScheme::MSW, false, p,
+                                                                         true);
 }
 
 }  // namespace
@@ -699,9 +749,19 @@ TEST_CASE("Edge kernel of the flow on the GPU, assembly with colors, 2D", "[CUDA
 TEST_CASE("Edge kernel of the flow on the GPU, assembly with colors, 3D", "[CUDA]") { CheckAssemblyAll<3>(); }
 
 TEST_CASE("Edge kernel of the flow on the GPU, schemes without a kernel", "[CUDA]") {
-  auto setup = MakeSetup(2, ef::FluxScheme::MSW, false, BaseParams());
+  auto setup = MakeSetup(2, ef::FluxScheme::ROE, false, BaseParams());
+  for (auto scheme : {ef::FluxScheme::ROE, ef::FluxScheme::MSW, ef::FluxScheme::JST, ef::FluxScheme::JST_KE,
+                      ef::FluxScheme::JST_MAT, ef::FluxScheme::LAX}) {
+    setup.scheme = scheme;
+    CHECK(ef_device::CEdgeFluxDevice::HasKernel(setup));
+  }
+  /*--- A scheme of the host that the device does not know, and a dimension that it does not have. ---*/
+  setup.scheme = static_cast<ef::FluxScheme>(99);
   CHECK_FALSE(ef_device::CEdgeFluxDevice::HasKernel(setup));
   setup.scheme = ef::FluxScheme::ROE;
+  setup.nDim = 1;
+  CHECK_FALSE(ef_device::CEdgeFluxDevice::HasKernel(setup));
+  setup.nDim = 2;
   CHECK(ef_device::CEdgeFluxDevice::HasKernel(setup));
   setup.supported = false; /*--- e.g. the viscous terms of a real gas. ---*/
   CHECK_FALSE(ef_device::CEdgeFluxDevice::HasKernel(setup));

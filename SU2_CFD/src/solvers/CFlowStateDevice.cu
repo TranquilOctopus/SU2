@@ -398,6 +398,26 @@ __global__ void JstSensorKernel(GeomRef g, size_t nPointDomain, const double* pr
   sensor[i] = fabs(diff) / sum;
 }
 
+/*--- Sensor of the MSW scheme (SetCentered_Dissipation_Sensor_impl with msw): the largest relative pressure
+ *    difference to a neighbor (the CPU divides by the constant 1 that it keeps in place of the sum). ---*/
+template <int nDim>
+__global__ void MswSensorKernel(GeomRef g, size_t nPointDomain, const double* primitives, const uint8_t* physBoundary,
+                                double* sensor) {
+  constexpr int nPrim = nDim + 9;
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nPointDomain) return;
+  const bool boundaryI = physBoundary[i] != 0;
+  const double pi = primitives[i * nPrim + nDim + 1];
+  double largest = 0.0;
+  for (auto k = g.nbrOuter[i]; k < g.nbrOuter[i + 1]; ++k) {
+    const size_t j = g.nbrIdx[k];
+    if (boundaryI && !physBoundary[j]) continue;
+    const double pj = primitives[j * nPrim + nDim + 1];
+    largest = fmax(largest, fabs(pj - pi) / fmin(pj, pi));
+  }
+  sensor[i] = fabs(largest) / 1.0;
+}
+
 template <int nDim>
 __global__ void JstLaplacianKernel(GeomRef g, size_t nPointDomain, const double* solution, const double* primitives,
                                    const uint8_t* physBoundary, double* laplacian) {
@@ -545,6 +565,53 @@ __global__ void UpdateKernel(size_t nPointDomain, double allowableRatio, double*
   for (int v = 0; v < nVar; ++v) u[v] = uo[v] + relax * du[v];
 }
 
+/*--- Update of the explicit schemes (CFVMFlowSolverBase::Explicit_Iteration_impl, identity preconditioner, no
+ *    truncation error on the finest grid): the new solution is the old one minus alpha * dt / Vol * residual
+ *    (CVariable::AddSolution), and the norms of the residual of the domain points. ---*/
+template <int nDim>
+__global__ void ExplicitUpdateKernel(GeomRef g, size_t nPointDomain, const double* deltaTime, double alpha,
+                                     double* solution, const double* solutionOld, const double* residual,
+                                     double* partialSum, double* partialMax, unsigned long* partialIdx) {
+  constexpr int nVar = nDim + 2;
+  __shared__ double sSum[nVar][REDUCE_BLOCK];
+  __shared__ double sMax[nVar][REDUCE_BLOCK];
+  __shared__ unsigned long sIdx[nVar][REDUCE_BLOCK];
+
+  double sum[nVar], mx[nVar];
+  unsigned long idx[nVar];
+  for (int v = 0; v < nVar; ++v) {
+    sum[v] = 0.0;
+    mx[v] = 0.0;
+    idx[v] = NO_POINT;
+  }
+
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < nPointDomain;
+       i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const double vol = g.volume[i] + g.periodicVolume[i];
+    const double delta = deltaTime[i] / vol;
+    const double* r = residual + i * nVar;
+    const double* uo = solutionOld + i * nVar;
+    double* u = solution + i * nVar;
+    for (int v = 0; v < nVar; ++v) {
+      const double res = r[v];
+      u[v] = uo[v] + (-res * delta * alpha);
+      const double a = fabs(res);
+      sum[v] += a * a;
+      if (a > mx[v]) {
+        mx[v] = a;
+        idx[v] = i;
+      }
+    }
+  }
+
+  for (int v = 0; v < nVar; ++v) {
+    sSum[v][threadIdx.x] = sum[v];
+    sMax[v][threadIdx.x] = mx[v];
+    sIdx[v][threadIdx.x] = idx[v];
+  }
+  ReduceNorms<nVar>(sSum, sMax, sIdx, partialSum, partialMax, partialIdx);
+}
+
 __global__ void GatherRowsKernel(const double* src, size_t nCol, const unsigned long* idx, size_t nRows, double* pack) {
   const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k >= nRows * nCol) return;
@@ -638,6 +705,36 @@ struct CFlowStateDevice::Impl {
   }
 
   void Exchange(double* data, size_t pitch, size_t width) { geometry.GetHalo().Exchange(data, pitch, width); }
+
+  /*--- Final reduction of the per block partial results of the norms kernels, in a fixed order. ---*/
+  ResidualNorms FinishNorms() {
+    const size_t n = REDUCE_GRID * nVar;
+    std::vector<double> sum(n), mx(n);
+    std::vector<unsigned long> idx(n);
+    gpuErrChk(cudaMemcpy(sum.data(), partialA.get(), n * sizeof(double), cudaMemcpyDeviceToHost));
+    gpuErrChk(cudaMemcpy(mx.data(), partialB.get(), n * sizeof(double), cudaMemcpyDeviceToHost));
+    gpuErrChk(cudaMemcpy(idx.data(), partialIdx.get(), n * sizeof(unsigned long), cudaMemcpyDeviceToHost));
+    counters.scalarsDown += n * (2 * sizeof(double) + sizeof(unsigned long));
+
+    ResidualNorms norms;
+    norms.sumSquares.assign(nVar, 0.0);
+    norms.maximum.assign(nVar, 0.0);
+    norms.point.assign(nVar, 0);
+    for (size_t v = 0; v < nVar; ++v) {
+      unsigned long best = NO_POINT;
+      for (int b = 0; b < REDUCE_GRID; ++b) {
+        const size_t k = b * nVar + v;
+        norms.sumSquares[v] += sum[k];
+        if (mx[k] > norms.maximum[v] || (mx[k] == norms.maximum[v] && idx[k] < best && idx[k] != NO_POINT)) {
+          norms.maximum[v] = mx[k];
+          best = idx[k];
+        }
+      }
+      /*--- Like the CPU, the first point if the residual is zero everywhere. ---*/
+      norms.point[v] = (best == NO_POINT) ? 0 : best;
+    }
+    return norms;
+  }
 };
 
 CFlowStateDevice::CFlowStateDevice(const CGeometryDevice& geometry, const Setup& setup,
@@ -811,25 +908,51 @@ void CFlowStateDevice::ComputeSpectralRadius(const double* primitives) {
   s.Exchange(s.lambda.get(), 1, 1);
 }
 
-void CFlowStateDevice::ComputeSensorAndLaplacian(const double* solution, const double* primitives) {
+void CFlowStateDevice::ComputeSensor(const double* primitives, bool msw) {
   auto& s = *impl;
   const GeomRef g = s.Geom();
   if (s.nPointDomain > 0) {
     if (s.nDim == 2) {
-      JstSensorKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, s.physBoundary.get(),
-                                                                 s.sensor.get());
+      if (msw) {
+        MswSensorKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, s.physBoundary.get(),
+                                                                   s.sensor.get());
+      } else {
+        JstSensorKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, s.physBoundary.get(),
+                                                                   s.sensor.get());
+      }
+    } else {
+      if (msw) {
+        MswSensorKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, s.physBoundary.get(),
+                                                                   s.sensor.get());
+      } else {
+        JstSensorKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, s.physBoundary.get(),
+                                                                   s.sensor.get());
+      }
+    }
+    gpuErrChk(cudaGetLastError());
+  }
+  s.Exchange(s.sensor.get(), 1, 1);
+}
+
+void CFlowStateDevice::ComputeLaplacian(const double* solution, const double* primitives) {
+  auto& s = *impl;
+  const GeomRef g = s.Geom();
+  if (s.nPointDomain > 0) {
+    if (s.nDim == 2) {
       JstLaplacianKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, solution, primitives,
                                                                     s.physBoundary.get(), s.laplacian.get());
     } else {
-      JstSensorKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, s.physBoundary.get(),
-                                                                 s.sensor.get());
       JstLaplacianKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, solution, primitives,
                                                                     s.physBoundary.get(), s.laplacian.get());
     }
     gpuErrChk(cudaGetLastError());
   }
-  s.Exchange(s.sensor.get(), 1, 1);
   s.Exchange(s.laplacian.get(), s.nVar, s.nVar);
+}
+
+void CFlowStateDevice::ComputeSensorAndLaplacian(const double* solution, const double* primitives) {
+  ComputeSensor(primitives, false);
+  ComputeLaplacian(solution, primitives);
 }
 
 namespace {
@@ -910,31 +1033,25 @@ ResidualNorms CFlowStateDevice::PrepareImplicitSystem(double* diagonal, double* 
   }
   gpuErrChk(cudaGetLastError());
 
-  const size_t n = REDUCE_GRID * s.nVar;
-  std::vector<double> sum(n), mx(n);
-  std::vector<unsigned long> idx(n);
-  gpuErrChk(cudaMemcpy(sum.data(), s.partialA.get(), n * sizeof(double), cudaMemcpyDeviceToHost));
-  gpuErrChk(cudaMemcpy(mx.data(), s.partialB.get(), n * sizeof(double), cudaMemcpyDeviceToHost));
-  gpuErrChk(cudaMemcpy(idx.data(), s.partialIdx.get(), n * sizeof(unsigned long), cudaMemcpyDeviceToHost));
-  s.counters.scalarsDown += n * (2 * sizeof(double) + sizeof(unsigned long));
+  return s.FinishNorms();
+}
 
-  ResidualNorms norms;
-  norms.sumSquares.assign(s.nVar, 0.0);
-  norms.maximum.assign(s.nVar, 0.0);
-  norms.point.assign(s.nVar, 0);
-  for (size_t v = 0; v < s.nVar; ++v) {
-    unsigned long best = NO_POINT;
-    for (int b = 0; b < REDUCE_GRID; ++b) {
-      const size_t k = b * s.nVar + v;
-      norms.sumSquares[v] += sum[k];
-      if (mx[k] > norms.maximum[v] || (mx[k] == norms.maximum[v] && idx[k] < best && idx[k] != NO_POINT)) {
-        norms.maximum[v] = mx[k];
-        best = idx[k];
-      }
-    }
-    /*--- Like the CPU, the first point if the residual is zero everywhere. ---*/
-    norms.point[v] = (best == NO_POINT) ? 0 : best;
+ResidualNorms CFlowStateDevice::ExplicitUpdate(double* solution, const double* solutionOld, const double* residual,
+                                               double alpha) {
+  auto& s = *impl;
+  const GeomRef g = s.Geom();
+  if (s.nDim == 2) {
+    ExplicitUpdateKernel<2><<<REDUCE_GRID, REDUCE_BLOCK>>>(g, s.nPointDomain, s.deltaTime.get(), alpha, solution,
+                                                           solutionOld, residual, s.partialA.get(), s.partialB.get(),
+                                                           s.partialIdx.get());
+  } else {
+    ExplicitUpdateKernel<3><<<REDUCE_GRID, REDUCE_BLOCK>>>(g, s.nPointDomain, s.deltaTime.get(), alpha, solution,
+                                                           solutionOld, residual, s.partialA.get(), s.partialB.get(),
+                                                           s.partialIdx.get());
   }
+  gpuErrChk(cudaGetLastError());
+  auto norms = s.FinishNorms();
+  s.Exchange(solution, s.nVar, s.nVar);
   return norms;
 }
 

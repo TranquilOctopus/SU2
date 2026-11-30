@@ -164,8 +164,11 @@ struct FieldUse {
       numNeighbors, outlierAndCounter;
 };
 
+bool IsUpwindScheme(ef::FluxScheme scheme) { return scheme == ef::FluxScheme::ROE || scheme == ef::FluxScheme::MSW; }
+
 FieldUse FieldsRead(const ef::EdgeKernelSetup& setup) {
-  const bool upwind = (setup.scheme == ef::FluxScheme::ROE);
+  const auto scheme = setup.scheme;
+  const bool upwind = IsUpwindScheme(scheme);
   const auto& p = setup.params;
   FieldUse use{};
   use.reconstruction = upwind && p.muscl;
@@ -175,10 +178,13 @@ FieldUse FieldsRead(const ef::EdgeKernelSetup& setup) {
   use.viscousGradient = setup.viscous;
   use.wallShear = setup.viscous && p.wallFun;
   use.gridVelocity = p.dynamicGrid;
-  use.roeDissipation = upwind && p.roeLowDiss != NO_ROELOWDISS;
-  use.sensor = use.roeDissipation || !upwind;
-  use.lambda = !upwind;
-  use.laplacian = !upwind;
+  use.roeDissipation = scheme == ef::FluxScheme::ROE && p.roeLowDiss != NO_ROELOWDISS;
+  /*--- The pressure sensor: MSW (switch to SW), JST, JST_KE and JST_MAT. The spectral radius: JST, JST_KE and LAX
+   *    (JST_MAT scales its dissipation with the eigenvalues of the edge). The Laplacian: JST and JST_MAT. ---*/
+  use.sensor = use.roeDissipation || scheme == ef::FluxScheme::MSW || scheme == ef::FluxScheme::JST ||
+               scheme == ef::FluxScheme::JST_KE || scheme == ef::FluxScheme::JST_MAT;
+  use.lambda = scheme == ef::FluxScheme::JST || scheme == ef::FluxScheme::JST_KE || scheme == ef::FluxScheme::LAX;
+  use.laplacian = scheme == ef::FluxScheme::JST || scheme == ef::FluxScheme::JST_MAT;
   use.numNeighbors = !upwind;
   return use;
 }
@@ -247,24 +253,38 @@ void LaunchColors(const KernelArgs& args, const uint32_t* colorEdges, const std:
   gpuErrChk(cudaGetLastError());
 }
 
+/*--- With or without the viscous terms. ---*/
+template <size_t nDim, class Flux, bool Upwind>
+void LaunchScheme(const ef::EdgeKernelSetup& setup, const KernelArgs& args, const uint32_t* colorEdges,
+                  const std::vector<size_t>& colorBegin, std::vector<cudaEvent_t>* events) {
+  if (setup.viscous) {
+    LaunchColors<nDim, Flux, ViscousTerms<nDim>, Upwind>(args, colorEdges, colorBegin, events);
+  } else {
+    LaunchColors<nDim, Flux, ef::NoViscousTerms<nDim>, Upwind>(args, colorEdges, colorBegin, events);
+  }
+}
+
 template <size_t nDim>
 void Dispatch(const ef::EdgeKernelSetup& setup, const KernelArgs& args, const uint32_t* colorEdges,
               const std::vector<size_t>& colorBegin, std::vector<cudaEvent_t>* events) {
-  using NoTerms = ef::NoViscousTerms<nDim>;
   switch (setup.scheme) {
     case ef::FluxScheme::ROE:
-      if (setup.viscous) {
-        LaunchColors<nDim, ef::RoeFlux<nDim>, ViscousTerms<nDim>, true>(args, colorEdges, colorBegin, events);
-      } else {
-        LaunchColors<nDim, ef::RoeFlux<nDim>, NoTerms, true>(args, colorEdges, colorBegin, events);
-      }
+      LaunchScheme<nDim, ef::RoeFlux<nDim>, true>(setup, args, colorEdges, colorBegin, events);
+      break;
+    case ef::FluxScheme::MSW:
+      LaunchScheme<nDim, ef::MSWFlux<nDim>, true>(setup, args, colorEdges, colorBegin, events);
       break;
     case ef::FluxScheme::JST:
-      if (setup.viscous) {
-        LaunchColors<nDim, ef::JSTFlux<nDim>, ViscousTerms<nDim>, false>(args, colorEdges, colorBegin, events);
-      } else {
-        LaunchColors<nDim, ef::JSTFlux<nDim>, NoTerms, false>(args, colorEdges, colorBegin, events);
-      }
+      LaunchScheme<nDim, ef::JSTFlux<nDim>, false>(setup, args, colorEdges, colorBegin, events);
+      break;
+    case ef::FluxScheme::JST_KE:
+      LaunchScheme<nDim, ef::JSTkeFlux<nDim>, false>(setup, args, colorEdges, colorBegin, events);
+      break;
+    case ef::FluxScheme::JST_MAT:
+      LaunchScheme<nDim, ef::JSTmatFlux<nDim>, false>(setup, args, colorEdges, colorBegin, events);
+      break;
+    case ef::FluxScheme::LAX:
+      LaunchScheme<nDim, ef::LaxFlux<nDim>, false>(setup, args, colorEdges, colorBegin, events);
       break;
     default:
       break;
@@ -376,7 +396,16 @@ void DeviceToHost(void* host, const void* device, size_t bytes) {
 
 bool CEdgeFluxDevice::HasKernel(const ef::EdgeKernelSetup& setup) {
   if (!setup.supported || (setup.nDim != 2 && setup.nDim != 3) || setup.params.uq) return false;
-  return setup.scheme == ef::FluxScheme::ROE || setup.scheme == ef::FluxScheme::JST;
+  switch (setup.scheme) {
+    case ef::FluxScheme::ROE:
+    case ef::FluxScheme::MSW:
+    case ef::FluxScheme::JST:
+    case ef::FluxScheme::JST_KE:
+    case ef::FluxScheme::JST_MAT:
+    case ef::FluxScheme::LAX:
+      return true;
+  }
+  return false;
 }
 
 bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, double umusclRamp,

@@ -6019,9 +6019,10 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     } else if (Kind_Solver != MAIN_SOLVER::EULER && Kind_Solver != MAIN_SOLVER::NAVIER_STOKES &&
                Kind_Solver != MAIN_SOLVER::RANS) {
       reason = "only the compressible Euler, Navier-Stokes and RANS solvers are supported (SOLVER).";
-    } else if (Kind_TimeIntScheme_Flow != EULER_IMPLICIT) {
-      reason = "it needs TIME_DISCRE_FLOW= EULER_IMPLICIT (the explicit time integration is not implemented on the "
-               "GPU yet).";
+    } else if (Kind_TimeIntScheme_Flow != EULER_IMPLICIT && Kind_TimeIntScheme_Flow != EULER_EXPLICIT &&
+               Kind_TimeIntScheme_Flow != RUNGE_KUTTA_EXPLICIT) {
+      reason = "it needs TIME_DISCRE_FLOW= EULER_IMPLICIT, EULER_EXPLICIT or RUNGE-KUTTA_EXPLICIT (the classical RK4 "
+               "scheme is not implemented on the GPU).";
     } else if (TimeMarching != TIME_MARCHING::STEADY) {
       reason = "it needs a steady problem (TIME_MARCHING= NO), the dual time stepping terms are not joined with the "
                "device matrix yet.";
@@ -6031,9 +6032,12 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       reason = "only an ideal gas is supported (FLUID_MODEL= STANDARD_AIR or IDEAL_GAS).";
     } else if (Low_Mach_Corr) {
       reason = "LOW_MACH_CORR= YES is not supported (the CPU does not use the vectorized edge loop with it).";
-    } else if (!((upwind && Kind_Upwind_Flow == UPWIND::ROE) || (centered && Kind_Centered_Flow == CENTERED::JST))) {
-      reason = "only the ROE and JST convective schemes (CONV_NUM_METHOD_FLOW) have a GPU kernel so far.";
-    } else if (upwind && Kind_RoeLowDiss != NO_ROELOWDISS) {
+    } else if (!((upwind && (Kind_Upwind_Flow == UPWIND::ROE || Kind_Upwind_Flow == UPWIND::MSW)) ||
+                 (centered && (Kind_Centered_Flow == CENTERED::JST || Kind_Centered_Flow == CENTERED::JST_KE ||
+                               Kind_Centered_Flow == CENTERED::JST_MAT || Kind_Centered_Flow == CENTERED::LAX)))) {
+      reason = "only the ROE, MSW, JST, JST_KE, JST_MAT and LAX convective schemes (CONV_NUM_METHOD_FLOW) have a GPU "
+               "kernel.";
+    } else if (upwind && Kind_Upwind_Flow == UPWIND::ROE && Kind_RoeLowDiss != NO_ROELOWDISS) {
       reason = "the low dissipation Roe schemes (ROE_LOW_DISSIPATION) are not supported.";
     } else if (Axisymmetric || Rotating_Frame || Body_Force || GravityForce || VorticityConfinement || Radiation ||
                Wind_Gust) {
@@ -6041,10 +6045,11 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                "confinement, radiation, wind gust).";
     } else if (Wall_Functions) {
       reason = "wall functions are not supported.";
-    } else if (Kind_Linear_Solver == PASTIX_LDLT || Kind_Linear_Solver == PASTIX_LU) {
+    } else if (Kind_TimeIntScheme_Flow == EULER_IMPLICIT &&
+               (Kind_Linear_Solver == PASTIX_LDLT || Kind_Linear_Solver == PASTIX_LU)) {
       reason = "the PaStiX solvers read the Jacobian on the host (LINEAR_SOLVER).";
-    } else if (Kind_Linear_Solver_Prec != IDENTITY && Kind_Linear_Solver_Prec != JACOBI &&
-               Kind_Linear_Solver_Prec != LU_SGS && Kind_Linear_Solver_Prec != ILU) {
+    } else if (Kind_TimeIntScheme_Flow == EULER_IMPLICIT && Kind_Linear_Solver_Prec != IDENTITY &&
+               Kind_Linear_Solver_Prec != JACOBI && Kind_Linear_Solver_Prec != LU_SGS && Kind_Linear_Solver_Prec != ILU) {
       reason = "the preconditioner reads the Jacobian on the host or needs quantized storage, only IDENTITY, "
                "JACOBI, LU_SGS and ILU can be used (LINEAR_SOLVER_PREC).";
     } else if (nMarker_PerBound > 0 || nMarker_NearFieldBound > 0 || nMarker_Fluid_InterfaceBound > 0 ||

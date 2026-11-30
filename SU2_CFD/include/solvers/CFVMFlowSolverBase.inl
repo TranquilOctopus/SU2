@@ -2014,9 +2014,17 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
 #ifdef HAVE_OMP
     for (const auto& color : EdgeColoring) colors.push_back({color.indices, color.size});
 #endif
+    /*--- The explicit schemes have no matrix, and the kernel does not read the map of its L blocks. ---*/
+    std::vector<uint32_t> noMatrixMap;
+    const uint32_t* edgeToLower = Jacobian.EdgeToLowerMap();
+    if (edgeToLower == nullptr) {
+      noMatrixMap.resize(geometry->GetnEdge());
+      std::iota(noMatrixMap.begin(), noMatrixMap.end(), 0u);
+      edgeToLower = noMatrixMap.data();
+    }
     edgeFluxDevice.reset(new ef_device::CEdgeFluxDevice(geometry->GetnPoint(), geometry->GetnEdge(),
                                                         geometry->edges->GetNodePtr(0), geometry->edges->GetNodePtr(1),
-                                                        Jacobian.EdgeToLowerMap(), colors));
+                                                        edgeToLower, colors));
     if (rank == MASTER_NODE) {
       std::cout << "CUDA edge kernel of the flow: " << edgeFluxDevice->NumColors() << " colors"
                 << (edgeFluxDevice->ColoringRebuilt() ? " (rebuilt, the coloring of the host was not usable)." : ".")
@@ -2050,7 +2058,7 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
       deviceView.primitives = {ptr, hostView.primitives.ld};
       hostView.primitives = {};
     }
-    const bool upwind = (setup.scheme == ef::FluxScheme::ROE);
+    const bool upwind = (setup.scheme == ef::FluxScheme::ROE || setup.scheme == ef::FluxScheme::MSW);
     const bool pointLimiter = setup.params.limiterType != LIMITER::NONE && setup.params.limiterType != LIMITER::VAN_ALBADA_EDGE;
     if (!(upwind && setup.params.muscl)) hostView.gradRecon = {};
     if (!(upwind && setup.params.muscl && pointLimiter)) hostView.limiter = {};
@@ -2227,7 +2235,11 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
 
   flowState.reset(new flow_gpu::CFlowStateDevice(geomDevice, setup, physicalBoundary, stateRows, residualRows, walls,
                                                  projected));
-  Jacobian.SetBoundaryJoin(projected, deleted, added);
+  /*--- The explicit schemes have no matrix. ---*/
+  if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) Jacobian.SetBoundaryJoin(projected, deleted, added);
+
+  hostResidualRow.assign(nPoint, 0);
+  for (const auto iPoint : residualRows) hostResidualRow[iPoint] = 1;
 
   if (rank == MASTER_NODE) {
     std::cout << "CUDA_OFFLOAD: the flow state of the finest grid lives on the GPU (solution, primitives, time step, "
@@ -2251,6 +2263,10 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
   SU2_ZONE_SCOPED
   const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
   const bool center = (config->GetKind_ConvNumScheme_Flow() == SPACE_CENTERED);
+  const auto kindCentered = config->GetKind_Centered_Flow();
+  const bool jstFamily = center && (kindCentered == CENTERED::JST || kindCentered == CENTERED::JST_KE ||
+                                    kindCentered == CENTERED::JST_MAT);
+  const bool msw = !center && (config->GetKind_Upwind_Flow() == UPWIND::MSW);
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     InitDeviceState(geometry, config, solvers);
@@ -2283,10 +2299,15 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
       config->SetNonphysical_Points(ErrorCounter);
     }
 
-    /*--- Artificial dissipation of the JST scheme. ---*/
-    if (center && !output) {
-      flowState->ComputeSpectralRadius(d.primitives.DeviceRead());
-      flowState->ComputeSensorAndLaplacian(d.solution.DeviceRead(), d.primitives.DeviceRead());
+    /*--- The data that the numerics of the scheme read besides the primitives (CommonPreprocessing): the spectral
+     *    radius of the centered schemes (not JST_MAT, which scales with the eigenvalues of the edge), the pressure
+     *    sensor of the JST family and of MSW (a different one), and the undivided Laplacian of JST and JST_MAT. ---*/
+    if (!output) {
+      if (center && kindCentered != CENTERED::JST_MAT) flowState->ComputeSpectralRadius(d.primitives.DeviceRead());
+      if (jstFamily || msw) flowState->ComputeSensor(d.primitives.DeviceRead(), msw);
+      if (jstFamily && kindCentered != CENTERED::JST_KE) {
+        flowState->ComputeLaplacian(d.solution.DeviceRead(), d.primitives.DeviceRead());
+      }
     }
 
     /*--- The preprocessing of the output (the end of the iteration, and the initialization of the drivers) prepares
@@ -2359,7 +2380,6 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
   AD::StartNoSharedReading();
 
   const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
-  const size_t nVarLoc = nVar;
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     InitDeviceState(geometry, config, nullptr);
@@ -2392,20 +2412,14 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
       Jacobian.RecordRowDeletes(true);
       edgeAssembledOnDevice = true;
     } else {
-      /*--- Evaluation of the residual for the multigrid restriction: the host reads all of it. ---*/
-      edgeResidualHost.resize(nPoint * nVarLoc);
-      ef_device::DeviceToHost(edgeResidualHost.data(), LinSysRes.GetDevicePointer(),
-                              edgeResidualHost.size() * sizeof(double));
-      edgeResidualBytesDown += edgeResidualHost.size() * sizeof(double);
+      /*--- Explicit evaluation (a stage of the explicit schemes, or the residual of the multigrid restriction): the
+       *    residual stays on the device, the host gets the rows that its boundary conditions modify. Whoever needs
+       *    the rest on the host (the multigrid restriction) asks for it, see SyncHostResidual. ---*/
+      flowState->DownloadResidualRows(LinSysRes.GetDevicePointer(), &LinSysRes[0]);
+      edgeResidualPending = true;
     }
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
-
-  if (!implicit) {
-    SU2_OMP_FOR_STAT(omp_chunk_size)
-    for (unsigned long i = 0; i < nPoint * nVarLoc; ++i) LinSysRes[i] += edgeResidualHost[i];
-    END_SU2_OMP_FOR
-  }
 
   /*--- Edges with a non-physical reconstruction, counted on the device. ---*/
   if (omp_get_thread_num() == 0) counterLocal = edgeNonPhysicalCount;
@@ -2460,6 +2474,68 @@ void CFVMFlowSolverBase<V, R>::DeviceUpdateSolution() {
     flowState->UpdateSolution(d.solution.DeviceWrite(), d.solutionOld.DeviceRead(), LinSysSol.GetDevicePointer());
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::SyncHostResidual() {
+  if (!flowState || !edgeResidualPending) return;
+
+  /*--- The residual of the edges of all the points (the host holds the rows of the boundary points with the
+   *    contribution of the boundary conditions, and zero elsewhere). ---*/
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    edgeResidualHost.resize(nPoint * nVar);
+    ef_device::DeviceToHost(edgeResidualHost.data(), LinSysRes.GetDevicePointer(),
+                            edgeResidualHost.size() * sizeof(double));
+    edgeResidualBytesDown += edgeResidualHost.size() * sizeof(double);
+    edgeResidualPending = false;
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+
+  SU2_OMP_FOR_STAT(omp_chunk_size)
+  for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
+    if (hostResidualRow[iPoint]) continue;
+    for (unsigned short iVar = 0; iVar < nVar; ++iVar) LinSysRes(iPoint, iVar) += edgeResidualHost[iPoint * nVar + iVar];
+  }
+  END_SU2_OMP_FOR
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::DeviceExplicitIteration(CGeometry* geometry, CConfig* config, unsigned short iRKStep,
+                                                       ENUM_TIME_INT scheme) {
+  SU2_ZONE_SCOPED
+
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    if (!edgeResidualPending) {
+      SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): the residual was not evaluated on the device in this stage.",
+                     CURRENT_FUNCTION);
+    }
+    auto& d = *deviceData;
+
+    /*--- What the host did at the boundary points: the rows of the residual, and the old solution that the strong
+     *    boundary conditions modify. ---*/
+    flowState->UploadResidualRows(&LinSysRes[0], LinSysRes.GetDevicePointer());
+    flowState->UploadOldRows(nodes->GetSolution_OldMatrix().data(), d.solutionOld.DeviceData());
+    flowState->SetWallMomentumOldToZero(d.solutionOld.DeviceData());
+
+    const double alpha = (scheme == RUNGE_KUTTA_EXPLICIT) ? SU2_TYPE::GetValue(config->Get_Alpha_RKStep(iRKStep)) : 1.0;
+    deviceNorms = flowState->ExplicitUpdate(d.solution.DeviceWrite(), d.solutionOld.DeviceRead(),
+                                            LinSysRes.GetDevicePointer(), alpha);
+    edgeResidualPending = false;
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+
+  /*--- The residual norms of the stage, as ResidualReductions_FromAllThreads does with the ones of the threads. ---*/
+  SetResToZero();
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    for (unsigned short iVar = 0; iVar < nVar; ++iVar) {
+      Residual_RMS[iVar] += deviceNorms.sumSquares[iVar];
+      const auto iPoint = deviceNorms.point[iVar];
+      AddRes_Max(iVar, deviceNorms.maximum[iVar], geometry->nodes->GetGlobalIndex(iPoint),
+                 geometry->nodes->GetCoord(iPoint));
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  SetResidual_RMS(geometry, config);
 }
 
 template <class V, ENUM_REGIME R>

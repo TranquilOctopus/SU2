@@ -649,6 +649,12 @@ public:
   virtual void SyncHostSolution() {}
 
   /*!
+   * \brief Completes the residual on the host after an explicit evaluation (the multigrid restriction reads all of it),
+   *        see SyncHostFlowState. The solvers whose residual is complete on the host do nothing.
+   */
+  virtual void SyncHostResidual() {}
+
+  /*!
    * \brief Declares that the host wrote the solution (multigrid prolongation), the device copy is stale.
    */
   virtual void SolutionModifiedOnHost() {}

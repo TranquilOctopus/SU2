@@ -76,8 +76,9 @@ struct Dev {
 
 double RelDiff(double a, double b) { return std::fabs(a - b) / std::max({std::fabs(a), std::fabs(b), 1e-300}); }
 
-std::string MakeConfig(unsigned nDim, const char* viscosity) {
+std::string MakeConfig(unsigned nDim, const char* viscosity, const char* scheme = nullptr) {
   std::string c = "SOLVER= NAVIER_STOKES\nINIT_OPTION= TD_CONDITIONS\nMACH_NUMBER= 0.5\n";
+  if (scheme != nullptr) c += std::string("CONV_NUM_METHOD_FLOW= ") + scheme + "\nMUSCL_FLOW= NO\n";
   c += std::string("VISCOSITY_MODEL= ") + viscosity + "\n";
   c += "REF_ORIGIN_MOMENT_X=0.0\nREF_ORIGIN_MOMENT_Y=0.0\nREF_ORIGIN_MOMENT_Z=0.0\n";
   if (nDim == 3) {
@@ -277,6 +278,130 @@ void RunStateComparison(unsigned nDim, const char* viscosity, unsigned seed) {
   CHECK(worstUpdate <= kTolerance);
   CHECK(nRelaxed > 0);
   CHECK(nZeroed > 0);
+
+  /*--- Update of the explicit schemes (the explicit Euler scheme is the stage with alpha = 1) and the norms of the
+   *    residual of the stage: u = u_old - alpha * dt / Vol * R, with the time step computed above (zero at some
+   *    points, where the solution does not change). ---*/
+  for (const double alpha : {1.0, 0.6667}) {
+    std::vector<double> stageRes(nPoint * nVar);
+    for (auto& x : stageRes) x = (uni(gen) - 0.5) * std::pow(10.0, 3.0 * uni(gen));
+    stageRes[planted * nVar + 2] = -1e9;  // a clear maximum
+    Dev<double> dSolE(solution0), dOldE(solutionOld), dResE(stageRes);
+    const auto stageNorms = state.ExplicitUpdate(dSolE.ptr, dOldE.ptr, dResE.ptr, alpha);
+    const auto stageSol = dSolE.Down();
+    CHECK(dResE.Down() == stageRes);  // the residual is not modified
+
+    double worstStage = 0.0;
+    std::vector<double> sumE(nVar, 0.0), maxE(nVar, 0.0);
+    std::vector<size_t> pointE(nVar, 0);
+    for (size_t i = 0; i < nPointDomain; ++i) {
+      const double delta = dt[i] / (geometry.nodes->GetVolume(i) + geometry.nodes->GetPeriodicVolume(i));
+      for (size_t v = 0; v < nVar; ++v) {
+        const double r = stageRes[i * nVar + v];
+        worstStage = std::max(worstStage, RelDiff(stageSol[i * nVar + v], solutionOld[i * nVar + v] - r * delta * alpha));
+        const double a = std::fabs(r);
+        sumE[v] += a * a;
+        if (a > maxE[v]) {
+          maxE[v] = a;
+          pointE[v] = i;
+        }
+      }
+      if (dt[i] == 0.0) {
+        for (size_t v = 0; v < nVar; ++v) CHECK(stageSol[i * nVar + v] == solutionOld[i * nVar + v]);
+      }
+    }
+    INFO("explicit update, alpha " << alpha << ": " << worstStage);
+    CHECK(worstStage <= kTolerance);
+    for (size_t v = 0; v < nVar; ++v) {
+      CHECK(RelDiff(stageNorms.sumSquares[v], sumE[v]) <= 1e-13);
+      CHECK(stageNorms.maximum[v] == maxE[v]);
+      CHECK(stageNorms.point[v] == pointE[v]);
+    }
+    CHECK(stageNorms.point[2] == planted);
+  }
+}
+
+/*--- The data that the numerics of the centered schemes and of MSW read besides the primitives: the spectral radius,
+ *    the pressure sensor (the one of MSW is another) and the undivided Laplacian, against the host code of the
+ *    preprocessing. ---*/
+void RunDissipationData(unsigned nDim, const char* scheme, bool lambda, bool sensor, bool laplacian, unsigned seed) {
+  UnitQuadTestCase testCase;
+  testCase.config_options = MakeConfig(nDim, "SUTHERLAND", scheme);
+  testCase.InitConfig();
+  testCase.InitGeometry();
+  testCase.InitSolver();
+  auto& geometry = *testCase.geometry;
+  auto& config = *testCase.config;
+  auto* solver = static_cast<CNSSolver*>(testCase.solver[FLOW_SOL]);
+  auto* nodes = solver->GetNodes();
+  const bool msw = (config.GetKind_Upwind_Flow() == UPWIND::MSW);
+
+  const size_t nPoint = geometry.GetnPoint(), nPointDomain = geometry.GetnPointDomain();
+  const size_t nVar = nDim + 2, nPrim = nDim + 9;
+  std::mt19937 gen(seed);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  for (size_t iPoint = 0; iPoint < nPoint; ++iPoint) {
+    const double rho = 0.8 + 0.4 * uni(gen);
+    double ke = 0.0;
+    for (size_t d = 0; d < nDim; ++d) {
+      const double v = 0.5 * (uni(gen) - 0.5);
+      nodes->SetSolution(iPoint, d + 1, rho * v);
+      ke += 0.5 * rho * v * v;
+    }
+    nodes->SetSolution(iPoint, 0, rho);
+    nodes->SetSolution(iPoint, nVar - 1, ke + rho * (1.5 + uni(gen)));
+  }
+  nodes->Set_OldSolution();
+  const std::vector<double> solution(nodes->GetSolution().data(), nodes->GetSolution().data() + nPoint * nVar);
+
+  /*--- Host: primitives, spectral radius, sensor and Laplacian of the preprocessing of the scheme. ---*/
+  solver->Preprocessing(&geometry, testCase.solver, &config, MESH_0, NO_RK_ITER, RUNTIME_FLOW_SYS, false);
+
+  const auto setup = solver->BuildDeviceFlowSetup(&config, testCase.solver);
+  std::vector<uint8_t> physBoundary(nPoint);
+  for (size_t i = 0; i < nPoint; ++i) physBoundary[i] = geometry.nodes->GetPhysicalBoundary(i);
+  flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
+
+  Dev<double> dSol(solution), dOld(solution), dPrim(nPoint * nPrim), dVel2(nPoint);
+  CHECK(state.ComputePrimitives(dSol.ptr, dOld.ptr, dPrim.ptr, dVel2.ptr) == 0);
+
+  double worstLambda = 0.0, worstSensor = 0.0, worstLaplacian = 0.0, largestSensor = 0.0;
+  if (lambda) {
+    state.ComputeSpectralRadius(dPrim.ptr);
+    std::vector<double> lam(nPoint);
+    REQUIRE(cudaMemcpy(lam.data(), state.Lambda(), nPoint * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (size_t i = 0; i < nPointDomain; ++i) worstLambda = std::max(worstLambda, RelDiff(lam[i], nodes->GetLambda(i)));
+  }
+  if (sensor) {
+    state.ComputeSensor(dPrim.ptr, msw);
+    std::vector<double> sens(nPoint);
+    REQUIRE(cudaMemcpy(sens.data(), state.Sensor(), nPoint * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (size_t i = 0; i < nPointDomain; ++i) {
+      worstSensor = std::max(worstSensor, RelDiff(sens[i], nodes->GetSensor(i)));
+      largestSensor = std::max(largestSensor, nodes->GetSensor(i));
+    }
+    CHECK(largestSensor > 0.0);
+  }
+  if (laplacian) {
+    state.ComputeLaplacian(dSol.ptr, dPrim.ptr);
+    std::vector<double> lap(nPoint * nVar);
+    REQUIRE(cudaMemcpy(lap.data(), state.Laplacian(), nPoint * nVar * sizeof(double), cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+    for (size_t i = 0; i < nPointDomain; ++i) {
+      /*--- Relative to the largest entry of the point, the entries are differences and may cancel. ---*/
+      double scale = 0.0;
+      for (size_t v = 0; v < nVar; ++v) scale = std::max(scale, std::fabs(nodes->GetUndivided_Laplacian(i, v)));
+      for (size_t v = 0; v < nVar; ++v) {
+        worstLaplacian = std::max(worstLaplacian, std::fabs(lap[i * nVar + v] - nodes->GetUndivided_Laplacian(i, v)) /
+                                                      std::max(scale, 1e-300));
+      }
+    }
+  }
+  INFO(scheme << " " << nDim << "D: spectral radius " << worstLambda << ", sensor " << worstSensor << ", Laplacian "
+                << worstLaplacian);
+  CHECK(worstLambda <= kTolerance);
+  CHECK(worstSensor <= kTolerance);
+  CHECK(worstLaplacian <= kTolerance);
 }
 
 }  // namespace
@@ -295,6 +420,19 @@ TEST_CASE("Flow state on the GPU matches the CPU (2D, Sutherland)", "[CUDA]") {
 
 TEST_CASE("Flow state on the GPU matches the CPU (2D, constant viscosity)", "[CUDA]") {
   RunStateComparison(2, "CONSTANT_VISCOSITY", 14);
+}
+
+TEST_CASE("Data of the JST family on the GPU matches the CPU", "[CUDA]") {
+  for (const unsigned nDim : {2u, 3u}) {
+    RunDissipationData(nDim, "JST", true, true, true, 21 + nDim);
+    RunDissipationData(nDim, "JST_KE", true, true, false, 31 + nDim);
+    RunDissipationData(nDim, "JST_MAT", false, true, true, 41 + nDim);
+    RunDissipationData(nDim, "LAX-FRIEDRICH", true, false, false, 51 + nDim);
+  }
+}
+
+TEST_CASE("Sensor of MSW on the GPU matches the CPU", "[CUDA]") {
+  for (const unsigned nDim : {2u, 3u}) RunDissipationData(nDim, "MSW", false, true, false, 61 + nDim);
 }
 
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE
