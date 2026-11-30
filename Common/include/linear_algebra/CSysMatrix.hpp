@@ -378,6 +378,10 @@ class CSysMatrix {
    * JoinHostWithDevice): HtDTransfer then moves nothing, it would overwrite the device matrix with the host one. */
   bool device_assembled = false;
 
+  /*!< \brief Whether DeleteValsRowi records the rows it deletes (of the points that SetBoundaryJoin declares as
+   * delete-only), to delete them on the device at JoinBoundaryWithDevice. */
+  bool record_deletes = false;
+
   struct DeviceJoin;                 /*!< \brief State of the join of the host and device matrices (CSysMatrixGPU.cu). */
   mutable DeviceJoin* join = nullptr;
 
@@ -859,6 +863,41 @@ class CSysMatrix {
    * \brief Frees the device state of the join (done by the destructor).
    */
   void ReleaseDeviceJoin();
+
+  /*!
+   * \brief Declares what the host does to the matrix that a kernel assembled on the device, by points, so that the
+   *        join (JoinBoundaryWithDevice) moves only the boundary points and not the whole diagonal. The host diagonal
+   *        blocks have to be zero before the boundary conditions add to them (SetValDiagonalZero), and the Vol/dt
+   *        term is added on the device, not on the host.
+   * \param[in] projected - Points whose row the host reads and rewrites (symmetry planes, Euler walls: SetRewrittenRows,
+   *            DownloadRewrittenRows). Their whole row (D, L, U) on the device is replaced by the host one.
+   * \param[in] deleted - Points where the host only calls DeleteValsRowi (no-slip walls): no rows are brought to the
+   *            host, the deleted rows are recorded (RecordRowDeletes) and deleted on the device. A point that is in
+   *            "projected" is handled as projected.
+   * \param[in] added - Points where the host adds blocks to the diagonal block (far-field, inlet, outlet, isothermal
+   *            and heat transfer walls): their host diagonal block is added to the device one. Not for projected
+   *            points.
+   */
+  void SetBoundaryJoin(const std::vector<unsigned long>& projected, const std::vector<unsigned long>& deleted,
+                       const std::vector<unsigned long>& added);
+
+  /*!
+   * \brief Whether DeleteValsRowi records the rows that it deletes (for the delete-only points of SetBoundaryJoin).
+   */
+  void RecordRowDeletes(bool record) { record_deletes = record; }
+
+  /*!
+   * \brief Records a deleted row (called by DeleteValsRowi, thread safe), ignored if the point is not delete-only.
+   */
+  void RecordRowDelete(unsigned long block_i, unsigned long row);
+
+  /*!
+   * \brief Completes the device matrix with what the host did to the boundary points (see SetBoundaryJoin): the host
+   *        diagonal blocks of the "added" points are added to the device ones, the rows of the "projected" points are
+   *        replaced by the host ones, the recorded rows of the "delete-only" points are deleted on the device. Sets
+   *        DeviceAssembled.
+   */
+  void JoinBoundaryWithDevice();
 
   /*!
    * \brief Raw arrays of the diagonal (d), strictly lower (l) and strictly upper (u) blocks of the matrix, in the

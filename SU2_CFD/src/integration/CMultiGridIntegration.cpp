@@ -637,6 +637,9 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
 
     /*--- Compute $r_(k+1) = F_(k+1)(I^(k+1)_k u_k)$ ---*/
 
+    /*--- The restriction reads the solution of the fine grid on the host (CUDA_OFFLOAD= FLUXES). ---*/
+    solver_fine->SyncHostSolution();
+
     SetRestricted_Solution(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
 
     solver_coarse->Preprocessing(geometry_coarse, solver_container_coarse, config, iMesh+1, NO_RK_ITER, RunTime_EqSystem, false);
@@ -676,6 +679,9 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
     SmoothProlongated_Correction(RunTime_EqSystem, solver_fine, geometry_fine, mgOpts.MG_CorrecSmooth[iMesh], mgOpts.MG_Smooth_Coeff, config, iMesh);
 
     SetProlongated_Correction(solver_fine, geometry_fine, config, iMesh);
+
+    /*--- The correction was added to the solution on the host (CUDA_OFFLOAD= FLUXES). ---*/
+    solver_fine->SolutionModifiedOnHost();
 
     /*--- Solution post-smoothing in the prolongated grid. ---*/
 

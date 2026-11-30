@@ -82,6 +82,13 @@ void CFluidIteration::Iterate(COutput* output, CIntegration**** integration, CGe
   integration[val_iZone][val_iInst][FLOW_SOL]->MultiGrid_Iteration(geometry, solver, numerics, config, RUNTIME_FLOW_SYS,
                                                                    val_iZone, val_iInst);
 
+  /*--- CUDA_OFFLOAD= (FLUXES): the other solvers read the flow state of the finest grid on the host. ---*/
+  if (config[val_iZone]->GetKind_Turb_Model() != TURB_MODEL::NONE ||
+      config[val_iZone]->GetKind_Species_Model() != SPECIES_MODEL::NONE ||
+      config[val_iZone]->GetWeakly_Coupled_Heat() || config[val_iZone]->AddRadiation()) {
+    solver[val_iZone][val_iInst][MESH_0][FLOW_SOL]->SyncHostFlowState(config[val_iZone]);
+  }
+
   /*--- Whether the Full-MG startup is still ramping the finest grid's CFL. ---*/
 
   const bool fmg_cfl_ramp = integration[val_iZone][val_iInst][FLOW_SOL]->GetFullMG_CFLRamp();

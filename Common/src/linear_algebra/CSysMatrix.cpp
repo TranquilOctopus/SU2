@@ -961,6 +961,12 @@ void CSysMatrix<ScalarType>::DeleteValsRowi(unsigned long block_i, unsigned long
   SU2_ZONE_SCOPED
   const auto blkSz = nVar * nEqn;
 
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  if constexpr (su2_gpu_capable_v<ScalarType>) {
+    if (record_deletes) RecordRowDelete(block_i, row);
+  }
+#endif
+
   auto* d = &mat.d[block_i * blkSz];
   for (auto iVar = 0u; iVar < nEqn; iVar++) d[row * nEqn + iVar] = 0.0;
   d[row * nEqn + row] = 1.0;

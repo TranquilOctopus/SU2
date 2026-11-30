@@ -132,6 +132,10 @@ class CSysSolve {
    * solution brought back by DownloadSolution. */
   mutable size_t bytesUpRhs = 0, bytesUpSol = 0, bytesDownSol = 0;
 
+  /*!< \brief Whether the right hand side is on the device already and the initial guess is zero there, and the
+   * solution stays on the device (SetDeviceResident): UploadSystem and DownloadSolution then do not copy. */
+  mutable bool deviceResident = false;
+
   /*!< \brief How the linear solvers interpret the tolerance. */
   mutable LinearToleranceType tol_type = LinearToleranceType::ABSOLUTE;
   mutable bool xIsZero = false;   /*!< \brief If true assume the initial solution is always 0. */
@@ -256,10 +260,12 @@ class CSysSolve {
     if constexpr (su2_gpu_capable_v<ScalarType>) {
       if (!useCuda) return;
       BEGIN_SU2_DEVICE_REGION {
-        LinSysRes_ptr->HtDTransfer();
-        LinSysSol_ptr->HtDTransfer();
-        bytesUpRhs += LinSysRes_ptr->GetLocSize() * sizeof(ScalarType);
-        bytesUpSol += LinSysSol_ptr->GetLocSize() * sizeof(ScalarType);
+        if (!deviceResident) {
+          LinSysRes_ptr->HtDTransfer();
+          LinSysSol_ptr->HtDTransfer();
+          bytesUpRhs += LinSysRes_ptr->GetLocSize() * sizeof(ScalarType);
+          bytesUpSol += LinSysSol_ptr->GetLocSize() * sizeof(ScalarType);
+        }
         VecExpr::SetUseDeviceExpressions(true);
       }
       END_SU2_DEVICE_REGION
@@ -275,8 +281,10 @@ class CSysSolve {
     if constexpr (su2_gpu_capable_v<ScalarType>) {
       if (!useCuda) return;
       BEGIN_SU2_DEVICE_REGION {
-        LinSysSol_ptr->DtHTransfer();
-        bytesDownSol += LinSysSol_ptr->GetLocSize() * sizeof(ScalarType);
+        if (!deviceResident) {
+          LinSysSol_ptr->DtHTransfer();
+          bytesDownSol += LinSysSol_ptr->GetLocSize() * sizeof(ScalarType);
+        }
         VecExpr::SetUseDeviceExpressions(false);
       }
       END_SU2_DEVICE_REGION
@@ -374,6 +382,14 @@ class CSysSolve {
     size_t upRhs = 0, upSolution = 0, downSolution = 0;
   };
   TransferStats GetTransferStats() const { return {bytesUpRhs, bytesUpSol, bytesDownSol}; }
+
+  /*!
+   * \brief The next solves find the right hand side on the device (the caller wrote the device vector), with a zero
+   *        initial guess in the device vector of the solution, and leave the solution on the device: nothing is copied
+   *        between the host and the device. The caller resets it (false) after the solve. Only for a matrix and
+   *        vectors of the same type (no temporaries) and ENABLE_CUDA= YES.
+   */
+  void SetDeviceResident(bool resident) { deviceResident = resident; }
 
   /*! \brief Conjugate Gradient method
    * \param[in] b - the right hand size vector

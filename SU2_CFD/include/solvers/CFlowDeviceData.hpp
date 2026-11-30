@@ -65,6 +65,15 @@ struct CFlowDeviceData {
 
   CDeviceMirror<su2double> limiter;     /*!< @brief Limiter of the primitive variables (all rows). Written by the GPU. */
 
+  /*--- CUDA_OFFLOAD= (FLUXES): the flow state lives on the device. The GPU writes the solution (the update, the
+   *    restoration of non-physical points), the primitives and velocity2. The host copies are current only for the
+   *    rows that the host boundary conditions read (downloaded by rows, which the mirror state does not track), and
+   *    after a full download (SyncHostFlowState). The multigrid prolongation writes the solution on the host
+   *    (SolutionModifiedOnHost) and the next device use uploads it. The old solution is only on the device. ---*/
+  CDeviceMirror<su2double> solution;
+  CDeviceMirror<su2double> solutionOld;
+  CDeviceMirror<su2double> velocity2;
+
   /*--- Reserved (min/max over the neighbors for the limiters, least-squares matrix), not used yet. ---*/
   CDeviceMirror<su2double> solutionMin;
   CDeviceMirror<su2double> solutionMax;
@@ -135,7 +144,8 @@ struct CFlowDeviceData {
 
   size_t SumOf(size_t (CDeviceMirror<su2double>::*what)() const) const {
     return (primitives.*what)() + (gradient[0].*what)() + (gradient[1].*what)() + (limiter.*what)() +
-           (solutionMin.*what)() + (solutionMax.*what)() + (rMatrix.*what)();
+           (solutionMin.*what)() + (solutionMax.*what)() + (rMatrix.*what)() + (solution.*what)() +
+           (solutionOld.*what)() + (velocity2.*what)();
   }
 };
 

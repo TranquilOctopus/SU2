@@ -636,6 +636,24 @@ public:
   inline virtual void Set_OldSolution() { base_nodes->Set_OldSolution(); }
 
   /*!
+   * \brief CUDA_OFFLOAD= (FLUXES): the flow state of the finest grid (solution, primitives, time step) lives on the
+   *        device, the host copies are current only for the points of the boundary conditions. This brings all of it
+   *        to the host, for what reads it everywhere: the turbulence and other auxiliary solvers, the volume output
+   *        and the restart files. A no-op for the solvers that do not offload.
+   */
+  virtual void SyncHostFlowState(const CConfig* config) {}
+
+  /*!
+   * \brief Brings only the solution to the host (the multigrid restriction reads it), see SyncHostFlowState.
+   */
+  virtual void SyncHostSolution() {}
+
+  /*!
+   * \brief Declares that the host wrote the solution (multigrid prolongation), the device copy is stale.
+   */
+  virtual void SolutionModifiedOnHost() {}
+
+  /*!
    * \brief Set the new solution variables to the current solution value for classical RK.
    */
   inline virtual void Set_NewSolution() { }

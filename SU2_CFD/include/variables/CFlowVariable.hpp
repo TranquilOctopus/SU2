@@ -138,6 +138,11 @@ class CFlowVariable : public CVariable {
   inline su2double GetVelocity2(unsigned long iPoint) const final { return Velocity2(iPoint); }
 
   /*!
+   * \brief Raw array of the squared norm of the velocity (the device copy of the flow state mirrors it).
+   */
+  inline su2double* GetVelocity2Data() { return Velocity2.data(); }
+
+  /*!
    * \brief Get the value of the primitive variables gradient.
    * \param[in] iPoint - Point index.
    * \param[in] iVar - Index of the variable.

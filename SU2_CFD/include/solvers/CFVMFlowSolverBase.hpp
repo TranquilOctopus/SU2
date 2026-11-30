@@ -33,6 +33,7 @@
 #include "../limiters/computeLimitersGPU.hpp"
 #include "../numerics_simd/flow/computeEdgeFluxesGPU.hpp"
 #include "CFlowDeviceData.hpp"
+#include "CFlowStateDevice.hpp"
 #include "CSolver.hpp"
 
 class CNumericsSIMD;
@@ -75,8 +76,17 @@ class CFVMFlowSolverBase : public CSolver {
    * by the device edge loop, consumed by the join with the host matrix before the linear solve). */
   bool edgeAssembledOnDevice = false;
 
-  /*!< \brief CUDA_OFFLOAD= (FLUXES): host staging of the residual of the edges, downloaded from the device. */
+  /*!< \brief CUDA_OFFLOAD= (FLUXES): host staging of the residual of the edges, downloaded from the device (the
+   * evaluation of the residual for the multigrid restriction, the only one that the host reads everywhere). */
   std::vector<double> edgeResidualHost;
+
+  /*!< \brief CUDA_OFFLOAD= (FLUXES): kernels, staging and boundary rows of the flow state that lives on the device,
+   * created by the first preprocessing of the finest grid. */
+  std::unique_ptr<flow_gpu::CFlowStateDevice> flowState;
+  bool deviceTurbulent = false, deviceKineticEnergy = false;
+  std::vector<double> deviceMuT, deviceTke;     /*!< \brief Staging of the inputs of the turbulence model. */
+  flow_gpu::ResidualNorms deviceNorms;          /*!< \brief Norms of the right hand side of the last system. */
+  unsigned long edgeNonPhysicalCount = 0;       /*!< \brief Edges with a non-physical reconstruction (device count). */
 
   /*!< \brief CUDA_OFFLOAD= (FLUXES): bytes of the edge residual brought to the host. */
   size_t edgeResidualBytesDown = 0;
@@ -356,7 +366,7 @@ class CFVMFlowSolverBase : public CSolver {
    */
   bool EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config, ef_device::ClearMode clear,
                               int8_t* counters = nullptr, ef_device::EdgeFluxTiming* timing = nullptr,
-                              bool massFluxToHost = false);
+                              bool massFluxToHost = false, bool resident = false);
 
   /*!
    * \brief CUDA_OFFLOAD= (FLUXES): the edge loop of EdgeFluxResidual on the device, in place of the one of the CPU.
@@ -381,11 +391,52 @@ class CFVMFlowSolverBase : public CSolver {
   }
 
   /*!
-   * \brief CUDA_OFFLOAD= (FLUXES): completes the matrix of the device with what the host added to it (boundary
-   *        conditions, Vol/dt of the pseudo time step) before the linear solve, see CSysMatrix::JoinHostWithDevice.
-   *        Call it after PrepareImplicitIteration, the matrix must be marked as not assembled afterwards.
+   * \brief CUDA_OFFLOAD= (FLUXES): describes the problem to the device kernels (fluid model, constants). Implemented
+   *        by the compressible solvers.
    */
-  void JoinMatrixWithDevice(const CGeometry* geometry);
+  virtual flow_gpu::Setup BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const {
+    SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) is not available for this solver.", CURRENT_FUNCTION);
+    return {};
+  }
+
+  /*! \brief Creates the device flow state (mirrors, kernels, boundary point sets and the join of the matrix). One
+   *         thread (safe global access). Does nothing if it exists. */
+  void InitDeviceState(const CGeometry* geometry, CConfig* config, CSolver* const* solvers);
+
+  /*! \brief Rows of the solution, primitives and velocity2 of the points of the boundary conditions to the host. */
+  void DownloadBoundaryState();
+
+  /*!
+   * \brief CommonPreprocessing of the finest grid with the flow state on the device: primitive variables (and the
+   *        spectral radius, sensor and Laplacian of the JST scheme) on the device, and the zeroing of the residual
+   *        and diagonal of the host (which only holds what the boundary conditions add).
+   */
+  void DeviceCommonPreprocessing(CGeometry* geometry, CSolver** solvers, CConfig* config, bool output);
+
+  /*! \brief Local time step of the finest grid on the device, with the reductions over the ranks of the CPU. */
+  void DeviceSetTimeStep(CConfig* config);
+
+  /*!
+   * \brief The implicit system on the device: the host results at the boundary points (residual rows, matrix) are
+   *        joined, Vol/dt added to the diagonal, right hand side, zero initial guess, and the residual norms
+   *        (including the reduction over the ranks). The system stays on the device (CSysSolve::SetDeviceResident).
+   */
+  void PrepareImplicitOnDevice(CGeometry* geometry, CConfig* config);
+
+  /*! \brief Under-relaxation and update of the solution, and halo exchange, on the device. */
+  void DeviceUpdateSolution();
+
+  /*!
+   * \brief Whether the flow state of this solver is on the device (CUDA_OFFLOAD= FLUXES, finest grid).
+   */
+  bool UseDeviceState(const CConfig* config) const { return UseDeviceEdgeLoop(config); }
+
+  void ImplicitEulerOnDevice(CGeometry* geometry, CConfig* config);
+
+  void Set_OldSolution() override;
+  void SyncHostFlowState(const CConfig* config) override;
+  void SyncHostSolution() override;
+  void SolutionModifiedOnHost() override;
 
   /*!
    * \brief SU2_GPU_CHECK_FLUXES: runs the device edge loop after the CPU one, from the same state, and prints the

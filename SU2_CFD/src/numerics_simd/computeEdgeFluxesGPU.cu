@@ -286,7 +286,8 @@ struct CEdgeFluxDevice::Impl {
   bool rebuilt = false;
 
   std::array<DeviceBuffer, SLOT_NUM_SLOTS> staging;
-  DeviceBuffer counter, massFlux;
+  DeviceBuffer counter, massFlux, countResult;
+  bool resident = false, counterReady = false, neighborsReady = false, outliersReady = false;
   std::vector<cudaEvent_t> events;
   size_t bytesDown = 0;
 
@@ -332,6 +333,36 @@ CEdgeFluxDevice::~CEdgeFluxDevice() {
 }
 
 size_t CEdgeFluxDevice::NumColors() const { return impl->colorBegin.size() - 1; }
+
+void CEdgeFluxDevice::SetResident(bool resident) { impl->resident = resident; }
+
+namespace {
+__global__ void CountPositiveKernel(const int8_t* counter, size_t n, unsigned long long* result) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n && counter[i] > 0) atomicAdd(result, 1ull);
+}
+}  // namespace
+
+unsigned long CEdgeFluxDevice::CountNonPhysicalEdges() {
+  auto& s = *impl;
+  if (!s.counterReady || s.nEdge == 0) return 0;
+  s.countResult.Reserve(sizeof(unsigned long long));
+  gpuErrChk(cudaMemset(s.countResult.Get<unsigned long long>(), 0, sizeof(unsigned long long)));
+  CountPositiveKernel<<<static_cast<unsigned>((s.nEdge + 255) / 256), 256>>>(s.counter.Get<int8_t>(), s.nEdge,
+                                                                            s.countResult.Get<unsigned long long>());
+  gpuErrChk(cudaGetLastError());
+  unsigned long long count = 0;
+  gpuErrChk(cudaMemcpy(&count, s.countResult.Get<unsigned long long>(), sizeof(count), cudaMemcpyDeviceToHost));
+  s.bytesDown += sizeof(count);
+  return count;
+}
+
+void CEdgeFluxDevice::DownloadMassFlux(double* host) {
+  auto& s = *impl;
+  if (s.nEdge == 0) return;
+  gpuErrChk(cudaMemcpy(host, s.massFlux.Get<double>(), s.nEdge * sizeof(double), cudaMemcpyDeviceToHost));
+  s.bytesDown += s.nEdge * sizeof(double);
+}
 
 size_t CEdgeFluxDevice::BytesUploaded() const { return impl->BytesUp(); }
 
@@ -389,12 +420,32 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
   if (use.roeDissipation) vector(v.roeDissip, h.roeDissip, SLOT_ROE_DISSIP);
   if (use.gridVelocity) matrix(v.gridVel, h.gridVel, SLOT_GRID_VEL, nPoint);
   if (use.wallShear) vector(v.tauWall, h.tauWall, SLOT_TAU_WALL);
-  if (use.numNeighbors && h.nNeighbor != nullptr) v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Upload(h.nNeighbor, nPoint);
-  if (use.outlierAndCounter && h.outlier != nullptr) v.outlier = s.staging[SLOT_OUTLIER].Upload(h.outlier, nPoint);
+  if (use.numNeighbors && h.nNeighbor != nullptr) {
+    if (s.resident && s.neighborsReady) {
+      v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Get<unsigned short>();
+    } else {
+      v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Upload(h.nNeighbor, nPoint);
+      s.neighborsReady = true;
+    }
+  }
+  if (use.outlierAndCounter && h.outlier != nullptr) {
+    if (s.resident && s.outliersReady) {
+      v.outlier = s.staging[SLOT_OUTLIER].Get<uint8_t>();
+    } else {
+      v.outlier = s.staging[SLOT_OUTLIER].Upload(h.outlier, nPoint);
+      s.outliersReady = true;
+    }
+  }
 
-  /*--- The memory of the non-physical reconstructions is a state of the host that the kernel updates. ---*/
+  /*--- The memory of the non-physical reconstructions is a state of the host that the kernel updates (in resident
+   *    mode it lives on the device after the first call). ---*/
   if (use.outlierAndCounter && h.nonPhysCounter != nullptr) {
-    v.nonPhysCounter = s.counter.Upload(h.nonPhysCounter, nEdge);
+    if (s.resident && s.counterReady) {
+      v.nonPhysCounter = s.counter.Get<int8_t>();
+    } else {
+      v.nonPhysCounter = s.counter.Upload(h.nonPhysCounter, nEdge);
+      s.counterReady = true;
+    }
   }
   v.edgeNodes[0] = s.node0.Get<unsigned long>();
   v.edgeNodes[1] = s.node1.Get<unsigned long>();
@@ -440,11 +491,11 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
   }
 
   /*--- Results to the host. The copies wait for the kernels (same stream). ---*/
-  if (use.outlierAndCounter && h.nonPhysCounter != nullptr) {
+  if (use.outlierAndCounter && h.nonPhysCounter != nullptr && !s.resident) {
     gpuErrChk(cudaMemcpy(h.nonPhysCounter, s.counter.Get<int8_t>(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
     s.bytesDown += nEdge * sizeof(int8_t);
   }
-  if (edgeMassFlux != nullptr) {
+  if (edgeMassFlux != nullptr && !s.resident) {
     gpuErrChk(cudaMemcpy(edgeMassFlux, dMassFlux, nEdge * sizeof(double), cudaMemcpyDeviceToHost));
     s.bytesDown += nEdge * sizeof(double);
   }

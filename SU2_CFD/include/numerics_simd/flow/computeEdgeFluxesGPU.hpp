@@ -117,6 +117,20 @@ class CEdgeFluxDevice {
   /*! \brief Whether the colouring given to the constructor was not usable and was rebuilt. */
   bool ColoringRebuilt() const;
 
+  /*!
+   * \brief Resident mode (CUDA_OFFLOAD= FLUXES): the memory of the non-physical reconstructions, the number of
+   *        neighbors and the outlier flags are copied to the device by the first call and live there (they are not
+   *        copied again, the host copy of the counters is not updated), and the density flux of the edges stays on
+   *        the device (DownloadMassFlux). The caller guarantees that the neighbors and outliers do not change.
+   */
+  void SetResident(bool resident);
+
+  /*! \brief Resident mode: number of edges whose counter of non-physical reconstructions is positive. */
+  unsigned long CountNonPhysicalEdges();
+
+  /*! \brief Resident mode: the density flux of the edges of the last call that asked for it, to the host. */
+  void DownloadMassFlux(double* host);
+
   /*! \brief Bytes copied host to device and device to host by the object since its creation (the maps and the colours
    *         at the construction, and what the calls upload to the staging buffers or bring back). */
   size_t BytesUploaded() const;

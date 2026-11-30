@@ -366,6 +366,14 @@ public:
    */
   inline CFluidModel* GetFluidModel(void) const final { return FluidModel[omp_get_thread_num()]; }
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*!
+   * \brief CUDA_OFFLOAD= (FLUXES): the fluid model (ideal gas, viscosity and conductivity models) and the constants of
+   *        the problem, as data for the device kernels.
+   */
+  flow_gpu::Setup BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const override;
+#endif
+
   /*!
    * \brief Compute the time step for solving the Euler equations.
    * \param[in] geometry - Geometrical definition of the problem.

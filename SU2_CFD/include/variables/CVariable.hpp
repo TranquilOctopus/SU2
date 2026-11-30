@@ -544,6 +544,14 @@ public:
   inline su2double *GetSolution_Old(unsigned long iPoint) { return Solution_Old[iPoint]; }
 
   /*!
+   * \brief Raw arrays of the point data that the device copy of the flow state (CUDA_OFFLOAD= FLUXES) mirrors or
+   *        reads: the old solution, the time step, the local CFL number.
+   */
+  inline MatrixType& GetSolution_OldMatrix() { return Solution_Old; }
+  inline su2double* GetDelta_TimeData() { return Delta_Time.data(); }
+  inline const su2double* GetLocalCFLData() const { return LocalCFL.data(); }
+
+  /*!
    * \brief Get the external contributions of the problem.
    * \param[in] iPoint - Point index.
    * \return Pointer to the External row for iPoint.

@@ -1623,6 +1623,14 @@ void CEulerSolver::CommonPreprocessing(CGeometry *geometry, CSolver **solver_con
                                config->GetKind_Upwind_Flow() == UPWIND::SLAU ||
                                config->GetKind_Upwind_Flow() == UPWIND::SLAU2);
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (FLUXES): the finest grid keeps its flow state on the device. ---*/
+  if (UseDeviceState(config)) {
+    DeviceCommonPreprocessing(geometry, solver_container, config, Output);
+    return;
+  }
+#endif
+
   /*--- Set the primitive variables ---*/
 
   ompMasterAssignBarrier(ErrorCounter, 0);
@@ -1763,6 +1771,13 @@ unsigned long CEulerSolver::SetPrimitive_Variables(CSolver **solver_container, c
 void CEulerSolver::SetTime_Step(CGeometry *geometry, CSolver **solver_container, CConfig *config,
                                 unsigned short iMesh, unsigned long Iteration) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (UseDeviceState(config)) {
+    DeviceSetTimeStep(config);
+    return;
+  }
+#endif
 
   /*--- Define an object to compute the speed of sound. ---*/
   struct SoundSpeed {
@@ -9939,3 +9954,66 @@ void CEulerSolver::ComputeTurboBladePerformance(CGeometry* geometry, CConfig* co
     TurbomachineryPerformance->ComputeTurbomachineryPerformance(bladePrimitives, iBlade);
   }
 }
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+flow_gpu::Setup CEulerSolver::BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const {
+  flow_gpu::Setup s;
+  s.nDim = nDim;
+  s.viscous = config->GetViscous();
+  s.gamma = SU2_TYPE::GetValue(Gamma);
+  s.prandtlTurb = SU2_TYPE::GetValue(Prandtl_Turb);
+  s.maxDeltaTime = SU2_TYPE::GetValue(config->GetMax_DeltaTime());
+  s.maxUpdateFraction = SU2_TYPE::GetValue(config->GetMaxUpdateFractionFlow());
+
+  /*--- The same gas that the fluid model of the solver is. ---*/
+  const auto* gas = dynamic_cast<const CIdealGas*>(GetFluidModel());
+  if (gas == nullptr) {
+    SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) needs an ideal gas.", CURRENT_FUNCTION);
+  }
+  auto& f = s.fluid;
+  f.gamma = SU2_TYPE::GetValue(gas->GetGamma());
+  f.gasConstant = SU2_TYPE::GetValue(gas->GetGasConstant());
+
+  if (s.viscous) {
+    /*--- The values that CFluidModel::MakeLaminarViscosityModel and MakeThermalConductivityModel read. ---*/
+    switch (config->GetKind_ViscosityModel()) {
+      case VISCOSITYMODEL::CONSTANT:
+        f.viscosity = flow_gpu::FluidParams::CONSTANT_VISCOSITY;
+        f.muConstant = SU2_TYPE::GetValue(config->GetMu_ConstantND(0));
+        break;
+      case VISCOSITYMODEL::SUTHERLAND:
+        f.viscosity = flow_gpu::FluidParams::SUTHERLAND;
+        f.muRef = SU2_TYPE::GetValue(config->GetMu_RefND(0));
+        f.tRef = SU2_TYPE::GetValue(config->GetMu_Temperature_RefND(0));
+        f.sRef = SU2_TYPE::GetValue(config->GetMu_SND(0));
+        break;
+      default:
+        SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): only constant and Sutherland viscosity are supported.", CURRENT_FUNCTION);
+    }
+    const bool ransModel = (config->GetKind_ConductivityModel_Turb() == CONDUCTIVITYMODEL_TURB::CONSTANT_PRANDTL);
+    f.prandtlTurb = SU2_TYPE::GetValue(config->GetPrandtl_Turb(0));
+    switch (config->GetKind_ConductivityModel()) {
+      case CONDUCTIVITYMODEL::CONSTANT:
+        f.conductivity = ransModel ? flow_gpu::FluidParams::CONSTANT_CONDUCTIVITY_RANS
+                                   : flow_gpu::FluidParams::CONSTANT_CONDUCTIVITY;
+        f.ktConstant = SU2_TYPE::GetValue(config->GetThermal_Conductivity_ConstantND(0));
+        break;
+      case CONDUCTIVITYMODEL::CONSTANT_PRANDTL:
+        f.conductivity = ransModel ? flow_gpu::FluidParams::CONSTANT_PRANDTL_RANS
+                                   : flow_gpu::FluidParams::CONSTANT_PRANDTL;
+        f.prandtlLam = SU2_TYPE::GetValue(config->GetPrandtl_Lam(0));
+        break;
+      default:
+        SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): only constant and constant Prandtl conductivity are supported.",
+                       CURRENT_FUNCTION);
+    }
+  }
+
+  /*--- The turbulence solver may not exist yet when this is called (the first preprocessing happens before it is
+   *    created), the eddy viscosity is zero until it does, as on the CPU. ---*/
+  const bool turbulence = (config->GetKind_Turb_Model() != TURB_MODEL::NONE) && s.viscous;
+  s.turbulent = turbulence;
+  s.kineticEnergy = turbulence && (config->GetKind_Turb_Model() == TURB_MODEL::SST);
+  return s;
+}
+#endif

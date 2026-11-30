@@ -6057,6 +6057,33 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                "outlet markers are supported (not periodic, near-field, interface, mixing plane, turbomachinery, "
                "custom, Riemann, Giles, supersonic inlet and outlet, Smoluchowski-Maxwell, engine and actuator "
                "disk markers).";
+    } else if (CFL_Adapt) {
+      reason = "CFL_ADAPT= YES is not supported (the host adapts the local CFL numbers after every iteration, the time "
+               "step on the GPU reads a fixed CFL number or one that the host sets before the iteration).";
+    } else if (Kind_MGCycle == MG_CYCLE::FULL) {
+      reason = "the full multigrid startup (MG_CYCLE= FULLMG_CYCLE) is not supported (it writes the solution and the CFL "
+               "numbers of the finest grid on the host).";
+    } else if (Low_Mach_Precon) {
+      reason = "LOW_MACH_PREC= YES is not supported (the preconditioner of the diagonal is not on the GPU).";
+    } else if ((Kind_Solver == MAIN_SOLVER::NAVIER_STOKES || Kind_Solver == MAIN_SOLVER::RANS) &&
+               Kind_ViscosityModel != VISCOSITYMODEL::CONSTANT && Kind_ViscosityModel != VISCOSITYMODEL::SUTHERLAND) {
+      reason = "only the constant and Sutherland viscosity models are supported (VISCOSITY_MODEL).";
+    } else if ((Kind_Solver == MAIN_SOLVER::NAVIER_STOKES || Kind_Solver == MAIN_SOLVER::RANS) &&
+               Kind_ConductivityModel != CONDUCTIVITYMODEL::CONSTANT &&
+               Kind_ConductivityModel != CONDUCTIVITYMODEL::CONSTANT_PRANDTL) {
+      reason = "only the constant and constant Prandtl conductivity models are supported (CONDUCTIVITY_MODEL).";
+    } else if (Kind_Trans_Model != TURB_TRANS_MODEL::NONE || Kind_HybridRANSLES != NO_HYBRIDRANSLES) {
+      reason = "transition models and hybrid RANS/LES are not supported.";
+    } else if (Kind_Species_Model != SPECIES_MODEL::NONE || Weakly_Coupled_Heat) {
+      reason = "species transport and the weakly coupled heat equation are not supported.";
+    } else if (Fixed_CL_Mode) {
+      reason = "the fixed CL mode is not supported (it changes the angle of attack on the host).";
+    } else if (Kind_Verification_Solution != VERIFICATION_SOLUTION::NONE) {
+      reason = "verification solutions are not supported.";
+    } else if (outlierMitigationParam[0] != 999999) {
+      reason = "OUTLIER_MITIGATION_PARAM is not supported.";
+    } else if (GetGrid_Movement()) {
+      reason = "grid movement is not supported.";
     }
     if (!reason.empty()) {
       SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) is not available: " + reason, CURRENT_FUNCTION);

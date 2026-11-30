@@ -47,6 +47,10 @@ class CIdealGas : public CFluidModel {
    */
   CIdealGas(su2double gamma, su2double R, bool CompEntropy = true);
 
+  /*! \brief Ratio of specific heats and gas constant of the model (the device flow state copies them). */
+  su2double GetGamma() const { return Gamma; }
+  su2double GetGasConstant() const { return Gas_Constant; }
+
   /*!
    * \brief Set the Dimensionless State using Density and Internal Energy
    * \param[in] rho - first thermodynamic variable.

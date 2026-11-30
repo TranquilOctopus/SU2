@@ -410,6 +410,7 @@ void CFVMFlowSolverBase<V, R>::ReportDeviceTransfers(const CConfig* config, unsi
   };
   const auto matrix = Jacobian.GetTransferStats();
   const auto system = System.GetTransferStats();
+  const flow_gpu::TransferCounters flowTr = flowState ? flowState->Transfers() : flow_gpu::TransferCounters{};
   const auto& gradients = mirrors.gradient;
   std::vector<Kind> kinds = {
       {"primitives", mirrors.primitives.BytesUploaded(), mirrors.primitives.BytesDownloaded()},
@@ -419,11 +420,18 @@ void CFVMFlowSolverBase<V, R>::ReportDeviceTransfers(const CConfig* config, unsi
       {"halo exchange staging", haloUp, haloDown},
       {"matrix D", matrix.upDiagonal, 0},
       {"matrix L/U", matrix.upOffDiagonal, 0},
-      {"matrix D joined from the host", matrix.joinDiagonal, 0},
+      {"matrix D of the BC points", matrix.joinDiagonal, 0},
       {"matrix rows of the BCs", matrix.joinRows, matrix.downRows},
       {"residual, right hand side", system.upRhs, 0},
-      {"residual of the edges", 0, edgeResidualBytesDown},
-      {"solution", system.upSolution, system.downSolution},
+      {"residual of the edges (MG)", 0, edgeResidualBytesDown},
+      {"solution (linear solver)", system.upSolution, system.downSolution},
+      {"solution mirrors (MG, output)", mirrors.solution.BytesUploaded() + mirrors.solutionOld.BytesUploaded(),
+       mirrors.solution.BytesDownloaded() + mirrors.solutionOld.BytesDownloaded() +
+           mirrors.velocity2.BytesDownloaded()},
+      {"residual rows of the BCs", flowTr.residualRowsUp, flowTr.residualRowsDown},
+      {"state rows of the BCs", flowTr.oldRowsUp, flowTr.stateRowsDown},
+      {"turbulence inputs, local CFL", flowTr.turbulenceUp + flowTr.cflUp, 0},
+      {"time step, reductions", 0, flowTr.scalarsDown + flowTr.timeStepDown},
       {"edge kernel (host data, counters)", edgeFluxDevice ? edgeFluxDevice->BytesUploaded() : 0,
        edgeFluxDevice ? edgeFluxDevice->BytesDownloaded() : 0},
   };
@@ -843,9 +851,41 @@ void CFVMFlowSolverBase<V, R>::ComputeVerificationError(CGeometry* geometry, CCo
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::ImplicitEulerOnDevice(CGeometry* geometry, CConfig* config) {
+  SU2_ZONE_SCOPED
+
+  PrepareImplicitOnDevice(geometry, config);
+
+  /*--- The right hand side and the initial guess are on the device, and the solution stays there. ---*/
+  SU2_OMP_SAFE_GLOBAL_ACCESS(System.SetDeviceResident(true);)
+
+  auto iter = System.Solve(Jacobian, LinSysRes, LinSysSol, geometry, config);
+
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    System.SetDeviceResident(false);
+    SetIterLinSolver(iter);
+    SetResLinSolver(System.GetResidual());
+    Jacobian.SetDeviceAssembled(false);
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+
+  CompleteImplicitIteration(geometry, nullptr, config);
+}
+#endif
+
 template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::CompleteImplicitIteration(CGeometry *geometry, CSolver**, CConfig *config) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- The update of the solution (under-relaxation, halo exchange) on the device. ---*/
+  if (UseDeviceState(config)) {
+    if (!config->GetContinuous_Adjoint()) DeviceUpdateSolution();
+    return;
+  }
+#endif
 
   if constexpr (R == ENUM_REGIME::COMPRESSIBLE) ComputeUnderRelaxationFactor(config);
 
@@ -877,13 +917,15 @@ template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::ImplicitEuler_Iteration(CGeometry *geometry, CSolver**, CConfig *config) {
   SU2_ZONE_SCOPED
 
-  PrepareImplicitIteration(geometry, nullptr, config);
-
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*--- The matrix of the device has the edges, the host diagonal blocks (boundary conditions, Vol/dt) are joined. ---*/
-  const bool matrixOnDevice = UseDeviceEdgeLoop(config);
-  if (matrixOnDevice) JoinMatrixWithDevice(geometry);
+  if (UseDeviceState(config)) {
+    ImplicitEulerOnDevice(geometry, config);
+    return;
+  }
 #endif
+
+  PrepareImplicitIteration(geometry, nullptr, config);
 
   /*--- Solve or smooth the linear system. ---*/
 
@@ -899,9 +941,6 @@ void CFVMFlowSolverBase<V, R>::ImplicitEuler_Iteration(CGeometry *geometry, CSol
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     SetIterLinSolver(iter);
     SetResLinSolver(System.GetResidual());
-#ifdef SU2_ENABLE_GEOMETRY_DEVICE
-    if (matrixOnDevice) Jacobian.SetDeviceAssembled(false);
-#endif
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
@@ -1256,6 +1295,20 @@ void CFVMFlowSolverBase<V, R>::LoadRestart_impl(CGeometry **geometry, CSolver **
       }
     }
   }
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (FLUXES): the solution of the file is on the host, the device copy (created by an earlier
+   *    preprocessing of the initial condition) is stale. ---*/
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS
+  {
+    if (deviceData) {
+      deviceData->solution.HostModified();
+      deviceData->solutionOld.HostModified();
+      deviceData->primitives.HostModified();
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+#endif
 
   /*--- Communicate the loaded solution on the fine grid before we transfer
    it down to the coarse levels. We also call the preprocessing routine
@@ -1924,7 +1977,8 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
 template <class V, ENUM_REGIME R>
 bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config,
                                                       ef_device::ClearMode clear, int8_t* counters,
-                                                      ef_device::EdgeFluxTiming* timing, bool massFluxToHost) {
+                                                      ef_device::EdgeFluxTiming* timing, bool massFluxToHost,
+                                                      bool resident) {
   if (!edgeNumerics || MGLevel != MESH_0) return false;
 
   /*--- What the CPU numerics do, as data. ---*/
@@ -2015,11 +2069,23 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     }
   }
 
+  /*--- Resident mode: the data of the JST scheme is computed on the device, the counters live there. ---*/
+  if (resident && flowState) {
+    edgeFluxDevice->SetResident(true);
+    deviceView.lambda = {flowState->Lambda()};
+    deviceView.sensor = {flowState->Sensor()};
+    deviceView.undivLaplacian = {flowState->Laplacian(), static_cast<size_t>(nVar)};
+    hostView.lambda = {};
+    hostView.sensor = {};
+    hostView.undivLaplacian = {};
+  }
+
   if (counters != nullptr) hostView.nonPhysCounter = counters;
 
   const su2double umusclRamp = config->GetMUSCLRampValue() * config->GetNewtonKrylovRelaxation();
-  double* massFlux =
-      (config->GetBounded_Scalar() && (counters == nullptr || massFluxToHost)) ? EdgeMassFluxes.data() : nullptr;
+  double* massFlux = (config->GetBounded_Scalar() && (counters == nullptr || massFluxToHost || resident))
+                         ? EdgeMassFluxes.data()
+                         : nullptr;
 
   return edgeFluxDevice->Compute(setup, implicit, umusclRamp, deviceView, hostView, targets, clear, massFlux, timing);
 }
@@ -2100,6 +2166,181 @@ void CFVMFlowSolverBase<V, R>::CheckEdgeFluxesDevice(const CGeometry* geometry, 
 }
 
 template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfig* config, CSolver* const* solvers) {
+  SU2_ZONE_SCOPED
+  if (flowState) return;
+  if (solvers == nullptr) {
+    SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): the device flow state is created by the preprocessing of the solver, "
+                   "which has not run.", CURRENT_FUNCTION);
+  }
+  if (!deviceData) deviceData.reset(new CFlowDeviceData);
+  auto& d = *deviceData;
+  const auto& geomDevice = geometry->GetDevice(config);
+
+  /*--- Mirrors of the flow state: device master, the host copies are brought back by rows or lazily. ---*/
+  d.Attach(d.solution, nodes->GetSolution().data(), nPoint * nVar, "solution");
+  d.Attach(d.solutionOld, nodes->GetSolution_OldMatrix().data(), nPoint * nVar, "old solution");
+  d.Attach(d.velocity2, nodes->GetVelocity2Data(), nPoint, "velocity2");
+  auto& prim = nodes->GetPrimitive();
+  if (!d.primitives.IsAttached() || d.primitives.HostData() != const_cast<su2double*>(prim.data())) {
+    d.Attach(d.primitives, const_cast<su2double*>(prim.data()), prim.rows() * prim.cols(), "primitives");
+  }
+
+  /*--- The points of the boundary conditions, by what the host does there:
+   *    - the state (solution, primitives) of the points and of their normal neighbors is read,
+   *    - the residual row of the points is modified,
+   *    - the symmetry planes and Euler walls project their rows of the matrix (read and rewrite them),
+   *    - the no-slip walls delete rows (written, not read), and set the momentum of the old solution to zero,
+   *    - far-field, inlet, outlet, isothermal and heat transfer walls add blocks to the diagonal block. ---*/
+  std::vector<unsigned long> stateRows, residualRows, projected, deleted, added, walls;
+  for (unsigned short iMarker = 0; iMarker < geometry->GetnMarker(); ++iMarker) {
+    const auto kind = config->GetMarker_All_KindBC(iMarker);
+    const bool project = (kind == SYMMETRY_PLANE || kind == EULER_WALL);
+    const bool wall = (kind == HEAT_FLUX || kind == ISOTHERMAL || kind == HEAT_TRANSFER);
+    const bool add = (kind == FAR_FIELD || kind == INLET_FLOW || kind == OUTLET_FLOW || kind == ISOTHERMAL ||
+                      kind == HEAT_TRANSFER);
+    if (!project && !wall && !add) continue;
+    for (unsigned long iVertex = 0; iVertex < geometry->nVertex[iMarker]; ++iVertex) {
+      const auto* vertex = geometry->vertex[iMarker][iVertex];
+      const auto iPoint = vertex->GetNode();
+      stateRows.push_back(iPoint);
+      stateRows.push_back(vertex->GetNormal_Neighbor());
+      if (!geometry->nodes->GetDomain(iPoint)) continue;
+      residualRows.push_back(iPoint);
+      if (project) projected.push_back(iPoint);
+      if (wall) {
+        deleted.push_back(iPoint);
+        walls.push_back(iPoint);
+      }
+      if (add) added.push_back(iPoint);
+    }
+  }
+
+  const auto setup = BuildDeviceFlowSetup(config, solvers);
+  deviceTurbulent = setup.turbulent;
+  deviceKineticEnergy = setup.kineticEnergy;
+
+  std::vector<uint8_t> physicalBoundary(nPoint);
+  for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
+    physicalBoundary[iPoint] = geometry->nodes->GetPhysicalBoundary(iPoint) ? 1 : 0;
+  }
+
+  flowState.reset(new flow_gpu::CFlowStateDevice(geomDevice, setup, physicalBoundary, stateRows, residualRows, walls,
+                                                 projected));
+  Jacobian.SetBoundaryJoin(projected, deleted, added);
+
+  if (rank == MASTER_NODE) {
+    std::cout << "CUDA_OFFLOAD: the flow state of the finest grid lives on the GPU (solution, primitives, time step, "
+              << "residual and matrix, update); the host gets the rows of " << flowState->NumStateRows()
+              << " boundary points (and their normal neighbors) for the boundary conditions, " << projected.size()
+              << " points rewrite their matrix rows on the host." << std::endl;
+  }
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::DownloadBoundaryState() {
+  auto& d = *deviceData;
+  flowState->DownloadStateRows(d.solution.DeviceRead(), nodes->GetSolution().data(), d.primitives.DeviceRead(),
+                               const_cast<su2double*>(nodes->GetPrimitive().data()), d.velocity2.DeviceRead(),
+                               nodes->GetVelocity2Data());
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CSolver** solvers, CConfig* config,
+                                                         bool output) {
+  SU2_ZONE_SCOPED
+  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
+  const bool center = (config->GetKind_ConvNumScheme_Flow() == SPACE_CENTERED);
+
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    InitDeviceState(geometry, config, solvers);
+    auto& d = *deviceData;
+
+    /*--- The eddy viscosity (and turbulent kinetic energy) of the turbulence model are inputs of the primitives. ---*/
+    if (deviceTurbulent && solvers[TURB_SOL] != nullptr) {
+      const auto* turbNodes = solvers[TURB_SOL]->GetNodes();
+      deviceMuT.resize(nPoint);
+      for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) deviceMuT[iPoint] = SU2_TYPE::GetValue(turbNodes->GetmuT(iPoint));
+      if (deviceKineticEnergy) {
+        deviceTke.resize(nPoint);
+        for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
+          deviceTke[iPoint] = SU2_TYPE::GetValue(turbNodes->GetSolution(iPoint, 0));
+        }
+      }
+      flowState->SetTurbulenceInputs(deviceMuT.data(), deviceKineticEnergy ? deviceTke.data() : nullptr);
+    }
+
+    /*--- Primitive variables of all the points from the solution, on the device. ---*/
+    d.solution.ToDevice();
+    d.solutionOld.ToDevice();
+    d.primitives.ToDevice();
+    ErrorCounter = flowState->ComputePrimitives(d.solution.DeviceWrite(), d.solutionOld.DeviceRead(),
+                                                d.primitives.DeviceWrite(), d.velocity2.DeviceWrite());
+
+    if (config->GetComm_Level() == COMM_FULL) {
+      unsigned long tmp = ErrorCounter;
+      SU2_MPI::Allreduce(&tmp, &ErrorCounter, 1, MPI_UNSIGNED_LONG, MPI_SUM, SU2_MPI::GetComm());
+      config->SetNonphysical_Points(ErrorCounter);
+    }
+
+    /*--- Artificial dissipation of the JST scheme. ---*/
+    if (center && !output) {
+      flowState->ComputeSpectralRadius(d.primitives.DeviceRead());
+      flowState->ComputeSensorAndLaplacian(d.solution.DeviceRead(), d.primitives.DeviceRead());
+    }
+
+    /*--- The preprocessing of the output (the end of the iteration, and the initialization of the drivers) prepares
+     *    what the other solvers read: all the points, then (turbulence model, species, heat, radiation). Otherwise
+     *    the host reads only the boundary points (forces, monitoring, boundary conditions of the next solvers). ---*/
+    if (output) {
+      const bool auxiliary = (config->GetKind_Turb_Model() != TURB_MODEL::NONE) ||
+                             (config->GetKind_Species_Model() != SPECIES_MODEL::NONE) ||
+                             config->GetWeakly_Coupled_Heat() || config->AddRadiation();
+      if (auxiliary) {
+        d.solution.ToHost();
+        d.primitives.ToHost();
+        d.velocity2.ToHost();
+      } else {
+        DownloadBoundaryState();
+      }
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+
+  /*--- Initialize the Jacobian matrix and residual of the host (the host holds only what the boundary conditions
+   *    add to it). ---*/
+  if (!ReducerStrategy && !output) {
+    LinSysRes.SetValZero();
+    if (implicit) Jacobian.SetValDiagonalZero();
+    else {SU2_OMP_BARRIER}
+  }
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::DeviceSetTimeStep(CConfig* config) {
+  SU2_ZONE_SCOPED
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    auto& d = *deviceData;
+    const auto range = flowState->ComputeTimeStep(d.solution.DeviceRead(), d.primitives.DeviceRead(),
+                                                  nodes->GetLocalCFLData());
+    Min_Delta_Time = range.min;
+    Max_Delta_Time = range.max;
+    Global_Delta_UnstTimeND = 1e30;
+
+    /*--- Over the ranks, as the CPU does. ---*/
+    if (config->GetComm_Level() == COMM_FULL) {
+      su2double rbuf_time;
+      SU2_MPI::Allreduce(&Min_Delta_Time, &rbuf_time, 1, MPI_DOUBLE, MPI_MIN, SU2_MPI::GetComm());
+      Min_Delta_Time = rbuf_time;
+      SU2_MPI::Allreduce(&Max_Delta_Time, &rbuf_time, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+      Max_Delta_Time = rbuf_time;
+    }
+    Global_Delta_Time = Min_Delta_Time;
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
+template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometry, CConfig* config) {
   SU2_ZONE_SCOPED
 
@@ -2117,44 +2358,16 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
 
   AD::StartNoSharedReading();
 
+  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
   const size_t nVarLoc = nVar;
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-    /*--- First call: the device data, the rows of the matrix that the boundary conditions rewrite. ---*/
-    if (!edgeFluxDevice) {
-      if (!deviceData) deviceData.reset(new CFlowDeviceData);
-
-      /*--- The BCs that read the off-diagonal blocks of the row of their points (the symmetry plane, and the Euler wall that calls it, multiply the row
-       *    by a projector), or overwrite them (the strong no-slip boundary of the walls, DeleteValsRowi), see
-       *    CSysMatrix::SetRewrittenRows. The other boundary conditions only add to the diagonal block, the
-       *    configuration rejects the ones that are not known to. ---*/
-      std::vector<unsigned long> points;
-      for (unsigned short iMarker = 0; iMarker < geometry->GetnMarker(); ++iMarker) {
-        const auto kind = config->GetMarker_All_KindBC(iMarker);
-        if (kind != SYMMETRY_PLANE && kind != EULER_WALL && kind != HEAT_FLUX && kind != ISOTHERMAL &&
-            kind != HEAT_TRANSFER) {
-          continue;
-        }
-        for (unsigned long iVertex = 0; iVertex < geometry->nVertex[iMarker]; ++iVertex) {
-          const auto iPoint = geometry->vertex[iMarker][iVertex]->GetNode();
-          if (geometry->nodes->GetDomain(iPoint)) points.push_back(iPoint);
-        }
-      }
-      Jacobian.SetRewrittenRows(points);
-    }
-
-    /*--- The primitives (and with them the eddy viscosity that the turbulence model gives to the flow solver, a column
-     *    of the primitives) are on the device, uploaded when the CPU has written them. ---*/
-    if (!deviceData) deviceData.reset(new CFlowDeviceData);
-    auto& prim = nodes->GetPrimitive();
-    if (!deviceData->primitives.IsAttached() || deviceData->primitives.HostData() != const_cast<su2double*>(prim.data())) {
-      deviceData->Attach(deviceData->primitives, const_cast<su2double*>(prim.data()), prim.rows() * prim.cols(),
-                         "primitives");
-    }
+    InitDeviceState(geometry, config, nullptr);
+    auto& d = *deviceData;
 
     const bool firstCall = !edgeFluxDevice;
     const bool ok = EdgeFluxResidualDevice(geometry, config, ef_device::ClearMode::ALL,
-                                           nodes->NonPhysicalEdgeCounter.data(), nullptr, true);
+                                           nodes->NonPhysicalEdgeCounter.data(), nullptr, false, true);
     if (!ok) {
       SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): the edge loop of this problem has no GPU kernel (or the device matrix "
                      "is not available).", CURRENT_FUNCTION);
@@ -2162,38 +2375,46 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
     if (firstCall && rank == MASTER_NODE) {
       std::cout << "CUDA_OFFLOAD: the flux and the Jacobian of the edges are assembled on the GPU (the kernels of the "
                 << edgeFluxDevice->NumColors() << " edge colors) into the residual and the matrix of the GPU linear "
-                << "solver, the boundary conditions and the pseudo time step stay on the CPU: the residual of the "
-                << "edges is brought to the host, the rows of the symmetry planes and walls are exchanged with it and "
-                << "the diagonal blocks of the host are added to the device ones before the linear solve; the L and "
-                << "U blocks are never copied." << std::endl;
+                << "solver; the boundary conditions stay on the CPU and exchange only the rows of the boundary points "
+                << "with the device." << std::endl;
     }
+    edgeNonPhysicalCount = edgeFluxDevice->CountNonPhysicalEdges();
 
-    /*--- The residual of the edges to the host (added to it below), and the rows that the boundary conditions use. ---*/
-    edgeResidualHost.resize(nPoint * nVarLoc);
-    ef_device::DeviceToHost(edgeResidualHost.data(), LinSysRes.GetDevicePointer(), edgeResidualHost.size() * sizeof(double));
-    edgeResidualBytesDown += edgeResidualHost.size() * sizeof(double);
-    Jacobian.DownloadRewrittenRows();
-    edgeAssembledOnDevice = true;
+    /*--- What the host boundary conditions read: the state of their points, and the old solution of the points
+     *    where the symmetry planes and Euler walls modify it. ---*/
+    DownloadBoundaryState();
+    flowState->DownloadOldRows(d.solutionOld.DeviceRead(), nodes->GetSolution_OldMatrix().data());
+
+    if (implicit) {
+      /*--- Residual rows of the boundary points, and the matrix rows that are projected. ---*/
+      flowState->DownloadResidualRows(LinSysRes.GetDevicePointer(), &LinSysRes[0]);
+      Jacobian.DownloadRewrittenRows();
+      Jacobian.RecordRowDeletes(true);
+      edgeAssembledOnDevice = true;
+    } else {
+      /*--- Evaluation of the residual for the multigrid restriction: the host reads all of it. ---*/
+      edgeResidualHost.resize(nPoint * nVarLoc);
+      ef_device::DeviceToHost(edgeResidualHost.data(), LinSysRes.GetDevicePointer(),
+                              edgeResidualHost.size() * sizeof(double));
+      edgeResidualBytesDown += edgeResidualHost.size() * sizeof(double);
+    }
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
-  /*--- The host residual (zero, or what was added to it before the edge loop) plus that of the edges. ---*/
-  SU2_OMP_FOR_STAT(omp_chunk_size)
-  for (unsigned long i = 0; i < nPoint * nVarLoc; ++i) LinSysRes[i] += edgeResidualHost[i];
-  END_SU2_OMP_FOR
-
-  /*--- Edges with a non-physical reconstruction, as the CPU loop counts them. ---*/
-  SU2_OMP_FOR_STAT(omp_chunk_size)
-  for (unsigned long iEdge = 0; iEdge < geometry->GetnEdge(); ++iEdge) {
-    counterLocal += (nodes->NonPhysicalEdgeCounter[iEdge] > 0);
+  if (!implicit) {
+    SU2_OMP_FOR_STAT(omp_chunk_size)
+    for (unsigned long i = 0; i < nPoint * nVarLoc; ++i) LinSysRes[i] += edgeResidualHost[i];
+    END_SU2_OMP_FOR
   }
-  END_SU2_OMP_FOR
+
+  /*--- Edges with a non-physical reconstruction, counted on the device. ---*/
+  if (omp_get_thread_num() == 0) counterLocal = edgeNonPhysicalCount;
 
   FinalizeResidualComputation(geometry, false, counterLocal, config);
 }
 
 template <class V, ENUM_REGIME R>
-void CFVMFlowSolverBase<V, R>::JoinMatrixWithDevice(const CGeometry* geometry) {
+void CFVMFlowSolverBase<V, R>::PrepareImplicitOnDevice(CGeometry* geometry, CConfig* config) {
   SU2_ZONE_SCOPED
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
@@ -2201,16 +2422,83 @@ void CFVMFlowSolverBase<V, R>::JoinMatrixWithDevice(const CGeometry* geometry) {
       SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): the matrix was not assembled on the device in this iteration.",
                      CURRENT_FUNCTION);
     }
-    /*--- Where there is no time step the diagonal block of the host is the identity (replaces the one of the edges,
-     *    the off-diagonal blocks stay). ---*/
-    std::vector<unsigned long> identity;
-    for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
-      if (nodes->GetDelta_Time(iPoint) == 0.0) identity.push_back(iPoint);
-    }
-    Jacobian.JoinHostWithDevice(identity);
+    auto& d = *deviceData;
+
+    /*--- What the host did at the boundary points: the rows of the residual, the matrix. ---*/
+    flowState->UploadResidualRows(&LinSysRes[0], LinSysRes.GetDevicePointer());
+    flowState->UploadOldRows(nodes->GetSolution_OldMatrix().data(), d.solutionOld.DeviceData());
+    Jacobian.JoinBoundaryWithDevice();
+    Jacobian.RecordRowDeletes(false);
+    flowState->SetWallMomentumOldToZero(d.solutionOld.DeviceData());
+
+    /*--- Vol/dt in the diagonal, right hand side, initial guess, norms. ---*/
+    deviceNorms = flowState->PrepareImplicitSystem(Jacobian.DeviceBlockArrays().d, LinSysRes.GetDevicePointer(),
+                                                   LinSysSol.GetDevicePointer());
     edgeAssembledOnDevice = false;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
+
+  /*--- The residual norms, as ResidualReductions_FromAllThreads does with the ones of the threads. ---*/
+  SetResToZero();
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    for (unsigned short iVar = 0; iVar < nVar; ++iVar) {
+      Residual_RMS[iVar] += deviceNorms.sumSquares[iVar];
+      const auto iPoint = deviceNorms.point[iVar];
+      AddRes_Max(iVar, deviceNorms.maximum[iVar], geometry->nodes->GetGlobalIndex(iPoint),
+                 geometry->nodes->GetCoord(iPoint));
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  SetResidual_RMS(geometry, config);
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::DeviceUpdateSolution() {
+  SU2_ZONE_SCOPED
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    auto& d = *deviceData;
+    flowState->UpdateSolution(d.solution.DeviceWrite(), d.solutionOld.DeviceRead(), LinSysSol.GetDevicePointer());
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::Set_OldSolution() {
+  if (flowState) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      auto& d = *deviceData;
+      flowState->SetOldSolution(d.solutionOld.DeviceWrite(), d.solution.DeviceRead());
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
+  CSolver::Set_OldSolution();
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::SyncHostFlowState(const CConfig* config) {
+  if (!flowState) return;
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    auto& d = *deviceData;
+    d.solution.ToHost();
+    d.primitives.ToHost();
+    d.velocity2.ToHost();
+    flowState->DownloadDeltaTime(nodes->GetDelta_TimeData(), nPointDomain);
+    if (config->GetBounded_Scalar() && edgeFluxDevice) edgeFluxDevice->DownloadMassFlux(EdgeMassFluxes.data());
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::SyncHostSolution() {
+  if (!flowState) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(deviceData->solution.ToHost();)
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::SolutionModifiedOnHost() {
+  if (!flowState) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(deviceData->solution.HostModified();)
 }
 #endif
 

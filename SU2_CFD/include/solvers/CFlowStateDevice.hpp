@@ -1,0 +1,256 @@
+/*!
+ * \file CFlowStateDevice.hpp
+ * \brief Device kernels for the flow state of the finest grid of the compressible flow solvers (CUDA_OFFLOAD=
+ *        FLUXES): the primitive variables of an ideal gas, the local time step, the spectral radius, pressure
+ *        sensor and undivided Laplacian of the JST scheme, the diagonal Vol/dt and the right hand side of the
+ *        implicit system with its residual norms, and the update of the solution with its under-relaxation.
+ * \details Every kernel does what the CPU code of CEulerVariable/CNSVariable::SetPrimVar,
+ *          CFVMFlowSolverBase::SetTime_Step_impl, SetMax_Eigenvalue_impl, SetCentered_Dissipation_Sensor_impl,
+ *          CEulerSolver::SetUndivided_Laplacian, PrepareImplicitIteration_impl and
+ *          CEulerSolver::ComputeUnderRelaxationFactor + CompleteImplicitIteration do, in the same order of the
+ *          operations for every point (the sums over the neighbors of a point follow the order of its adjacency).
+ *          The reductions (norms, min/max of the time step) use a fixed partition of the points and a fixed order of
+ *          combination, so they give the same result in every run.
+ *          The class owns the device arrays that have no host counterpart (spectral radius, sensor, Laplacian, time
+ *          step, under-relaxation, ...) and the staging buffers (page-locked) of the rows that are exchanged with the
+ *          host. The arrays of the solution and the primitives are given by the caller (device mirrors).
+ * \version 8.6.0 "Harrier"
+ *
+ * SU2 Project Website: https://su2code.github.io
+ *
+ * The SU2 Project is maintained by the SU2 Foundation
+ * (http://su2foundation.org)
+ *
+ * Copyright 2012-2026, SU2 Contributors (cf. AUTHORS.md)
+ *
+ * SU2 is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * SU2 is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#pragma once
+
+#include "../../../Common/include/code_config.hpp"
+
+/*--- Only exists in builds with CUDA that are not AD builds, the header is empty otherwise. ---*/
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "../../../Common/include/geometry/CGeometryDevice.hpp"
+#include "../../../Common/include/option_structure.hpp"
+
+namespace flow_gpu {
+
+/*!
+ * \brief The fluid model of the finest grid as data: an ideal gas (CIdealGas) with the viscosity and conductivity
+ *        models that are used by the compressible Navier-Stokes solvers. Filled by the host from the configuration,
+ *        with the same values that CFluidModel::MakeLaminarViscosityModel and MakeThermalConductivityModel read.
+ */
+struct FluidParams {
+  double gamma = 1.4;        /*!< \brief Ratio of specific heats of the CIdealGas. */
+  double gasConstant = 287.0;/*!< \brief Gas constant (non-dimensional). */
+
+  enum Viscosity { NO_VISCOSITY = 0, CONSTANT_VISCOSITY, SUTHERLAND };
+  int viscosity = NO_VISCOSITY;
+  double muConstant = 0.0;   /*!< \brief Constant viscosity. */
+  double muRef = 0.0;        /*!< \brief Sutherland: reference viscosity, ... */
+  double tRef = 1.0;         /*!< \brief ... reference temperature, ... */
+  double sRef = 0.0;         /*!< \brief ... and Sutherland constant. */
+
+  /*--- The "RANS" variants of the models of the CPU add the eddy viscosity of the fluid model (CFluidModel::Mu_Turb,
+   *    which the flow solver never sets: zero), keeping the arithmetic of the CPU means evaluating them as well. ---*/
+  enum Conductivity { NO_CONDUCTIVITY = 0, CONSTANT_PRANDTL, CONSTANT_PRANDTL_RANS, CONSTANT_CONDUCTIVITY,
+                      CONSTANT_CONDUCTIVITY_RANS };
+  int conductivity = NO_CONDUCTIVITY;
+  double prandtlLam = 0.72, prandtlTurb = 0.9, ktConstant = 0.0;
+};
+
+/*!
+ * \brief What the kernels need to know of the problem.
+ */
+struct Setup {
+  size_t nDim = 3;                /*!< \brief 2 or 3, the number of variables is nDim + 2, of primitives nDim + 9. */
+  bool viscous = false;           /*!< \brief Navier-Stokes or RANS. */
+  bool turbulent = false;         /*!< \brief The eddy viscosity of a turbulence model is an input of the primitives. */
+  bool kineticEnergy = false;     /*!< \brief The turbulent kinetic energy is an input of the primitives (SST). */
+  FluidParams fluid;
+  double gamma = 1.4;             /*!< \brief CEulerSolver::Gamma, used by the viscous spectral radius. */
+  double prandtlTurb = 0.9;       /*!< \brief CEulerSolver::Prandtl_Turb, used by the viscous spectral radius. */
+  double maxDeltaTime = 1.0e30;   /*!< \brief CConfig::GetMax_DeltaTime. */
+  double maxUpdateFraction = 0.2; /*!< \brief CConfig::GetMaxUpdateFractionFlow. */
+};
+
+/*! \brief Whether a boundary condition of this kind adds to the spectral radius of its points (the time step and the
+ *         JST eigenvalue skip the markers of these kinds, as on the CPU). */
+inline bool MarkerContributesToSpectralRadius(unsigned short kindBC) {
+  return kindBC != INTERNAL_BOUNDARY && kindBC != SYMMETRY_PLANE && kindBC != EULER_WALL &&
+         kindBC != NEARFIELD_BOUNDARY && kindBC != PERIODIC_BOUNDARY;
+}
+
+/*! \brief Min and max of the local time step before the cap of CConfig::GetMax_DeltaTime (of the domain points). */
+struct TimeStepRange {
+  double min = 1.0e30, max = 0.0;
+};
+
+/*! \brief Residual norms of the domain points of the right hand side of the system: per variable the sum of the
+ *         squares, the maximum of the absolute value and the point where it is (the first one in case of a tie). */
+struct ResidualNorms {
+  std::vector<double> sumSquares, maximum;
+  std::vector<unsigned long> point;
+};
+
+/*! \brief Bytes copied between the host and the device by the object, by kind. */
+struct TransferCounters {
+  size_t stateRowsDown = 0;     /*!< \brief Rows of the solution and primitives of the points of the boundary conditions. */
+  size_t oldRowsUp = 0;         /*!< \brief Rows of the old solution of the projected points, back to the device. */
+  size_t residualRowsDown = 0;  /*!< \brief Rows of the residual of the boundary points, brought to the host. */
+  size_t residualRowsUp = 0;    /*!< \brief Rows of the residual of the boundary points, back to the device. */
+  size_t turbulenceUp = 0;      /*!< \brief Eddy viscosity and turbulent kinetic energy of the turbulence model. */
+  size_t cflUp = 0;             /*!< \brief Local CFL numbers (only when they changed). */
+  size_t scalarsDown = 0;       /*!< \brief Partial results of the reductions, counters. */
+  size_t timeStepDown = 0;      /*!< \brief The time step of the points, for the solvers that read it on the host. */
+};
+
+/*!
+ * \class CFlowStateDevice
+ * \brief See the description of the file. One object per finest grid and rank. Not thread safe: call from one thread.
+ */
+class CFlowStateDevice {
+ public:
+  /*!
+   * \param[in] geometry - Device copy of the finest grid.
+   * \param[in] setup - Dimension, fluid model and constants.
+   * \param[in] physicalBoundary - One flag per point (including halos): CPoint::GetPhysicalBoundary.
+   * \param[in] stateRows - Points whose rows of the solution and primitives the host reads while it applies the
+   *            boundary conditions (the points of the markers and their normal neighbors, halos included).
+   * \param[in] residualRows - Domain points whose rows of the residual the host boundary conditions modify.
+   * \param[in] viscousWallPoints - Domain points of the no-slip walls (the strong boundary condition sets the
+   *            momentum of the old solution to zero there).
+   * \param[in] projectedPoints - Domain points of the symmetry planes and Euler walls (the boundary condition removes
+   *            the normal momentum from the old solution, the update of the solution is relative to it).
+   */
+  CFlowStateDevice(const CGeometryDevice& geometry, const Setup& setup, const std::vector<uint8_t>& physicalBoundary,
+                   const std::vector<unsigned long>& stateRows, const std::vector<unsigned long>& residualRows,
+                   const std::vector<unsigned long>& viscousWallPoints,
+                   const std::vector<unsigned long>& projectedPoints = {});
+  ~CFlowStateDevice();
+  CFlowStateDevice(const CFlowStateDevice&) = delete;
+  CFlowStateDevice& operator=(const CFlowStateDevice&) = delete;
+
+  /*!
+   * \brief Eddy viscosity (and turbulent kinetic energy, if the setup has it) of the turbulence model, nPoint values
+   *        each. They are copied to the device if they differ from the ones copied before.
+   */
+  void SetTurbulenceInputs(const double* muT, const double* kineticEnergy);
+
+  /*!
+   * \brief Primitive variables of all the points (halos included) from the solution, as CEulerVariable::SetPrimVar
+   *        and CNSVariable::SetPrimVar do (ideal gas). Where the state is not physical the solution is restored from
+   *        the old one, as they do. Writes primitives (all the columns that the CPU writes), velocity2, and the
+   *        solution of the non-physical points.
+   * \return Number of points with a non-physical state.
+   */
+  unsigned long ComputePrimitives(double* solution, const double* solutionOld, double* primitives, double* velocity2);
+
+  /*!
+   * \brief Spectral radius of the JST scheme (SetMax_Eigenvalue_impl) of the domain points, and the halo exchange.
+   */
+  void ComputeSpectralRadius(const double* primitives);
+
+  /*!
+   * \brief Pressure sensor (SetCentered_Dissipation_Sensor_impl, JST) and undivided Laplacian
+   *        (CEulerSolver::SetUndivided_Laplacian) of the domain points, and the halo exchanges.
+   */
+  void ComputeSensorAndLaplacian(const double* solution, const double* primitives);
+
+  const double* Lambda() const;     /*!< \brief Spectral radius of the points (JST). */
+  const double* Sensor() const;     /*!< \brief Pressure sensor of the points (JST). */
+  const double* Laplacian() const;  /*!< \brief Undivided Laplacian of the points (JST), nVar columns. */
+
+  /*!
+   * \brief Local time step of the domain points (CFVMFlowSolverBase::SetTime_Step_impl, steady problems): inviscid
+   *        and viscous spectral radius from the edges and the boundary vertices, then the time step with the local
+   *        CFL number. The local CFL numbers are copied to the device if they changed since the last call.
+   * \param[in] localCFL - Host array, nPoint values.
+   * \return Min and max of the time step of the domain points (of this rank), before the cap.
+   */
+  TimeStepRange ComputeTimeStep(const double* solution, const double* primitives, const double* localCFL);
+
+  const double* DeltaTime() const;  /*!< \brief Time step of the points (zero where the volume is zero). */
+
+  /*!
+   * \brief Copy of the time step of the domain points to the host.
+   */
+  void DownloadDeltaTime(double* host, size_t nPointDomain);
+
+  /*!
+   * \brief Adds Vol/dt to the diagonal blocks (CFVMFlowSolverBase::PrepareImplicitIteration_impl: where the time
+   *        step is zero the block is the identity), sets the right hand side to -residual and the initial guess to
+   *        zero, and computes the norms of the right hand side. The rows of the halo points are set to zero.
+   * \param[in,out] diagonal - Device diagonal blocks of the matrix, nPoint blocks of nVar x nVar.
+   * \param[in,out] residual - Device residual, replaced by the right hand side.
+   * \param[out] increment - Device vector of the solution of the linear system, set to zero.
+   */
+  ResidualNorms PrepareImplicitSystem(double* diagonal, double* residual, double* increment);
+
+  /*!
+   * \brief Under-relaxation factor of every domain point (CEulerSolver::ComputeUnderRelaxationFactor), update of the
+   *        solution (CompleteImplicitIteration: CVariable::AddSolution sets solution = old solution + relaxation *
+   *        increment), and halo exchange of the new solution.
+   */
+  void UpdateSolution(double* solution, const double* solutionOld, const double* increment);
+
+  /*! \brief Rows of the old solution of the projected points, to the host and back (the symmetry planes and Euler
+   *         walls read and modify them). */
+  void DownloadOldRows(const double* solutionOld, double* hostSolutionOld);
+  void UploadOldRows(const double* hostSolutionOld, double* solutionOld);
+
+  /*! \brief The old solution is the current one (CVariable::Set_OldSolution), nPoint x nVar values. */
+  void SetOldSolution(double* solutionOld, const double* solution);
+
+  /*! \brief The strong no-slip condition: the momentum of the old solution of the walls is zero. */
+  void SetWallMomentumOldToZero(double* solutionOld);
+
+  /*!
+   * \brief Rows of the solution, the primitives and velocity2 of the stateRows points to the host (host arrays with
+   *        the layout of the device ones).
+   */
+  void DownloadStateRows(const double* solution, double* hostSolution, const double* primitives,
+                         double* hostPrimitives, const double* velocity2, double* hostVelocity2);
+
+  /*! \brief Rows of the residual of the residualRows points to the host. */
+  void DownloadResidualRows(const double* residual, double* hostResidual);
+
+  /*! \brief Rows of the residual of the residualRows points from the host. */
+  void UploadResidualRows(const double* hostResidual, double* residual);
+
+  const TransferCounters& Transfers() const;
+
+  size_t GetNVar() const;
+  size_t GetNPrim() const;
+
+  /*! \brief Number of points whose rows are exchanged by DownloadStateRows, DownloadResidualRows. */
+  size_t NumStateRows() const;
+  size_t NumResidualRows() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+};
+
+}  // namespace flow_gpu
+
+#endif  // SU2_ENABLE_GEOMETRY_DEVICE

@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
 
 #include "../../include/linear_algebra/CMatrixInverse.hpp"
@@ -1128,6 +1129,33 @@ __global__ void AddArrayKernel(T* __restrict__ dst, const T* __restrict__ src, u
   if (i < n) dst[i] += src[i];
 }
 
+/*--- dst[idx[b] * blkSz + k] += pack[b * blkSz + k]. The indices are unique. ---*/
+template <class T>
+__global__ void AddBlocksKernel(T* __restrict__ dst, const unsigned long* __restrict__ idx, unsigned long nBlocks,
+                                unsigned long blkSz, const T* __restrict__ pack) {
+  const unsigned long i = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nBlocks * blkSz) return;
+  dst[idx[i / blkSz] * blkSz + i % blkSz] += pack[i];
+}
+
+/*--- CSysMatrix::DeleteValsRowi on the device, for the recorded (block row, row) pairs. One thread per pair. ---*/
+template <class T>
+__global__ void DeleteRowsKernel(T* __restrict__ d, T* __restrict__ l, T* __restrict__ u,
+                                 const su2uint* __restrict__ rowPtrL, const su2uint* __restrict__ rowPtrU,
+                                 unsigned long nVar, unsigned long nEqn, const unsigned long* __restrict__ points,
+                                 const unsigned long* __restrict__ rows, unsigned long n) {
+  const unsigned long i = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const unsigned long blkSz = nVar * nEqn, p = points[i], row = rows[i];
+  T* dd = d + p * blkSz;
+  for (unsigned long c = 0; c < nEqn; ++c) dd[row * nEqn + c] = 0.0;
+  dd[row * nEqn + row] = 1.0;
+  for (auto k = rowPtrL[p]; k < rowPtrL[p + 1]; ++k)
+    for (unsigned long c = 0; c < nEqn; ++c) l[k * blkSz + row * nEqn + c] = 0;
+  for (auto k = rowPtrU[p]; k < rowPtrU[p + 1]; ++k)
+    for (unsigned long c = 0; c < nEqn; ++c) u[k * blkSz + row * nEqn + c] = 0;
+}
+
 constexpr unsigned kJoinThreads = 256;
 
 inline unsigned JoinBlocks(unsigned long n) { return static_cast<unsigned>((n + kJoinThreads - 1) / kJoinThreads); }
@@ -1148,6 +1176,21 @@ struct CSysMatrix<ScalarType>::DeviceJoin {
   ScalarType* dExtraPack = nullptr;
   size_t extraCapacity = 0;  /*!< \brief Blocks that the extra buffers can hold. */
 
+  /*--- Boundary join (SetBoundaryJoin): the points whose host diagonal block is added, the delete-only points
+   *    and the rows deleted there. ---*/
+  std::vector<unsigned long> addPoints;
+  unsigned long* dAddPoints = nullptr;
+  ScalarType* dAddPack = nullptr;  /*!< \brief Device pack of the host diagonal blocks of the added points. */
+  ScalarType* hAddPack = nullptr;  /*!< \brief Host (page-locked) pack of the same. */
+  std::vector<uint8_t> deleteOnly; /*!< \brief One flag per domain point. */
+  std::vector<unsigned long> recPoints, recRows;
+  std::mutex recMutex;
+  su2uint* dRowPtrL = nullptr;
+  su2uint* dRowPtrU = nullptr;
+  unsigned long* dRecPoints = nullptr;
+  unsigned long* dRecRows = nullptr;
+  size_t recCapacity = 0;
+
   size_t PackBlocks() const { return points.size() + lIdx.size() + uIdx.size(); }
 
   ~DeviceJoin() {
@@ -1158,7 +1201,14 @@ struct CSysMatrix<ScalarType>::DeviceJoin {
     cudaFree(dHostD);
     cudaFree(dExtra);
     cudaFree(dExtraPack);
+    cudaFree(dAddPoints);
+    cudaFree(dAddPack);
+    cudaFree(dRowPtrL);
+    cudaFree(dRowPtrU);
+    cudaFree(dRecPoints);
+    cudaFree(dRecRows);
     if (hPack != nullptr) cudaFreeHost(hPack);
+    if (hAddPack != nullptr) cudaFreeHost(hAddPack);
   }
 };
 
@@ -1291,7 +1341,120 @@ void CSysMatrix<ScalarType>::JoinHostWithDevice(const std::vector<unsigned long>
   device_assembled = true;
 }
 
+template <class ScalarType>
+void CSysMatrix<ScalarType>::SetBoundaryJoin(const std::vector<unsigned long>& projected,
+                                             const std::vector<unsigned long>& deleted,
+                                             const std::vector<unsigned long>& added) {
+  SU2_ZONE_SCOPED
+  SetRewrittenRows(projected);
+  auto& j = *join;
+  const size_t blk = nVar * nEqn;
+
+  std::vector<char> isProjected(nPointDomain, 0);
+  for (const auto p : j.points) isProjected[p] = 1;
+
+  j.deleteOnly.assign(nPointDomain, 0);
+  for (const auto p : deleted) {
+    if (p < nPointDomain && !isProjected[p]) j.deleteOnly[p] = 1;
+  }
+
+  j.addPoints.clear();
+  for (const auto p : added) {
+    if (p < nPointDomain && !isProjected[p]) j.addPoints.push_back(p);
+  }
+  std::sort(j.addPoints.begin(), j.addPoints.end());
+  j.addPoints.erase(std::unique(j.addPoints.begin(), j.addPoints.end()), j.addPoints.end());
+
+  const size_t nAdd = j.addPoints.size();
+  gpuErrChk(cudaMalloc(&j.dAddPoints, std::max<size_t>(nAdd, 1) * sizeof(unsigned long)));
+  if (nAdd > 0) {
+    gpuErrChk(cudaMemcpy(j.dAddPoints, j.addPoints.data(), nAdd * sizeof(unsigned long), cudaMemcpyHostToDevice));
+  }
+  gpuErrChk(cudaMalloc(&j.dAddPack, std::max<size_t>(nAdd, 1) * blk * sizeof(ScalarType)));
+  gpuErrChk(cudaMallocHost(&j.hAddPack, std::max<size_t>(nAdd, 1) * blk * sizeof(ScalarType)));
+
+  /*--- Row pointers of L and U, to delete rows. ---*/
+  gpuErrChk(cudaMalloc(&j.dRowPtrL, (nPointDomain + 1) * sizeof(su2uint)));
+  gpuErrChk(cudaMalloc(&j.dRowPtrU, (nPointDomain + 1) * sizeof(su2uint)));
+  gpuErrChk(cudaMemcpy(j.dRowPtrL, mat.row_ptr_l, (nPointDomain + 1) * sizeof(su2uint), cudaMemcpyHostToDevice));
+  gpuErrChk(cudaMemcpy(j.dRowPtrU, mat.row_ptr_u, (nPointDomain + 1) * sizeof(su2uint), cudaMemcpyHostToDevice));
+}
+
+template <class ScalarType>
+void CSysMatrix<ScalarType>::RecordRowDelete(unsigned long block_i, unsigned long row) {
+  if (join == nullptr || block_i >= join->deleteOnly.size() || !join->deleteOnly[block_i]) return;
+  std::lock_guard<std::mutex> lock(join->recMutex);
+  join->recPoints.push_back(block_i);
+  join->recRows.push_back(row);
+}
+
+template <class ScalarType>
+void CSysMatrix<ScalarType>::JoinBoundaryWithDevice() {
+  SU2_ZONE_SCOPED
+  if (join == nullptr) SetBoundaryJoin({}, {}, {});
+  auto& j = *join;
+  const size_t blk = nVar * nEqn;
+
+  /*--- The host diagonal blocks of the points where the host added to them are added to the device ones. ---*/
+  const auto nAdd = j.addPoints.size();
+  if (nAdd > 0) {
+    for (size_t i = 0; i < nAdd; ++i) std::memcpy(j.hAddPack + i * blk, &mat.d[j.addPoints[i] * blk], blk * sizeof(ScalarType));
+    gpuErrChk(cudaMemcpy(j.dAddPack, j.hAddPack, nAdd * blk * sizeof(ScalarType), cudaMemcpyHostToDevice));
+    transfer_stats.joinDiagonal += nAdd * blk * sizeof(ScalarType);
+    AddBlocksKernel<<<JoinBlocks(nAdd * blk), kJoinThreads>>>(gpu.d, j.dAddPoints, nAdd, blk, j.dAddPack);
+  }
+
+  /*--- The rows that the host rewrote replace the ones of the device. ---*/
+  const auto nD = j.points.size(), nL = j.lIdx.size(), nU = j.uIdx.size();
+  if (j.PackBlocks() > 0) {
+    ScalarType* pack = j.hPack;
+    for (size_t i = 0; i < nD; ++i) std::memcpy(pack + i * blk, &mat.d[j.points[i] * blk], blk * sizeof(ScalarType));
+    pack += nD * blk;
+    for (size_t i = 0; i < nL; ++i) std::memcpy(pack + i * blk, &mat.l[j.lIdx[i] * blk], blk * sizeof(ScalarType));
+    pack += nL * blk;
+    for (size_t i = 0; i < nU; ++i) std::memcpy(pack + i * blk, &mat.u[j.uIdx[i] * blk], blk * sizeof(ScalarType));
+
+    const size_t bytes = j.PackBlocks() * blk * sizeof(ScalarType);
+    gpuErrChk(cudaMemcpy(j.dPack, j.hPack, bytes, cudaMemcpyHostToDevice));
+    transfer_stats.joinRows += bytes;
+    if (nD) ScatterBlocksKernel<<<JoinBlocks(nD * blk), kJoinThreads>>>(gpu.d, j.dPoints, nD, blk, j.dPack);
+    if (nL) ScatterBlocksKernel<<<JoinBlocks(nL * blk), kJoinThreads>>>(gpu.l, j.dL, nL, blk, j.dPack + nD * blk);
+    if (nU) {
+      ScatterBlocksKernel<<<JoinBlocks(nU * blk), kJoinThreads>>>(gpu.u, j.dU, nU, blk, j.dPack + (nD + nL) * blk);
+    }
+  }
+
+  /*--- The rows that the no-slip walls deleted, on the device (the rows of the points that the host rewrote were
+   *    deleted on the host, and are not recorded). ---*/
+  const size_t nRec = j.recPoints.size();
+  if (nRec > 0) {
+    if (j.recCapacity < nRec) {
+      cudaFree(j.dRecPoints);
+      cudaFree(j.dRecRows);
+      gpuErrChk(cudaMalloc(&j.dRecPoints, nRec * sizeof(unsigned long)));
+      gpuErrChk(cudaMalloc(&j.dRecRows, nRec * sizeof(unsigned long)));
+      j.recCapacity = nRec;
+    }
+    gpuErrChk(cudaMemcpy(j.dRecPoints, j.recPoints.data(), nRec * sizeof(unsigned long), cudaMemcpyHostToDevice));
+    gpuErrChk(cudaMemcpy(j.dRecRows, j.recRows.data(), nRec * sizeof(unsigned long), cudaMemcpyHostToDevice));
+    transfer_stats.joinRows += 2 * nRec * sizeof(unsigned long);
+    DeleteRowsKernel<<<JoinBlocks(nRec), kJoinThreads>>>(gpu.d, gpu.l, gpu.u, j.dRowPtrL, j.dRowPtrU, nVar, nEqn,
+                                                         j.dRecPoints, j.dRecRows, nRec);
+    j.recPoints.clear();
+    j.recRows.clear();
+  }
+
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
+  device_assembled = true;
+}
+
 #define INSTANTIATE_MATRIX(TYPE)                                                            \
+template void CSysMatrix<TYPE>::SetBoundaryJoin(const std::vector<unsigned long>&,          \
+                                                const std::vector<unsigned long>&,          \
+                                                const std::vector<unsigned long>&);         \
+template void CSysMatrix<TYPE>::RecordRowDelete(unsigned long, unsigned long);              \
+template void CSysMatrix<TYPE>::JoinBoundaryWithDevice();                                   \
 template void CSysMatrix<TYPE>::SetRewrittenRows(const std::vector<unsigned long>&);        \
 template void CSysMatrix<TYPE>::DownloadRewrittenRows();                                    \
 template void CSysMatrix<TYPE>::JoinHostWithDevice(const std::vector<unsigned long>&);      \
