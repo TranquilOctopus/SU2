@@ -50,7 +50,8 @@ if get_option('enable-cuda')
                           'Common/containers/CDeviceMirror_kernels.cu',
                           'Common/geometry/CGeometryDevice_tests.cpp',
                           'SU2_CFD/gradients_gpu.cpp',
-                          'SU2_CFD/limiters_gpu.cpp'])
+                          'SU2_CFD/limiters_gpu.cpp',
+                          'SU2_CFD/numerics_simd_gpu.cpp'])
   su2_cuda_test_args = ['-DSU2_GPU_CHECK_STALE']
   foreach arg : su2_cpp_args
     if arg.startswith('-D') or arg.startswith('-U')

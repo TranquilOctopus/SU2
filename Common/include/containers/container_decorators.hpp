@@ -149,6 +149,11 @@ class C3DContainerDecorator {
   Index cols() const noexcept { return m_innerSz; }
 
   /*!
+   * \brief Number of values stored per outer index (the row length of the 2D storage, rows() * cols()).
+   */
+  Index outerStride() const noexcept { return m_storage.cols(); }
+
+  /*!
    * \brief Element-wise access.
    */
   Scalar& operator()(Index i, Index j, Index k) noexcept { return m_storage(i, j * m_innerSz + k); }
@@ -197,6 +202,7 @@ class C3DContainerDecorator {
    * \brief Raw data access, for Python wrapper.
    */
   FORCEINLINE Scalar* data() { return m_storage.data(); }
+  FORCEINLINE const Scalar* data() const { return m_storage.data(); }
 };
 
 /*!

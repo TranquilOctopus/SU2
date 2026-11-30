@@ -29,66 +29,71 @@
 
 #include "../CNumericsSIMD.hpp"
 #include "../util.hpp"
+#include "edge_data.hpp"
 
 /*!
  * \brief Type to store compressible primitive variables and access them by name.
+ * \tparam Real_ - Type of the values: a SIMD array (pack of edges, default) or a scalar (one edge).
  */
-template<size_t nDim_, size_t nVar_>
+template<size_t nDim_, size_t nVar_, class Real_ = Double>
 struct CCompressiblePrimitives {
+  using Real = Real_;
   static constexpr size_t nDim = nDim_;
   static constexpr size_t nVar = nVar_;
-  VectorDbl<nVar> all;
-  FORCEINLINE Double& temperature() { return all(0); }
-  FORCEINLINE Double& pressure() { return all(nDim+1); }
-  FORCEINLINE Double& density() { return all(nDim+2); }
-  FORCEINLINE Double& enthalpy() { return all(nDim+3); }
-  FORCEINLINE Double& velocity(size_t iDim) { return all(iDim+1); }
-  FORCEINLINE const Double& temperature() const { return all(0); }
-  FORCEINLINE const Double& pressure() const { return all(nDim+1); }
-  FORCEINLINE const Double& density() const { return all(nDim+2); }
-  FORCEINLINE const Double& enthalpy() const { return all(nDim+3); }
-  FORCEINLINE const Double& velocity(size_t iDim) const { return all(iDim+1); }
-  FORCEINLINE const Double* velocity() const { return &velocity(0); }
+  Vector<Real, nVar> all;
+  SU2_HOST_DEVICE FORCEINLINE Real& temperature() { return all(0); }
+  SU2_HOST_DEVICE FORCEINLINE Real& pressure() { return all(nDim+1); }
+  SU2_HOST_DEVICE FORCEINLINE Real& density() { return all(nDim+2); }
+  SU2_HOST_DEVICE FORCEINLINE Real& enthalpy() { return all(nDim+3); }
+  SU2_HOST_DEVICE FORCEINLINE Real& velocity(size_t iDim) { return all(iDim+1); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& temperature() const { return all(0); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& pressure() const { return all(nDim+1); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& density() const { return all(nDim+2); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& enthalpy() const { return all(nDim+3); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& velocity(size_t iDim) const { return all(iDim+1); }
+  SU2_HOST_DEVICE FORCEINLINE const Real* velocity() const { return &velocity(0); }
 
   /*--- Un-reconstructed variables. ---*/
-  FORCEINLINE Double& speedSound() { return all(nDim+4); }
-  FORCEINLINE Double& laminarVisc() { return all(nDim+5); }
-  FORCEINLINE Double& eddyVisc() { return all(nDim+6); }
-  FORCEINLINE Double& thermalCond() { return all(nDim+7); }
-  FORCEINLINE Double& cp() { return all(nDim+8); }
-  FORCEINLINE const Double& speedSound() const { return all(nDim+4); }
-  FORCEINLINE const Double& laminarVisc() const { return all(nDim+5); }
-  FORCEINLINE const Double& eddyVisc() const { return all(nDim+6); }
-  FORCEINLINE const Double& thermalCond() const { return all(nDim+7); }
-  FORCEINLINE const Double& cp() const { return all(nDim+8); }
+  SU2_HOST_DEVICE FORCEINLINE Real& speedSound() { return all(nDim+4); }
+  SU2_HOST_DEVICE FORCEINLINE Real& laminarVisc() { return all(nDim+5); }
+  SU2_HOST_DEVICE FORCEINLINE Real& eddyVisc() { return all(nDim+6); }
+  SU2_HOST_DEVICE FORCEINLINE Real& thermalCond() { return all(nDim+7); }
+  SU2_HOST_DEVICE FORCEINLINE Real& cp() { return all(nDim+8); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& speedSound() const { return all(nDim+4); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& laminarVisc() const { return all(nDim+5); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& eddyVisc() const { return all(nDim+6); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& thermalCond() const { return all(nDim+7); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& cp() const { return all(nDim+8); }
 };
 
 /*!
  * \brief Type to store compressible conservative (i.e. solution) variables.
  */
-template<size_t nDim_>
+template<size_t nDim_, class Real_ = Double>
 struct CCompressibleConservatives {
+  using Real = Real_;
   static constexpr size_t nDim = nDim_;
   static constexpr size_t nVar = nDim+2;
-  VectorDbl<nVar> all;
+  Vector<Real, nVar> all;
 
-  FORCEINLINE Double& density() { return all(0); }
-  FORCEINLINE Double& rhoEnergy() { return all(nDim+1); }
-  FORCEINLINE Double& momentum(size_t iDim) { return all(iDim+1); }
-  FORCEINLINE const Double& density() const { return all(0); }
-  FORCEINLINE const Double& rhoEnergy() const { return all(nDim+1); }
-  FORCEINLINE const Double& momentum(size_t iDim) const { return all(iDim+1); }
+  SU2_HOST_DEVICE FORCEINLINE Real& density() { return all(0); }
+  SU2_HOST_DEVICE FORCEINLINE Real& rhoEnergy() { return all(nDim+1); }
+  SU2_HOST_DEVICE FORCEINLINE Real& momentum(size_t iDim) { return all(iDim+1); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& density() const { return all(0); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& rhoEnergy() const { return all(nDim+1); }
+  SU2_HOST_DEVICE FORCEINLINE const Real& momentum(size_t iDim) const { return all(iDim+1); }
 
-  FORCEINLINE Double energy() const { return rhoEnergy() / density(); }
-  FORCEINLINE const Double* momentum() const { return &momentum(0); }
+  SU2_HOST_DEVICE FORCEINLINE Real energy() const { return rhoEnergy() / density(); }
+  SU2_HOST_DEVICE FORCEINLINE const Real* momentum() const { return &momentum(0); }
 };
 
 /*!
  * \brief Primitive to conservative conversion.
  */
-template<size_t nDim, size_t N>
-FORCEINLINE CCompressibleConservatives<nDim> compressibleConservatives(const CCompressiblePrimitives<nDim,N>& V) {
-  CCompressibleConservatives<nDim> U;
+template<size_t nDim, size_t N, class Real>
+SU2_HOST_DEVICE FORCEINLINE CCompressibleConservatives<nDim,Real> compressibleConservatives(
+    const CCompressiblePrimitives<nDim,N,Real>& V) {
+  CCompressibleConservatives<nDim,Real> U;
   U.density() = V.density();
   for (size_t iDim = 0; iDim < nDim; ++iDim) {
     U.momentum(iDim) = V.density() * V.velocity(iDim);
@@ -98,27 +103,40 @@ FORCEINLINE CCompressibleConservatives<nDim> compressibleConservatives(const CCo
 }
 
 /*!
+ * \brief Primitive to conservative conversion, in place (avoids the copy of the result of the above).
+ */
+template<size_t nDim, size_t N, class Real>
+SU2_HOST_DEVICE FORCEINLINE void compressibleConservatives(const CCompressiblePrimitives<nDim,N,Real>& V,
+                                                           CCompressibleConservatives<nDim,Real>& U) {
+  U.density() = V.density();
+  for (size_t iDim = 0; iDim < nDim; ++iDim) {
+    U.momentum(iDim) = V.density() * V.velocity(iDim);
+  }
+  U.rhoEnergy() = V.density() * V.enthalpy() - V.pressure();
+}
+
+/*!
  * \brief Roe-averaged variables.
  */
-template<size_t nDim>
+template<size_t nDim, class Real = Double>
 struct CRoeVariables {
-  Double density;
-  VectorDbl<nDim> velocity;
-  Double enthalpy;
-  Double speedSound;
-  Double projVel;
+  Real density;
+  Vector<Real, nDim> velocity;
+  Real enthalpy;
+  Real speedSound;
+  Real projVel;
 };
 
 /*!
  * \brief Compute Roe-averaged variables from pair of primitive variables.
  */
-template<size_t nDim, class PrimVarType>
-FORCEINLINE CRoeVariables<nDim> roeAveragedVariables(const Double& gamma,
-                                                     const CPair<PrimVarType>& V,
-                                                     const VectorDbl<nDim>& normal) {
-  CRoeVariables<nDim> roeAvg;
-  Double R = sqrt(V.j.density() / V.i.density());
-  Double D = 1 / (R+1);
+template<size_t nDim, class Real, class PrimVarType>
+SU2_HOST_DEVICE FORCEINLINE CRoeVariables<nDim,Real> roeAveragedVariables(const CNonDeduced<Real>& gamma,
+                                                                          const CPair<PrimVarType>& V,
+                                                                          const Vector<Real,nDim>& normal) {
+  CRoeVariables<nDim,Real> roeAvg;
+  Real R = sqrt(V.j.density() / V.i.density());
+  Real D = 1 / (R+1);
   roeAvg.density = R * V.i.density();
   for (size_t iDim = 0; iDim < nDim; ++iDim) {
     roeAvg.velocity(iDim) = (R*V.j.velocity(iDim) + V.i.velocity(iDim)) * D;

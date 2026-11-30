@@ -76,8 +76,8 @@ class AccessorImpl {
    * Static size specializations use this do-nothing allocation macro.
    */
 #define DUMMY_ALLOCATOR                                              \
-  void m_allocate(size_t sz, Index_t rows, Index_t cols) noexcept {} \
-  void m_destroy() noexcept {}
+  SU2_HOST_DEVICE void m_allocate(size_t sz, Index_t rows, Index_t cols) noexcept {} \
+  SU2_HOST_DEVICE void m_destroy() noexcept {}
 
   /*!
    * Dynamic size specializations use this one, EXTRA is used to set some
@@ -143,13 +143,13 @@ class AccessorImpl {
    * Universal accessors return a raw pointer to the data.
    */
 #define UNIV_ACCESSORS                                      \
-  bool empty() const noexcept { return size() == 0; }       \
-  Scalar_t* data() noexcept { return m_data; }              \
-  const Scalar_t* data() const noexcept { return m_data; }  \
-  Scalar_t* begin() noexcept { return data(); }             \
-  const Scalar_t* begin() const noexcept { return data(); } \
-  Scalar_t* end() noexcept { return data() + size(); }      \
-  const Scalar_t* end() const noexcept { return data() + size(); }
+  SU2_HOST_DEVICE bool empty() const noexcept { return size() == 0; }       \
+  SU2_HOST_DEVICE Scalar_t* data() noexcept { return m_data; }              \
+  SU2_HOST_DEVICE const Scalar_t* data() const noexcept { return m_data; }  \
+  SU2_HOST_DEVICE Scalar_t* begin() noexcept { return data(); }             \
+  SU2_HOST_DEVICE const Scalar_t* begin() const noexcept { return data(); } \
+  SU2_HOST_DEVICE Scalar_t* end() noexcept { return data() + size(); }      \
+  SU2_HOST_DEVICE const Scalar_t* end() const noexcept { return data() + size(); }
 
   /*!
    * Operator (,) gives pointwise access, operator [] returns a pointer to the
@@ -157,11 +157,11 @@ class AccessorImpl {
    */
 #define MATRIX_ACCESSORS(M, N)                                                  \
   UNIV_ACCESSORS                                                                \
-  Index_t rows() const noexcept { return M; }                                   \
-  Index_t cols() const noexcept { return N; }                                   \
-  size_t size() const noexcept { return M * N; }                                \
+  SU2_HOST_DEVICE Index_t rows() const noexcept { return M; }                                   \
+  SU2_HOST_DEVICE Index_t cols() const noexcept { return N; }                                   \
+  SU2_HOST_DEVICE size_t size() const noexcept { return M * N; }                                \
                                                                                 \
-  const Scalar_t& operator()(const Index_t i, const Index_t j) const noexcept { \
+  SU2_HOST_DEVICE const Scalar_t& operator()(const Index_t i, const Index_t j) const noexcept { \
     assert(i >= 0 && i < M && j >= 0 && j < N);                                 \
     if constexpr (Store == StorageType::RowMajor) {                             \
       return m_data[i * N + j];                                                 \
@@ -170,12 +170,12 @@ class AccessorImpl {
     }                                                                           \
   }                                                                             \
                                                                                 \
-  Scalar_t& operator()(const Index_t i, const Index_t j) noexcept {             \
+  SU2_HOST_DEVICE Scalar_t& operator()(const Index_t i, const Index_t j) noexcept {             \
     const AccessorImpl& const_this = *this;                                     \
     return const_cast<Scalar_t&>(const_this(i, j));                             \
   }                                                                             \
                                                                                 \
-  const Scalar_t* operator[](const Index_t k) const noexcept {                  \
+  SU2_HOST_DEVICE const Scalar_t* operator[](const Index_t k) const noexcept {                  \
     if constexpr (Store == StorageType::RowMajor) {                             \
       assert(k >= 0 && k < M);                                                  \
       return &m_data[k * N];                                                    \
@@ -185,7 +185,7 @@ class AccessorImpl {
     }                                                                           \
   }                                                                             \
                                                                                 \
-  Scalar_t* operator[](const Index_t k) noexcept {                              \
+  SU2_HOST_DEVICE Scalar_t* operator[](const Index_t k) noexcept {                              \
     const AccessorImpl& const_this = *this;                                     \
     return const_cast<Scalar_t*>(const_this[k]);                                \
   }
@@ -195,26 +195,26 @@ class AccessorImpl {
    */
 #define VECTOR_ACCESSORS(M, ROWMAJOR)                          \
   UNIV_ACCESSORS                                               \
-  Index_t rows() const noexcept { return ROWMAJOR ? 1 : M; }   \
-  Index_t cols() const noexcept { return ROWMAJOR ? M : 1; }   \
-  size_t size() const noexcept { return M; }                   \
+  SU2_HOST_DEVICE Index_t rows() const noexcept { return ROWMAJOR ? 1 : M; }   \
+  SU2_HOST_DEVICE Index_t cols() const noexcept { return ROWMAJOR ? M : 1; }   \
+  SU2_HOST_DEVICE size_t size() const noexcept { return M; }                   \
                                                                \
-  Scalar_t& operator()(const Index_t i) noexcept {             \
+  SU2_HOST_DEVICE Scalar_t& operator()(const Index_t i) noexcept {             \
     assert(i >= 0 && i < M);                                   \
     return m_data[i];                                          \
   }                                                            \
                                                                \
-  const Scalar_t& operator()(const Index_t i) const noexcept { \
+  SU2_HOST_DEVICE const Scalar_t& operator()(const Index_t i) const noexcept { \
     assert(i >= 0 && i < M);                                   \
     return m_data[i];                                          \
   }                                                            \
                                                                \
-  Scalar_t& operator[](const Index_t i) noexcept {             \
+  SU2_HOST_DEVICE Scalar_t& operator[](const Index_t i) noexcept {             \
     assert(i >= 0 && i < M);                                   \
     return m_data[i];                                          \
   }                                                            \
                                                                \
-  const Scalar_t& operator[](const Index_t i) const noexcept { \
+  SU2_HOST_DEVICE const Scalar_t& operator[](const Index_t i) const noexcept { \
     assert(i >= 0 && i < M);                                   \
     return m_data[i];                                          \
   }
@@ -455,7 +455,7 @@ class C2DContainer
   /*!
    * \brief Logic to resize data according to arguments, a non DynamicSize cannot be changed.
    */
-  size_t m_resize(Index_t rows, Index_t cols) noexcept {
+  SU2_HOST_DEVICE size_t m_resize(Index_t rows, Index_t cols) noexcept {
     /*--- fully static, no allocation needed ---*/
     if (StaticSize != DynamicSize) return StaticSize;
 
@@ -494,13 +494,13 @@ class C2DContainer
   /*!
    * \brief Default ctor.
    */
-  C2DContainer() noexcept : Base() {}
+  SU2_HOST_DEVICE C2DContainer() noexcept : Base() {}
 
   /*!
    * \brief Static-size ctor that leaves the data uninitialized, unlike the default ctor which
    *        value-initializes (zeroes) it. For hot-path temporaries that write before they read.
    */
-  explicit C2DContainer(C2DUninitialized) noexcept {
+  SU2_HOST_DEVICE explicit C2DContainer(C2DUninitialized) noexcept {
     static_assert(StaticRows != DynamicSize && StaticCols != DynamicSize, "Requires a static size.");
   }
 
@@ -513,7 +513,7 @@ class C2DContainer
   /*!
    * \brief Copy ctor.
    */
-  C2DContainer(const C2DContainer& other) noexcept : Base() {
+  SU2_HOST_DEVICE C2DContainer(const C2DContainer& other) noexcept : Base() {
     size_t sz = m_resize(other.rows(), other.cols());
     for (size_t i = 0; i < sz; ++i) m_data[i] = other.m_data[i];
   }
@@ -521,7 +521,7 @@ class C2DContainer
   /*!
    * \brief Copy assignment operator, no re-allocation if sizes do not change.
    */
-  C2DContainer& operator=(const C2DContainer& other) noexcept {
+  SU2_HOST_DEVICE C2DContainer& operator=(const C2DContainer& other) noexcept {
     size_t sz = m_resize(other.rows(), other.cols());
     for (size_t i = 0; i < sz; ++i) m_data[i] = other.m_data[i];
     return *this;
@@ -540,7 +540,7 @@ class C2DContainer
   /*!
    * \overload Set all entries to rhs value (syntax sugar, see "resize").
    */
-  C2DContainer& operator=(const Scalar_t& value) noexcept {
+  SU2_HOST_DEVICE C2DContainer& operator=(const Scalar_t& value) noexcept {
     setConstant(value);
     return *this;
   }
@@ -559,7 +559,7 @@ class C2DContainer
   /*!
    * \brief Set value of all entries to "value".
    */
-  void setConstant(const Scalar_t& value) noexcept {
+  SU2_HOST_DEVICE void setConstant(const Scalar_t& value) noexcept {
     // GCC 13 has a false-positive about overflow of memcpy due to size being uint64_t, and its memcpy just int64_t.
     SU2_IGNORE_WARNING("-Wstringop-overflow")
     for (size_t i = 0; i < size(); ++i) m_data[i] = value;

@@ -207,7 +207,7 @@ struct EdgeResidual {
  * \brief Dot product.
  */
 template <size_t nDim, class ForwardIterator, class T>
-FORCEINLINE auto dot(ForwardIterator iterator, const T* ptr) -> typename std::decay<decltype(*ptr)>::type {
+SU2_HOST_DEVICE FORCEINLINE auto dot(ForwardIterator iterator, const T* ptr) -> typename std::decay<decltype(*ptr)>::type {
   typename std::decay<decltype(*ptr)>::type sum = 0.0;
   for (size_t iDim = 0; iDim < nDim; ++iDim) {
     sum += *(iterator++) * ptr[iDim];
@@ -219,7 +219,7 @@ FORCEINLINE auto dot(ForwardIterator iterator, const T* ptr) -> typename std::de
  * \overload Dot product.
  */
 template <size_t nDim, class Double, class ForwardIterator>
-FORCEINLINE Double dot(ForwardIterator iterator, const Vector<Double, nDim>& vector) {
+SU2_HOST_DEVICE FORCEINLINE Double dot(ForwardIterator iterator, const Vector<Double, nDim>& vector) {
   return dot<nDim>(iterator, vector.data());
 }
 
@@ -227,7 +227,7 @@ FORCEINLINE Double dot(ForwardIterator iterator, const Vector<Double, nDim>& vec
  * \overload Dot product.
  */
 template <size_t nDim, class Double>
-FORCEINLINE Double dot(const Vector<Double, nDim>& a, const Vector<Double, nDim>& b) {
+SU2_HOST_DEVICE FORCEINLINE Double dot(const Vector<Double, nDim>& a, const Vector<Double, nDim>& b) {
   return dot<nDim>(a.data(), b.data());
 }
 
@@ -235,7 +235,7 @@ FORCEINLINE Double dot(const Vector<Double, nDim>& a, const Vector<Double, nDim>
  * \brief Squared norm.
  */
 template <size_t nDim, class ForwardIterator>
-FORCEINLINE auto squaredNorm(ForwardIterator iterator) -> typename std::decay<decltype(*iterator)>::type {
+SU2_HOST_DEVICE FORCEINLINE auto squaredNorm(ForwardIterator iterator) -> typename std::decay<decltype(*iterator)>::type {
   typename std::decay<decltype(*iterator)>::type sum = 0.0;
   for (size_t iDim = 0; iDim < nDim; ++iDim) {
     sum += pow(*(iterator++), 2);
@@ -247,7 +247,7 @@ FORCEINLINE auto squaredNorm(ForwardIterator iterator) -> typename std::decay<de
  * \overload Squared norm.
  */
 template <size_t nDim, class Double>
-FORCEINLINE Double squaredNorm(const Vector<Double, nDim>& vector) {
+SU2_HOST_DEVICE FORCEINLINE Double squaredNorm(const Vector<Double, nDim>& vector) {
   return squaredNorm<nDim>(vector.data());
 }
 
@@ -255,7 +255,7 @@ FORCEINLINE Double squaredNorm(const Vector<Double, nDim>& vector) {
  * \brief Tangential projection.
  */
 template <size_t nDim, class Double>
-FORCEINLINE Vector<Double, nDim> tangentProjection(const Matrix<Double, nDim, nDim>& tensor,
+SU2_HOST_DEVICE FORCEINLINE Vector<Double, nDim> tangentProjection(const Matrix<Double, nDim, nDim>& tensor,
                                                    const Vector<Double, nDim>& unitVector) {
   Vector<Double, nDim> proj;
   for (size_t iDim = 0; iDim < nDim; ++iDim) proj(iDim) = dot(tensor[iDim], unitVector);
@@ -271,7 +271,7 @@ FORCEINLINE Vector<Double, nDim> tangentProjection(const Matrix<Double, nDim, nD
  * \brief Vector norm.
  */
 template <size_t nDim, class Double>
-FORCEINLINE Double norm(const Vector<Double, nDim>& vector) {
+SU2_HOST_DEVICE FORCEINLINE Double norm(const Vector<Double, nDim>& vector) {
   return sqrt(squaredNorm(vector));
 }
 
@@ -281,7 +281,7 @@ FORCEINLINE Double norm(const Vector<Double, nDim>& vector) {
  *        2D container, or from index iPoint of a 1D container.
  */
 template <class Int, class Container, class Double = typename CValueTraits<Int>::Double>
-FORCEINLINE Double gatherVariables(Int iPoint, const Container& vars, size_t iVar = 0) {
+SU2_HOST_DEVICE FORCEINLINE Double gatherVariables(Int iPoint, const Container& vars, size_t iVar = 0) {
   return vars.template get<Vector<Double, 1>>(iPoint, iVar)(0);
 }
 
@@ -290,7 +290,7 @@ FORCEINLINE Double gatherVariables(Int iPoint, const Container& vars, size_t iVa
  *        iPoint of a 2D container.
  */
 template <size_t nVar, class Int, class Container, class Double = typename CValueTraits<Int>::Double>
-FORCEINLINE Vector<Double, nVar> gatherVariables(Int iPoint, const Container& vars, size_t iVar = 0) {
+SU2_HOST_DEVICE FORCEINLINE Vector<Double, nVar> gatherVariables(Int iPoint, const Container& vars, size_t iVar = 0) {
   return vars.template get<Vector<Double, nVar>>(iPoint, iVar);
 }
 
@@ -299,7 +299,7 @@ FORCEINLINE Vector<Double, nVar> gatherVariables(Int iPoint, const Container& va
  *        starting at middle index iRow.
  */
 template <size_t nRows, size_t nCols, class Int, class Container, class Double = typename CValueTraits<Int>::Double>
-FORCEINLINE Matrix<Double, nRows, nCols> gatherVariables(Int iPoint, const Container& vars, size_t iRow = 0) {
+SU2_HOST_DEVICE FORCEINLINE Matrix<Double, nRows, nCols> gatherVariables(Int iPoint, const Container& vars, size_t iRow = 0) {
   return vars.template get<Matrix<Double, nRows, nCols>>(iPoint, iRow);
 }
 #else
@@ -402,20 +402,12 @@ FORCEINLINE void stopPreacc(Vector<Double, nVar>& x) {
 }
 
 /*!
- * \brief Distance vector, from point i to point j of one container.
- */
-template <size_t nDim, class Int, class Container, class Double = typename CValueTraits<Int>::Double>
-FORCEINLINE Vector<Double, nDim> distanceVector(Int iPoint, Int jPoint, const Container& coords) {
-  return distanceVector<nDim>(iPoint, coords, jPoint, coords);
-}
-
-/*!
  * \brief Distance vector, from point i of one container to point j of another.
  * \note The two endpoints of a boundary flux read different containers, the solver's own
  *       and the marker's ghost one; the interior edge loop passes the same container twice.
  */
 template <size_t nDim, class Int, class Container, class Double = typename CValueTraits<Int>::Double>
-FORCEINLINE Vector<Double, nDim> distanceVector(Int iPoint, const Container& coords_i, Int jPoint,
+SU2_HOST_DEVICE FORCEINLINE Vector<Double, nDim> distanceVector(Int iPoint, const Container& coords_i, Int jPoint,
                                                 const Container& coords_j) {
   auto coord_i = gatherVariables<nDim>(iPoint, coords_i);
   auto coord_j = gatherVariables<nDim>(jPoint, coords_j);
@@ -427,6 +419,14 @@ FORCEINLINE Vector<Double, nDim> distanceVector(Int iPoint, const Container& coo
 }
 
 /*!
+ * \brief Distance vector, from point i to point j of one container.
+ */
+template <size_t nDim, class Int, class Container, class Double = typename CValueTraits<Int>::Double>
+SU2_HOST_DEVICE FORCEINLINE Vector<Double, nDim> distanceVector(Int iPoint, Int jPoint, const Container& coords) {
+  return distanceVector<nDim>(iPoint, coords, jPoint, coords);
+}
+
+/*!
  * \brief Blended difference for U-MUSCL reconstruction.
  * \param[in] gradProj - Gradient projection at point i: dot(grad_i, vector_ij).
  * \param[in] delta - Centered difference: V_j - V_i.
@@ -434,7 +434,7 @@ FORCEINLINE Vector<Double, nDim> distanceVector(Int iPoint, const Container& coo
  * \return Blended difference for reconstruction from point i.
  */
 template <class Double>
-FORCEINLINE Double umusclProjection(const Double& gradProj, const Double& delta, const CNonDeduced<Double>& kappa) {
+SU2_HOST_DEVICE FORCEINLINE Double umusclProjection(const Double& gradProj, const Double& delta, const CNonDeduced<Double>& kappa) {
   /*-------------------------------------------------------------------*/
   /*--- The MUSCL kappa-scheme reconstruction is typically written: ---*/
   /*---     V_L = V_i + 0.25 * dV_ij^kap, where                     ---*/
@@ -457,10 +457,10 @@ struct CGradientBlock {
   using Int = typename CLaneTraits<Double>::Int;
   Matrix<Double, nVarGrad, nDim> rows;
 
-  FORCEINLINE CGradientBlock(Int iPoint, const Gradient_t& gradient, size_t iRow)
+  SU2_HOST_DEVICE FORCEINLINE CGradientBlock(Int iPoint, const Gradient_t& gradient, size_t iRow)
       : rows(gatherVariables<nVarGrad, nDim>(iPoint, gradient, iRow)) {}
 
-  FORCEINLINE Double project(size_t iVar, const Vector<Double, nDim>& vector_ij) const {
+  SU2_HOST_DEVICE FORCEINLINE Double project(size_t iVar, const Vector<Double, nDim>& vector_ij) const {
     return dot<nDim>(rows[iVar], vector_ij);
   }
 };
@@ -479,7 +479,7 @@ struct CGradientRows {
   const Gradient_t& gradient;
   const size_t iRow;
 
-  FORCEINLINE Double project(size_t iVar, const Vector<Double, nDim>& vector_ij) const {
+  SU2_HOST_DEVICE FORCEINLINE Double project(size_t iVar, const Vector<Double, nDim>& vector_ij) const {
     return dot(gatherVariables<nDim>(iPoint, gradient, iRow + iVar), vector_ij);
   }
 };
@@ -488,7 +488,7 @@ struct CGradientRows {
  * \brief Gradient reader of one point, blocked or row by row according to nVarGrad_.
  */
 template <size_t nVarGrad_, size_t nDim, class Double, class Gradient_t>
-FORCEINLINE auto gradientReader(typename CLaneTraits<Double>::Int iPoint, const Gradient_t& gradient, size_t iRow) {
+SU2_HOST_DEVICE FORCEINLINE auto gradientReader(typename CLaneTraits<Double>::Int iPoint, const Gradient_t& gradient, size_t iRow) {
   if constexpr (nVarGrad_ > 1) {
     return CGradientBlock<nVarGrad_, nDim, Double, Gradient_t>(iPoint, gradient, iRow);
   } else {
@@ -512,7 +512,7 @@ enum class MusclLimiter { NONE, EDGE, POINT };
  */
 template <MusclLimiter limiterKind, size_t nVarGrad_ = 0, size_t nDim, class Double, class VarType, class Limiter_t,
           class Gradient_t>
-FORCEINLINE void muscl(typename CLaneTraits<Double>::Int iPoint, typename CLaneTraits<Double>::Int jPoint,
+SU2_HOST_DEVICE FORCEINLINE void muscl(typename CLaneTraits<Double>::Int iPoint, typename CLaneTraits<Double>::Int jPoint,
                        const Vector<Double, nDim>& vector_ij, const Gradient_t& gradient, const Limiter_t& limiter,
                        size_t iRow, CPair<VarType>& V, const CNonDeduced<Double>& kappa,
                        const CNonDeduced<Double>& umusclRamp, size_t nVarGradRuntime) {
@@ -550,7 +550,7 @@ FORCEINLINE void muscl(typename CLaneTraits<Double>::Int iPoint, typename CLaneT
  *        limiter type; shared by the flow and the scalar reconstructions so both call one body.
  */
 template <size_t nVarGrad_ = 0, size_t nDim, class Double, class VarType, class Limiter_t, class Gradient_t>
-FORCEINLINE void reconstruct(typename CLaneTraits<Double>::Int iPoint, typename CLaneTraits<Double>::Int jPoint,
+SU2_HOST_DEVICE FORCEINLINE void reconstruct(typename CLaneTraits<Double>::Int iPoint, typename CLaneTraits<Double>::Int jPoint,
                              const Vector<Double, nDim>& vector_ij, const Gradient_t& gradient,
                              const Limiter_t& limiter, LIMITER limiterType, size_t iRow, CPair<VarType>& V,
                              const CNonDeduced<Double>& kappa, const CNonDeduced<Double>& umusclRamp,

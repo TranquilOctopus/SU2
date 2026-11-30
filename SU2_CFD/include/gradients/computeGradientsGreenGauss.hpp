@@ -37,34 +37,9 @@
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 #include "correctGradientsSymmetry.hpp"
 #include "greenGaussPoint.hpp"
+#include "AdPreacc.hpp"
 
 namespace detail {
-
-/*!
- * \brief Preaccumulation policy for the host: forwards to the AD:: functions (empty in non-AD builds).
- * \note The policy is used by gg::greenGaussPoint at the places where the original code made the calls.
- */
-struct AdPreacc {
-  /*--- Cannot preaccumulate if hybrid parallel due to shared reading. ---*/
-  static void Start() {
-    if (omp_get_num_threads() == 1) AD::StartPreacc();
-  }
-  template <class T>
-  static void In(T&& data) {
-    AD::SetPreaccIn(std::forward<T>(data));
-  }
-  template <class T>
-  static void InArray(const T& data, size_t size) {
-    AD::SetPreaccIn(data, size);
-  }
-  template <class T>
-  static void Out(T&& data) {
-    AD::SetPreaccOut(std::forward<T>(data));
-  }
-  /*--- For the regions that were started unconditionally by the original code. ---*/
-  static void StartUnguarded() { AD::StartPreacc(); }
-  static void End() { AD::EndPreacc(); }
-};
 
 /*!
  * \brief Raw view of the geometry for greenGaussPoint, built from the host containers.

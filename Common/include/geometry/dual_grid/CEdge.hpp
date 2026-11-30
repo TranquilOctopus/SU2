@@ -72,6 +72,12 @@ class CEdge {
   inline unsigned long GetNode(unsigned long iEdge, unsigned long iNode) const { return Nodes(iEdge, iNode); }
 
   /*!
+   * \brief Raw pointer to the first edge of the nodes of position iNode (LEFT or RIGHT), the
+   *        nodes of contiguous edges are contiguous, see GetNode.
+   */
+  inline const Index* GetNodePtr(unsigned long iNode) const { return Nodes.data() + iNode * Nodes.rows(); }
+
+  /*!
    * \brief SIMD version of GetNode, iNode returned for contiguous iEdges.
    */
   template <class T, size_t N>

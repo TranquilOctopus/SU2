@@ -202,13 +202,16 @@ su2_cfd_src += files(['limiters/CLimiterDetails.cpp'])
 # compiled with FMA contraction on, explicitly (-fmad=false would not match the host). See the comments in the
 # file and the unit test, rerun it if the host compiler flags change. The same holds for
 # computeGradientsLeastSquaresGPU.cu, see the tolerance in its header and in the unit test. The same holds for
-# computeLimitersGPU.cu (limiters).
+# computeLimitersGPU.cu (limiters). edgeFluxDeviceCheck.cu is the proof that the numerics of the compressible flow
+# edge fluxes (numerics_simd/flow) compile for the device, and what the unit tests run on it, it is not used by the
+# solver yet.
 su2_cfd_cuda_src = []
 su2_cfd_cuda_args = []
 if get_option('enable-cuda')
   su2_cfd_cuda_src += files(['gradients/computeGradientsGreenGaussGPU.cu',
                              'gradients/computeGradientsLeastSquaresGPU.cu',
-                             'limiters/computeLimitersGPU.cu'])
+                             'limiters/computeLimitersGPU.cu',
+                             'numerics_simd/edgeFluxDeviceCheck.cu'])
   foreach arg : su2_cpp_args
     if arg.startswith('-D') or arg.startswith('-U')
       su2_cfd_cuda_args += arg

@@ -471,6 +471,12 @@ class CPoint {
   inline unsigned short GetnNeighbor(unsigned long iPoint) const { return nNeighbor(iPoint); }
 
   /*!
+   * \brief Get the number of neighbors of all the points.
+   * \return Vector of the number of neighbors.
+   */
+  inline const su2vector<unsigned short>& GetnNeighbor() const { return nNeighbor; }
+
+  /*!
    * \brief Set the value of the distance to the nearest wall.
    * \param[in] iPoint - Index of the point.
    * \param[in] distance - Value of the distance.
