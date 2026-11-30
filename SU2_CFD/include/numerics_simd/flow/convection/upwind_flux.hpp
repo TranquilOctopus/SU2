@@ -48,6 +48,7 @@ SU2_HOST_DEVICE FORCEINLINE passivedouble sign(passivedouble x) { return 1.0 - 2
 template<size_t NDIM>
 struct RoeFlux {
   static constexpr size_t nDim = NDIM;
+  static constexpr FluxScheme kScheme = FluxScheme::ROE;
   static constexpr size_t nVar = nDim+2;
 
   /*!
@@ -176,6 +177,7 @@ struct RoeFlux {
 template<size_t NDIM>
 struct MSWFlux {
   static constexpr size_t nDim = NDIM;
+  static constexpr FluxScheme kScheme = FluxScheme::MSW;
   static constexpr size_t nVar = nDim+2;
   static constexpr size_t nPrimVarGrad = nDim+4;
 

@@ -26,6 +26,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <iomanip>
+
 #include "../gradients/computeGradientsGreenGauss.hpp"
 #include "../gradients/computeGradientsLeastSquares.hpp"
 #include "../limiters/computeLimiters.hpp"
@@ -1790,6 +1793,19 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
 
   su2activevector* massFluxes = config->GetBounded_Scalar() ? &EdgeMassFluxes : nullptr;
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- SU2_GPU_CHECK_FLUXES: keep the state of the host that the loop below changes besides the residual and the
+   *    matrix, to give the same to the device edge loop that runs after it. ---*/
+  const bool checkDevice = ef_device::CheckFluxesRequested() && (MGLevel == MESH_0) && !ReducerStrategy;
+  if (checkDevice) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      const auto* counters = nodes->NonPhysicalEdgeCounter.data();
+      edgeFluxCounters0.assign(counters, counters + geometry->GetnEdge());
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
+
   /*--- For hybrid parallel AD, pause preaccumulation if there is shared reading of
   * variables, otherwise switch to the faster adjoint evaluation mode. ---*/
   bool pausePreacc = false;
@@ -1822,8 +1838,196 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
     END_SU2_OMP_FOR
   }
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (checkDevice) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      CheckEdgeFluxesDevice(geometry, config);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
+
   FinalizeResidualComputation(geometry, pausePreacc, counterLocal, config);
 }
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+template <class V, ENUM_REGIME R>
+bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config,
+                                                      ef_device::ClearMode clear, int8_t* counters,
+                                                      ef_device::EdgeFluxTiming* timing) {
+  if (!edgeNumerics || MGLevel != MESH_0) return false;
+
+  /*--- What the CPU numerics do, as data. ---*/
+  ef::EdgeKernelSetup setup;
+  ef::FlowView hostView;
+  if (!edgeNumerics->GetEdgeKernelSetup(setup, hostView, *geometry, *nodes) ||
+      !ef_device::CEdgeFluxDevice::HasKernel(setup)) {
+    return false;
+  }
+
+  /*--- Where to assemble to, the device copies of the residual and the matrix of the linear solver. ---*/
+  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
+  const auto blocks = Jacobian.DeviceBlockArrays();
+  ef_device::AssemblyTargets targets;
+  targets.residual = LinSysRes.GetDevicePointer();
+  if (targets.residual == nullptr) return false;
+  if (implicit) {
+    if (blocks.d == nullptr || blocks.l == nullptr || blocks.u == nullptr || Jacobian.QuantizedStorage() ||
+        Jacobian.EdgeToLowerMap() == nullptr) {
+      return false;
+    }
+    targets.diagonal = blocks.d;
+    targets.lower = blocks.l;
+    targets.upper = blocks.u;
+    targets.nnzLower = blocks.nnzL;
+    targets.nnzUpper = blocks.nnzU;
+  }
+
+  /*--- Maps and colours, once. The colouring of the CPU loop is used if it is one (it is not with the reducer
+   *    strategy, a rebuilt one is used then). ---*/
+  if (!edgeFluxDevice) {
+    std::vector<ef_device::EdgeColor> colors;
+#ifdef HAVE_OMP
+    for (const auto& color : EdgeColoring) colors.push_back({color.indices, color.size});
+#endif
+    edgeFluxDevice.reset(new ef_device::CEdgeFluxDevice(geometry->GetnPoint(), geometry->GetnEdge(),
+                                                        geometry->edges->GetNodePtr(0), geometry->edges->GetNodePtr(1),
+                                                        Jacobian.EdgeToLowerMap(), colors));
+    if (rank == MASTER_NODE) {
+      std::cout << "CUDA edge kernel of the flow: " << edgeFluxDevice->NumColors() << " colors"
+                << (edgeFluxDevice->ColoringRebuilt() ? " (rebuilt, the coloring of the host was not usable)." : ".")
+                << std::endl;
+    }
+  }
+
+  /*--- The geometry is on the device already, so are the primitives, the gradients and the limiters if the
+   *    offload of the gradients and the limiters is on. Everything else is uploaded by the call. ---*/
+  ef::FlowView deviceView;
+  const auto& device = geometry->GetDevice(config);
+  const auto geom = device.GetGeomView();
+  deviceView.normal = {geom.normal, geom.normalLd};
+  deviceView.coord = {geom.coord, geom.coordLd};
+  hostView.normal = {};
+  hostView.coord = {};
+
+  if (deviceData) {
+    /*--- The mirror of a host array, if there is one, with the host data that changed since it was uploaded. ---*/
+    auto onDevice = [](CDeviceMirror<su2double>& mirror, const su2double* host) -> const su2double* {
+      if (host == nullptr || !mirror.IsAttached() || mirror.HostData() != host) return nullptr;
+      mirror.ToDevice();
+      return mirror.DeviceRead();
+    };
+    auto gradientOnDevice = [&](const su2double* host) -> const su2double* {
+      if (auto* ptr = onDevice(deviceData->gradient[0], host)) return ptr;
+      return onDevice(deviceData->gradient[1], host);
+    };
+
+    if (auto* ptr = onDevice(deviceData->primitives, hostView.primitives.ptr)) {
+      deviceView.primitives = {ptr, hostView.primitives.ld};
+      hostView.primitives = {};
+    }
+    const bool upwind = (setup.scheme == ef::FluxScheme::ROE);
+    const bool pointLimiter = setup.params.limiterType != LIMITER::NONE && setup.params.limiterType != LIMITER::VAN_ALBADA_EDGE;
+    if (!(upwind && setup.params.muscl)) hostView.gradRecon = {};
+    if (!(upwind && setup.params.muscl && pointLimiter)) hostView.limiter = {};
+    if (!setup.viscous) hostView.gradPrim = {};
+    if (auto* ptr = gradientOnDevice(hostView.gradRecon.ptr)) {
+      deviceView.gradRecon = {ptr, hostView.gradRecon.ld, hostView.gradRecon.inner};
+      hostView.gradRecon = {};
+    }
+    if (auto* ptr = gradientOnDevice(hostView.gradPrim.ptr)) {
+      deviceView.gradPrim = {ptr, hostView.gradPrim.ld, hostView.gradPrim.inner};
+      hostView.gradPrim = {};
+    }
+    if (auto* ptr = onDevice(deviceData->limiter, hostView.limiter.ptr)) {
+      deviceView.limiter = {ptr, hostView.limiter.ld};
+      hostView.limiter = {};
+    }
+  }
+
+  if (counters != nullptr) hostView.nonPhysCounter = counters;
+
+  const su2double umusclRamp = config->GetMUSCLRampValue() * config->GetNewtonKrylovRelaxation();
+  double* massFlux = (config->GetBounded_Scalar() && counters == nullptr) ? EdgeMassFluxes.data() : nullptr;
+
+  return edgeFluxDevice->Compute(setup, implicit, umusclRamp, deviceView, hostView, targets, clear, massFlux, timing);
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::CheckEdgeFluxesDevice(const CGeometry* geometry, const CConfig* config) {
+  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
+  const size_t nPoints = geometry->GetnPoint(), nEdges = geometry->GetnEdge(), nVarLoc = nVar;
+
+  /*--- The device edge loop writes into the arrays of the linear solver on the device, the transfers of the solver
+   *    overwrite them with the host data, which is what the run uses, so nothing of the CPU result changes. ---*/
+  std::vector<int8_t> counters = edgeFluxCounters0;
+  const bool ok = EdgeFluxResidualDevice(geometry, config, ef_device::ClearMode::ALL, counters.data());
+  if (!ok) {
+    if (edgeFluxChecks++ == 0 && rank == MASTER_NODE) {
+      std::cout << "SU2_GPU_CHECK_FLUXES: the device edge loop is not available for this case (it needs the finest "
+                   "grid, ENABLE_CUDA= YES, a numerical scheme with a device kernel and a Jacobian that is not "
+                   "quantized), no check is made."
+                << std::endl;
+    }
+    return;
+  }
+  ++edgeFluxChecks;
+
+  std::vector<double> res(nPoints * nVarLoc);
+  ef_device::DeviceToHost(res.data(), LinSysRes.GetDevicePointer(), res.size() * sizeof(double));
+  const auto dRes = ef_device::CompareBlocks(res.data(), LinSysRes.GetHostPointer(), nPoints, nVarLoc);
+
+  ef_device::BlockDiff dD, dDHalo, dU, dL;
+  if (implicit) {
+    const auto dev = Jacobian.DeviceBlockArrays();
+    const auto host = Jacobian.HostBlockArrays();
+    const size_t blk = nVarLoc * nVarLoc;
+    std::vector<double> d(nPoints * blk), l(dev.nnzL * blk), u(dev.nnzU * blk);
+    ef_device::DeviceToHost(d.data(), dev.d, d.size() * sizeof(double));
+    ef_device::DeviceToHost(l.data(), dev.l, l.size() * sizeof(double));
+    ef_device::DeviceToHost(u.data(), dev.u, u.size() * sizeof(double));
+    /*--- The diagonal blocks of the halo points are compared apart, the host does not use them. ---*/
+    const size_t nDomain = geometry->GetnPointDomain();
+    dD = ef_device::CompareBlocks(d.data(), host.d, nDomain, blk);
+    dDHalo = ef_device::CompareBlocks(d.data() + nDomain * blk, host.d + nDomain * blk, nPoints - nDomain, blk);
+    dL = ef_device::CompareBlocks(l.data(), host.l, dev.nnzL, blk);
+    dU = ef_device::CompareBlocks(u.data(), host.u, dev.nnzU, blk);
+  }
+
+  const bool sameCounters = std::equal(counters.begin(), counters.end(), nodes->NonPhysicalEdgeCounter.data());
+
+  auto print = [](const char* name, const ef_device::BlockDiff& d) {
+    std::cout << " " << name << " " << d.maxRelBlock << " (global " << d.maxRelGlobal << ", bitwise " << d.nBitwise
+              << "/" << d.nTotal << (d.nNonFinite ? ", NON-FINITE" : "") << ");";
+  };
+  std::cout << std::scientific << std::setprecision(2) << "SU2_GPU_CHECK_FLUXES rank " << rank << " call "
+            << edgeFluxChecks << " (" << nEdges << " edges, " << edgeFluxDevice->NumColors()
+            << " colors), max relative differences to the block maximum:";
+  print("residual", dRes);
+  if (implicit) {
+    print("D", dD);
+    print("D(halo)", dDHalo);
+    print("U", dU);
+    print("L", dL);
+  }
+  std::cout << " non-physical counters " << (sameCounters ? "identical" : "DIFFERENT") << "." << std::endl;
+
+  /*--- Kernel times, the call above did the initialization. ---*/
+  if (ef_device::EdgeTimingRequested()) {
+    ef_device::EdgeFluxTiming timing;
+    for (int rep = 0; rep < 3; ++rep) {
+      counters = edgeFluxCounters0;
+      EdgeFluxResidualDevice(geometry, config, ef_device::ClearMode::ALL, counters.data(), &timing);
+    }
+    std::vector<float> sorted(timing.perColor);
+    std::sort(sorted.begin(), sorted.end());
+    std::cout << "SU2_GPU_EDGE_TIMING rank " << rank << ": " << timing.total << " ms for " << sorted.size()
+              << " colors (per color min " << (sorted.empty() ? 0.f : sorted.front()) << ", median "
+              << (sorted.empty() ? 0.f : sorted[sorted.size() / 2]) << ", max " << (sorted.empty() ? 0.f : sorted.back())
+              << " ms), " << nEdges << " edges." << std::endl;
+  }
+}
+#endif
 
 template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::SumEdgeFluxes(const CGeometry* geometry) {

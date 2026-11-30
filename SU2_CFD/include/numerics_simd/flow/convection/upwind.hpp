@@ -77,6 +77,23 @@ protected:
 
 public:
   /*!
+   * \brief Setup of the device kernel that does the same as ComputeFlux, see CNumericsSIMD.
+   */
+  bool GetEdgeKernelSetup(ef::EdgeKernelSetup& setup, ef::FlowView& view, const CGeometry& geometry,
+                          const CVariable& solution_) const final {
+    const auto& solution = static_cast<const CEulerVariable&>(solution_);
+    setup.nDim = nDim;
+    setup.scheme = Derived::Flux::kScheme;
+    setup.viscous = Base::IsNS;
+    setup.supported = Base::DeviceCompatible;
+    setup.params = params;
+    view = ef::makeFlowView(geometry, solution);
+    Derived::completeView(params, view, solution);
+    Base::completeView(params, view, solution);
+    return true;
+  }
+
+  /*!
    * \brief Implementation of the base Roe flux.
    */
   void ComputeFlux(const Int iEdge,

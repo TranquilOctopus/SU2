@@ -789,6 +789,42 @@ class CSysMatrix {
   void HtDTransfer(bool trigger = true) const;
 
   /*!
+   * \brief Raw arrays of the diagonal (d), strictly lower (l) and strictly upper (u) blocks of the matrix, in the
+   *        layout of the FVM pattern: block "i" of d belongs to point i, block "k" of u belongs to edge k (the edge
+   *        and its U entry have the same index), block "EdgeToLowerMap()[k]" of l is the transpose entry of edge k.
+   *        Blocks are nVar x nEqn, row-major.
+   */
+  struct BlockArrays {
+    ScalarType* d = nullptr;
+    ScalarType* l = nullptr;
+    ScalarType* u = nullptr;
+    unsigned long nnzL = 0, nnzU = 0;
+  };
+
+  /*!
+   * \brief Arrays of the host matrix. Not available (l and u are null) with the quantized storage.
+   */
+  BlockArrays HostBlockArrays() const { return {mat.d, mat.l, mat.u, mat.nnz_l, mat.nnz_u}; }
+
+  /*!
+   * \brief Arrays of the device matrix (null without ENABLE_CUDA, or l and u null with the quantized storage), which
+   *        is what the linear solver reads. See HtDTransfer, a device kernel that assembles the matrix writes them
+   *        directly, with no need to transfer them.
+   */
+  BlockArrays DeviceBlockArrays() const { return {gpu.d, gpu.l, gpu.u, mat.nnz_l, mat.nnz_u}; }
+
+  /*!
+   * \brief Map from the index of an edge to the index of its block in L (U index == edge index). Null if the matrix
+   *        does not have the FVM pattern.
+   */
+  const su2uint* EdgeToLowerMap() const { return edge_ptr_l; }
+
+  /*!
+   * \brief Whether the off-diagonal blocks are stored quantized (then there are no L/U arrays to write).
+   */
+  bool QuantizedStorage() const { return quantized_mode; }
+
+  /*!
    * \brief Get a pointer to the start of block "ij"
    * \param[in] block_i - Row index.
    * \param[in] block_j - Column index.

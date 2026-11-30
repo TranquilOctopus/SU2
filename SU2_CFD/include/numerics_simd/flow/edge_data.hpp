@@ -173,6 +173,23 @@ struct FlowParams {
 };
 
 /*!
+ * \brief The schemes of the flow edge kernels (the "Flux" types of convection/*_flux.hpp).
+ */
+enum class FluxScheme { ROE, MSW, JST, JST_KE, JST_MAT, LAX };
+
+/*!
+ * \brief What the numerics object of the host (see CNumericsSIMD) tells to the device about the kernel that
+ *        reproduces it.
+ */
+struct EdgeKernelSetup {
+  unsigned nDim = 0;
+  FluxScheme scheme = FluxScheme::ROE;
+  bool viscous = false;      /*!< \brief Whether the viscous terms are added. */
+  bool supported = false;    /*!< \brief False for what the device does not implement (e.g. real gas viscous terms). */
+  FlowParams params;
+};
+
+/*!
  * \brief Pointers to the mesh and solution data read by the flow edge kernels (those that a scheme
  *        does not read may be left empty).
  */

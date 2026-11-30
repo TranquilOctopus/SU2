@@ -36,7 +36,10 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <numeric>
 #include <vector>
+
+#include <cuda_runtime.h>
 
 #include "catch.hpp"
 #include "../../SU2_CFD/include/gradients/AdPreacc.hpp"
@@ -45,6 +48,7 @@
 #include "../../SU2_CFD/include/numerics_simd/flow/convection/centered_flux.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/diffusion/viscous_terms.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/edgeFluxDeviceCheck.hpp"
+#include "../../SU2_CFD/include/numerics_simd/flow/computeEdgeFluxesGPU.hpp"
 
 /*============================================================================================================
  * Compressible flow edge fluxes and Jacobians: SIMD (CPU) against one edge per thread (GPU).
@@ -81,7 +85,8 @@ struct Synthetic {
   std::vector<uint8_t> outlier;
   std::vector<int8_t> counter;
 
-  Synthetic(size_t nEdge_, size_t nPoint_, unsigned seed) : nEdge(nEdge_), nPoint(nPoint_) {
+  /*--- With "paired" the edges are (0,1), (2,3)..., nPoint is 2*nEdge, so every point is in one edge. ---*/
+  Synthetic(size_t nEdge_, size_t nPoint_, unsigned seed, bool paired = false) : nEdge(nEdge_), nPoint(nPoint_) {
     std::mt19937_64 gen(seed);
     std::uniform_real_distribution<double> uni(0.0, 1.0), sgn(-1.0, 1.0);
 
@@ -90,6 +95,11 @@ struct Synthetic {
     node0.resize(nEdge);
     node1.resize(nEdge);
     for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+      if (paired) {
+        node0[iEdge] = 2 * iEdge;
+        node1[iEdge] = 2 * iEdge + 1;
+        continue;
+      }
       node0[iEdge] = pick(gen);
       do node1[iEdge] = pick(gen);
       while (node1[iEdge] == node0[iEdge]);
@@ -406,10 +416,298 @@ void CheckAll() {
                                                                         false);
 }
 
+/*============================================================================================================
+ * The device edge kernel of the solver (ef_device::CEdgeFluxDevice): the same functions, plus the assembly into the
+ * residual and the blocks of the matrix, one launch per colour.
+ *
+ * (1) Per edge: the edges connect pairs of points, every point is in one edge, so each entry of the assembled
+ *     residual and matrix is the flux or Jacobian of one edge (the residual of the first point of an edge is the
+ *     flux, the L block is minus jac_i, the U block is jac_j), exactly, and they are compared with the SIMD result
+ *     of the host (what CNumericsSIMD::ComputeFlux computes before it updates the linear system), as above.
+ * (2) Assembly: random edges with many edges per point, a colouring, a permuted L index, against the accumulation of
+ *     the per-edge results (host scalar code) with the formulas of CSysVector::UpdateBlocks and CSysMatrix::SetBlocks,
+ *     colour by colour. The edge values differ from the device ones as in (1), and the sums of the cancelling terms
+ *     are compared relative to the largest entry of the whole array.
+ *============================================================================================================*/
+
+template <class T>
+class DeviceCopy {
+  T* ptr_ = nullptr;
+  size_t n_ = 0;
+
+ public:
+  explicit DeviceCopy(const std::vector<T>& host) : n_(host.size()) {
+    REQUIRE(cudaMalloc(&ptr_, std::max<size_t>(1, n_) * sizeof(T)) == cudaSuccess);
+    REQUIRE(cudaMemcpy(ptr_, host.data(), n_ * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
+  }
+  ~DeviceCopy() { cudaFree(ptr_); }
+  DeviceCopy(const DeviceCopy&) = delete;
+  DeviceCopy& operator=(const DeviceCopy&) = delete;
+  T* get() const { return ptr_; }
+  std::vector<T> Download() const {
+    std::vector<T> host(n_);
+    REQUIRE(cudaMemcpy(host.data(), ptr_, n_ * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
+    return host;
+  }
+};
+
+/*--- Constants of the kernel of the device, from those of the host test. ---*/
+ef::EdgeKernelSetup MakeSetup(size_t nDim, ef::FluxScheme scheme, bool viscous, const ef::FlowParams& p) {
+  ef::EdgeKernelSetup setup;
+  setup.nDim = static_cast<unsigned>(nDim);
+  setup.scheme = scheme;
+  setup.viscous = viscous;
+  setup.supported = true;
+  setup.params = p;
+  return setup;
+}
+
+/*--- (1) ---*/
+template <size_t nDim, class Flux, class Terms, bool Upwind>
+void CheckKernel(const std::string& name, ef::FluxScheme scheme, bool viscous, const ef::FlowParams& p,
+                 bool implicit = true, double ramp = 1.0) {
+  constexpr size_t nVar = nDim + 2;
+  const size_t nEdge = 128, nPoint = 2 * nEdge;
+  Synthetic<nDim> data(nEdge, nPoint, 777 + nDim, true);
+  Synthetic<nDim> dataDevice = data;
+
+  const auto cpu = RunSIMD<nDim, Flux, Terms, Upwind>(p, implicit, ramp, data.View(), nEdge);
+
+  /*--- One colour with all the edges, the L block of an edge is at the same index as the U block. ---*/
+  std::vector<uint32_t> all(nEdge), toLower(nEdge);
+  std::iota(all.begin(), all.end(), 0u);
+  std::iota(toLower.begin(), toLower.end(), 0u);
+  ef_device::CEdgeFluxDevice device(nPoint, nEdge, dataDevice.node0.data(), dataDevice.node1.data(), toLower.data(),
+                                    {{all.data(), all.size()}});
+  REQUIRE_FALSE(device.ColoringRebuilt());
+
+  /*--- Poisoned targets, to prove that the kernel clears them. ---*/
+  DeviceCopy<double> dRes(std::vector<double>(nPoint * nVar, 7.0));
+  DeviceCopy<double> dDiag(std::vector<double>(nPoint * nVar * nVar, 7.0));
+  DeviceCopy<double> dLower(std::vector<double>(nEdge * nVar * nVar, 7.0));
+  DeviceCopy<double> dUpper(std::vector<double>(nEdge * nVar * nVar, 7.0));
+  ef_device::AssemblyTargets targets{dRes.get(), dDiag.get(), dLower.get(), dUpper.get(), nEdge, nEdge};
+
+  REQUIRE(device.Compute(MakeSetup(nDim, scheme, viscous, p), implicit, ramp, ef::FlowView(), dataDevice.View(), targets,
+                         ef_device::ClearMode::ALL));
+
+  const auto res = dRes.Download();
+  std::vector<double> flux(nEdge * nVar), jac_i, jac_j;
+  for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+    for (size_t iVar = 0; iVar < nVar; ++iVar) {
+      flux[iEdge * nVar + iVar] = res[(2 * iEdge) * nVar + iVar];
+      /*--- The second point of the edge gets the opposite. ---*/
+      CHECK(res[(2 * iEdge + 1) * nVar + iVar] == -flux[iEdge * nVar + iVar]);
+    }
+  }
+  const Diff dFlux = Compare(cpu.flux, flux, nEdge);
+  Diff dJac;
+  if (implicit) {
+    const auto lower = dLower.Download(), upper = dUpper.Download(), diag = dDiag.Download();
+    jac_j = upper;
+    jac_i.resize(lower.size());
+    for (size_t k = 0; k < lower.size(); ++k) jac_i[k] = -lower[k];
+    dJac = Compare(cpu.jac_i, jac_i, nEdge);
+    const Diff dj = Compare(cpu.jac_j, jac_j, nEdge);
+    dJac.max = std::max(dJac.max, dj.max);
+    dJac.nBitwise += dj.nBitwise;
+    dJac.nTotal += dj.nTotal;
+    /*--- The diagonal blocks: D(first point) = jac_i, D(second point) = -jac_j. ---*/
+    for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+      for (size_t k = 0; k < nVar * nVar; ++k) {
+        CHECK(diag[(2 * iEdge) * nVar * nVar + k] == jac_i[iEdge * nVar * nVar + k]);
+        CHECK(diag[(2 * iEdge + 1) * nVar * nVar + k] == -jac_j[iEdge * nVar * nVar + k]);
+      }
+    }
+  } else {
+    /*--- Explicit: the matrix is not touched . ---*/
+    for (double x : dUpper.Download()) CHECK(x == 7.0);
+  }
+
+  std::cout << std::scientific << std::setprecision(2) << "Edge kernel " << nDim << "D " << name
+            << ": device (assembled) vs SIMD max rel. diff flux " << dFlux.max << " jac " << dJac.max << " (bitwise "
+            << dFlux.nBitwise << "/" << dFlux.nTotal << " flux, " << dJac.nBitwise << "/" << dJac.nTotal << " jac)"
+            << std::endl;
+  CHECK(dFlux.max <= kTolerance);
+  CHECK(dJac.max <= kTolerance);
+  /*--- The kernel updates the counters of the non-physical reconstructions on the device and returns them. ---*/
+  CHECK(data.counter == dataDevice.counter);
+}
+
+template <size_t nDim>
+void CheckKernelAll() {
+  auto p = BaseParams();
+
+  for (auto limiter : {LIMITER::VENKATAKRISHNAN, LIMITER::VAN_ALBADA_EDGE, LIMITER::NONE}) {
+    p.muscl = true;
+    p.umusclKappa = 0.25;
+    p.limiterType = limiter;
+    CheckKernel<nDim, ef::RoeFlux<nDim>, ef::NoViscousTerms<nDim>, true>("Roe MUSCL", ef::FluxScheme::ROE, false, p, true,
+                                                                         0.9);
+    CheckKernel<nDim, ef::RoeFlux<nDim>, ViscousTerms<nDim>, true>("Roe MUSCL viscous", ef::FluxScheme::ROE, true, p, true,
+                                                                   0.9);
+  }
+  p.muscl = false;
+  p.dynamicGrid = true;
+  for (auto type : {FD, NTS_DUCROS}) {
+    p.roeLowDiss = type;
+    CheckKernel<nDim, ef::RoeFlux<nDim>, ef::NoViscousTerms<nDim>, true>("Roe low diss.", ef::FluxScheme::ROE, false, p);
+  }
+  p.roeLowDiss = NO_ROELOWDISS;
+  CheckKernel<nDim, ef::RoeFlux<nDim>, ViscousTerms<nDim>, true>("Roe explicit dynamic grid viscous",
+                                                                 ef::FluxScheme::ROE, true, p, false);
+  p = BaseParams();
+  p.muscl = true;
+  p.limiterType = LIMITER::VENKATAKRISHNAN;
+  p.useSA_QCR = true;
+  p.wallFun = true;
+  CheckKernel<nDim, ef::RoeFlux<nDim>, ViscousTerms<nDim>, true>("Roe viscous QCR wall function", ef::FluxScheme::ROE,
+                                                                 true, p);
+
+  p = BaseParams();
+  CheckKernel<nDim, ef::JSTFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST", ef::FluxScheme::JST, false, p);
+  CheckKernel<nDim, ef::JSTFlux<nDim>, ViscousTerms<nDim>, false>("JST viscous", ef::FluxScheme::JST, true, p);
+  CheckKernel<nDim, ef::JSTFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST explicit", ef::FluxScheme::JST, false, p,
+                                                                        false);
+  p.dynamicGrid = true;
+  CheckKernel<nDim, ef::JSTFlux<nDim>, ViscousTerms<nDim>, false>("JST viscous dynamic grid", ef::FluxScheme::JST, true,
+                                                                  p);
+}
+
+/*--- (2) ---*/
+template <size_t nDim, class Flux, class Terms, bool Upwind>
+void CheckAssembly(const std::string& name, ef::FluxScheme scheme, bool viscous, const ef::FlowParams& p,
+                   bool badColoring) {
+  constexpr size_t nVar = nDim + 2;
+  constexpr size_t blk = nVar * nVar;
+  const size_t nEdge = 256, nPoint = 60;
+  Synthetic<nDim> data(nEdge, nPoint, 4321 + nDim);
+  Synthetic<nDim> dataDevice = data;
+  const double ramp = 0.9;
+
+  /*--- First fit colouring in the order of the edges, and an arbitrary index of the L blocks. ---*/
+  std::vector<std::vector<uint32_t>> colors;
+  {
+    std::vector<std::vector<char>> used(nPoint);
+    for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+      size_t c = 0;
+      auto taken = [&](size_t iPoint, size_t color) { return color < used[iPoint].size() && used[iPoint][color]; };
+      while (taken(data.node0[iEdge], c) || taken(data.node1[iEdge], c)) ++c;
+      if (c >= colors.size()) colors.resize(c + 1);
+      colors[c].push_back(static_cast<uint32_t>(iEdge));
+      for (auto iPoint : {data.node0[iEdge], data.node1[iEdge]}) {
+        used[iPoint].resize(std::max(used[iPoint].size(), c + 1), 0);
+        used[iPoint][c] = 1;
+      }
+    }
+  }
+  std::vector<uint32_t> toLower(nEdge);
+  std::iota(toLower.begin(), toLower.end(), 0u);
+  std::mt19937_64 gen(99);
+  std::shuffle(toLower.begin(), toLower.end(), gen);
+
+  /*--- Per edge results with the host scalar code, accumulated colour by colour like the CPU loop does. ---*/
+  const auto edge = RunScalar<nDim, Flux, Terms, Upwind>(p, true, ramp, data.View(), nEdge);
+  std::vector<double> res(nPoint * nVar, 0.0), diag(nPoint * blk, 0.0), lower(nEdge * blk, 0.0), upper(nEdge * blk, 0.0);
+  for (const auto& color : colors) {
+    for (auto iEdge : color) {
+      const size_t i = data.node0[iEdge], j = data.node1[iEdge];
+      for (size_t v = 0; v < nVar; ++v) {
+        res[i * nVar + v] += edge.flux[iEdge * nVar + v];
+        res[j * nVar + v] -= edge.flux[iEdge * nVar + v];
+      }
+      for (size_t k = 0; k < blk; ++k) {
+        diag[i * blk + k] += edge.jac_i[iEdge * blk + k];
+        diag[j * blk + k] -= edge.jac_j[iEdge * blk + k];
+        upper[iEdge * blk + k] = edge.jac_j[iEdge * blk + k];
+        lower[size_t(toLower[iEdge]) * blk + k] = -edge.jac_i[iEdge * blk + k];
+      }
+    }
+  }
+
+  /*--- A colouring that is not one (all the edges in one colour) must be replaced. ---*/
+  std::vector<ef_device::EdgeColor> hostColors;
+  std::vector<uint32_t> all(nEdge);
+  std::iota(all.begin(), all.end(), 0u);
+  if (badColoring) {
+    hostColors.push_back({all.data(), all.size()});
+  } else {
+    for (const auto& color : colors) hostColors.push_back({color.data(), color.size()});
+  }
+  ef_device::CEdgeFluxDevice device(nPoint, nEdge, dataDevice.node0.data(), dataDevice.node1.data(), toLower.data(),
+                                    hostColors);
+  CHECK(device.ColoringRebuilt() == badColoring);
+
+  DeviceCopy<double> dRes(std::vector<double>(res.size(), 3.0));
+  DeviceCopy<double> dDiag(std::vector<double>(diag.size(), 3.0));
+  DeviceCopy<double> dLower(std::vector<double>(lower.size(), 3.0));
+  DeviceCopy<double> dUpper(std::vector<double>(upper.size(), 3.0));
+  ef_device::AssemblyTargets targets{dRes.get(), dDiag.get(), dLower.get(), dUpper.get(), nEdge, nEdge};
+  std::vector<double> massFlux(nEdge, -1.0);
+  REQUIRE(device.Compute(MakeSetup(nDim, scheme, viscous, p), true, ramp, ef::FlowView(), dataDevice.View(), targets,
+                         ef_device::ClearMode::ALL, massFlux.data()));
+
+  const auto dr = ef_device::CompareBlocks(dRes.Download().data(), res.data(), nPoint, nVar);
+  const auto dd = ef_device::CompareBlocks(dDiag.Download().data(), diag.data(), nPoint, blk);
+  const auto du = ef_device::CompareBlocks(dUpper.Download().data(), upper.data(), nEdge, blk);
+  const auto dl = ef_device::CompareBlocks(dLower.Download().data(), lower.data(), nEdge, blk);
+  /*--- The density flux of an edge is the first entry of its flux. ---*/
+  double dMass = 0.0, scaleMass = 0.0;
+  for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+    dMass = std::max(dMass, std::abs(massFlux[iEdge] - edge.flux[iEdge * nVar]));
+    scaleMass = std::max(scaleMass, std::abs(edge.flux[iEdge * nVar]));
+  }
+
+  std::cout << std::scientific << std::setprecision(2) << "Edge assembly " << nDim << "D " << name << " (" << colors.size()
+            << " colors" << (badColoring ? ", rebuilt" : "") << "): max rel. diff to the array maximum residual "
+            << dr.maxRelGlobal << " D " << dd.maxRelGlobal << ", to the block maximum U " << du.maxRelBlock << " L "
+            << dl.maxRelBlock << ", density flux " << dMass / scaleMass << std::endl;
+  CHECK(dr.maxRelGlobal <= kTolerance);
+  CHECK(dd.maxRelGlobal <= kTolerance);
+  CHECK(du.maxRelBlock <= kTolerance);
+  CHECK(dl.maxRelBlock <= kTolerance);
+  CHECK(dMass <= kTolerance * scaleMass);
+  CHECK(dr.nNonFinite + dd.nNonFinite + du.nNonFinite + dl.nNonFinite == 0);
+}
+
+template <size_t nDim>
+void CheckAssemblyAll() {
+  auto p = BaseParams();
+  p.muscl = true;
+  p.umusclKappa = 0.25;
+  p.limiterType = LIMITER::VENKATAKRISHNAN;
+  CheckAssembly<nDim, ef::RoeFlux<nDim>, ViscousTerms<nDim>, true>("Roe MUSCL viscous", ef::FluxScheme::ROE, true, p, false);
+  CheckAssembly<nDim, ef::RoeFlux<nDim>, ef::NoViscousTerms<nDim>, true>("Roe MUSCL", ef::FluxScheme::ROE, false, p,
+                                                                         true);
+  p = BaseParams();
+  CheckAssembly<nDim, ef::JSTFlux<nDim>, ViscousTerms<nDim>, false>("JST viscous", ef::FluxScheme::JST, true, p, false);
+  CheckAssembly<nDim, ef::JSTFlux<nDim>, ef::NoViscousTerms<nDim>, false>("JST", ef::FluxScheme::JST, false, p, true);
+}
+
 }  // namespace
 
 TEST_CASE("Compressible flow edge fluxes on the GPU, 2D", "[CUDA]") { CheckAll<2>(); }
 
 TEST_CASE("Compressible flow edge fluxes on the GPU, 3D", "[CUDA]") { CheckAll<3>(); }
+
+TEST_CASE("Edge kernel of the flow on the GPU, per edge, 2D", "[CUDA]") { CheckKernelAll<2>(); }
+
+TEST_CASE("Edge kernel of the flow on the GPU, per edge, 3D", "[CUDA]") { CheckKernelAll<3>(); }
+
+TEST_CASE("Edge kernel of the flow on the GPU, assembly with colors, 2D", "[CUDA]") { CheckAssemblyAll<2>(); }
+
+TEST_CASE("Edge kernel of the flow on the GPU, assembly with colors, 3D", "[CUDA]") { CheckAssemblyAll<3>(); }
+
+TEST_CASE("Edge kernel of the flow on the GPU, schemes without a kernel", "[CUDA]") {
+  auto setup = MakeSetup(2, ef::FluxScheme::MSW, false, BaseParams());
+  CHECK_FALSE(ef_device::CEdgeFluxDevice::HasKernel(setup));
+  setup.scheme = ef::FluxScheme::ROE;
+  CHECK(ef_device::CEdgeFluxDevice::HasKernel(setup));
+  setup.supported = false; /*--- e.g. the viscous terms of a real gas. ---*/
+  CHECK_FALSE(ef_device::CEdgeFluxDevice::HasKernel(setup));
+  setup.supported = true;
+  setup.params.uq = true;
+  CHECK_FALSE(ef_device::CEdgeFluxDevice::HasKernel(setup));
+}
 
 #endif

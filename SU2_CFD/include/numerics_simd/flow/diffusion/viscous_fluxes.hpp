@@ -70,6 +70,7 @@ protected:
   static constexpr size_t nPrimVar = 0;
   using Terms = ef::NoViscousTerms<NDIM>;
   static constexpr bool IsNS = false; /*!< \brief The solution is not a CNSVariable. */
+  static constexpr bool DeviceCompatible = true; /*!< \brief There is a device kernel for the terms. */
 
   template<class... Ts>
   CNoViscousFlux(Ts&...) {}
@@ -79,6 +80,9 @@ protected:
    */
   void completeView(const ef::FlowParams&, ef::FlowView&, const CEulerVariable&) const {}
 };
+
+template<size_t NDIM>
+class CCompressibleViscousFlux;
 
 /*!
  * \class CCompressibleViscousFluxBase
@@ -95,6 +99,8 @@ protected:
    *    empty container. ---*/
   const su2activematrix* turbSolution;
   static constexpr bool IsNS = true; /*!< \brief The solution is a CNSVariable. */
+  /*!< \brief Whether there is a device kernel for the terms (ideal gas only). */
+  static constexpr bool DeviceCompatible = std::is_same<Derived, CCompressibleViscousFlux<NDIM> >::value;
 
   static const su2activematrix& EmptyMatrix() {
     static const su2activematrix empty;

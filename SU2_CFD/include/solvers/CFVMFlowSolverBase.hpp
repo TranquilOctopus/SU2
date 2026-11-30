@@ -31,6 +31,7 @@
 #include "../gradients/computeGradientsGreenGaussGPU.hpp"
 #include "../gradients/computeGradientsLeastSquaresGPU.hpp"
 #include "../limiters/computeLimitersGPU.hpp"
+#include "../numerics_simd/flow/computeEdgeFluxesGPU.hpp"
 #include "CFlowDeviceData.hpp"
 #include "CSolver.hpp"
 
@@ -60,6 +61,15 @@ class CFVMFlowSolverBase : public CSolver {
   /*!< \brief Totals at the last ReportDeviceTransfers (CUDA_OFFLOAD_VERBOSE). */
   size_t reportedBytesUp = 0, reportedBytesDown = 0, reportedNumUp = 0, reportedNumDown = 0;
   size_t reportedHaloUp = 0, reportedHaloDown = 0;
+
+  /*!< \brief Edge kernel of the device (maps, colours, staging buffers), created by the first call of
+   * EdgeFluxResidualDevice. */
+  std::unique_ptr<ef_device::CEdgeFluxDevice> edgeFluxDevice;
+
+  /*!< \brief SU2_GPU_CHECK_FLUXES: counters of the non-physical reconstructions before the CPU edge loop, and the
+   * number of checks made. */
+  std::vector<int8_t> edgeFluxCounters0;
+  unsigned long edgeFluxChecks = 0;
 #endif
 
   /*!
@@ -311,6 +321,34 @@ class CFVMFlowSolverBase : public CSolver {
    * \brief Method to compute convective and viscous residual contribution using vectorized numerics.
    */
   void EdgeFluxResidual(const CGeometry *geometry, const CSolver* const* solvers, CConfig *config);
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*!
+   * \brief The edge loop of EdgeFluxResidual on the GPU (finest grid): computes the flux and Jacobian of every edge
+   *        with the device kernel and assembles them into the device copies of the residual (LinSysRes) and of the
+   *        Jacobian (L, D and U of the GPU linear solver, ENABLE_CUDA= YES), without any transfer of those. The data
+   *        that is not on the device (e.g. the primitives when no gradient is offloaded, the spectral radius and the
+   *        JST sensor and Laplacian) is uploaded. The host copies of the residual and the matrix are not touched, and
+   *        the device copies are the ones that are up to date afterwards.
+   * \note Not called by the iteration yet. One thread only (call it inside a safe global access).
+   * \param[in] geometry - Finest grid.
+   * \param[in] config - Definition of the problem.
+   * \param[in] clear - What to set to zero on the device before the edges are added.
+   * \param[in,out] counters - Optional, the counters of the non-physical reconstructions (nEdge values) to use
+   *                instead of the ones of the variables.
+   * \param[out] timing - Optional, kernel timings.
+   * \return False, without doing anything, if the numerics, the scheme or the state of the device are not supported
+   *         (not the finest grid, no device matrix, quantized matrix, real gas, UQ, schemes other than Roe and JST).
+   */
+  bool EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config, ef_device::ClearMode clear,
+                              int8_t* counters = nullptr, ef_device::EdgeFluxTiming* timing = nullptr);
+
+  /*!
+   * \brief SU2_GPU_CHECK_FLUXES: runs the device edge loop after the CPU one, from the same state, and prints the
+   *        differences of the residual and of every block of the matrix. Nothing of the CPU result is changed.
+   */
+  void CheckEdgeFluxesDevice(const CGeometry* geometry, const CConfig* config);
+#endif
 
   /*!
    * \brief Sum the edge fluxes for each cell to populate the residual vector, only used on coarse grids.

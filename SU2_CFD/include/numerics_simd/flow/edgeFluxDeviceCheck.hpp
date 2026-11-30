@@ -44,7 +44,7 @@ namespace ef_device {
 /*!
  * \brief Schemes that have a kernel in edgeFluxDeviceCheck.cu.
  */
-enum class Scheme { ROE, MSW, JST, JST_KE, JST_MAT, LAX };
+using Scheme = ef::FluxScheme;
 
 /*!
  * \brief Computes the flux and Jacobians of every edge on the device (the viscous terms are available for

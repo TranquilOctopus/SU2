@@ -29,6 +29,7 @@
 
 #include "../../../Common/include/parallelization/vectorization.hpp"
 #include "../numerics/util.hpp"
+#include "flow/edge_data.hpp"
 
 /*!
  * \brief Define Double and Int SIMD types.
@@ -72,6 +73,20 @@ public:
                            CSysVector<su2double>& vector,
                            SparseMatrixType& matrix,
                            su2activevector* edgeMassFluxes) const = 0;
+
+  /*!
+   * \brief Describes the device kernel that does what ComputeFlux does (see computeEdgeFluxesGPU.hpp), and gives
+   *        the host view of the data that it reads. The numerics that have no device kernel keep this default.
+   * \param[out] setup - Scheme, constants and whether it is supported by the device (setup.supported).
+   * \param[out] view - The view of the host data of the edges and points that ComputeFlux reads.
+   * \param[in] geometry - Problem geometry.
+   * \param[in] solution - Solution variables.
+   * \return False if the numerics have no device kernel.
+   */
+  virtual bool GetEdgeKernelSetup(ef::EdgeKernelSetup& setup, ef::FlowView& view, const CGeometry& geometry,
+                                  const CVariable& solution) const {
+    return false;
+  }
 
   /*! \brief Destructor of the class. */
   virtual ~CNumericsSIMD(void) = default;

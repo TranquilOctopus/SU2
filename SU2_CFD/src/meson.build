@@ -211,7 +211,8 @@ if get_option('enable-cuda')
   su2_cfd_cuda_src += files(['gradients/computeGradientsGreenGaussGPU.cu',
                              'gradients/computeGradientsLeastSquaresGPU.cu',
                              'limiters/computeLimitersGPU.cu',
-                             'numerics_simd/edgeFluxDeviceCheck.cu'])
+                             'numerics_simd/edgeFluxDeviceCheck.cu',
+                             'numerics_simd/computeEdgeFluxesGPU.cu'])
   foreach arg : su2_cpp_args
     if arg.startswith('-D') or arg.startswith('-U')
       su2_cfd_cuda_args += arg

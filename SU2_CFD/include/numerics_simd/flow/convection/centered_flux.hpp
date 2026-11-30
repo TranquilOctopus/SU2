@@ -43,6 +43,7 @@ namespace ef {
 template<size_t NDIM>
 struct JSTFlux {
   static constexpr size_t nDim = NDIM;
+  static constexpr FluxScheme kScheme = FluxScheme::JST;
   static constexpr size_t nVar = nDim+2;
 
   /*!
@@ -103,6 +104,7 @@ struct JSTFlux {
 template<size_t NDIM>
 struct JSTmatFlux {
   static constexpr size_t nDim = NDIM;
+  static constexpr FluxScheme kScheme = FluxScheme::JST_MAT;
   static constexpr size_t nVar = nDim+2;
 
   /*!
@@ -207,6 +209,7 @@ struct JSTmatFlux {
 template<size_t NDIM>
 struct JSTkeFlux {
   static constexpr size_t nDim = NDIM;
+  static constexpr FluxScheme kScheme = FluxScheme::JST_KE;
   static constexpr size_t nVar = nDim+2;
 
   /*!
@@ -260,6 +263,7 @@ struct JSTkeFlux {
 template<size_t NDIM>
 struct LaxFlux {
   static constexpr size_t nDim = NDIM;
+  static constexpr FluxScheme kScheme = FluxScheme::LAX;
   static constexpr size_t nVar = nDim+2;
 
   /*!
