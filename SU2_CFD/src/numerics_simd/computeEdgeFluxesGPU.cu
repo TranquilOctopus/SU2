@@ -126,8 +126,12 @@ __global__ void EdgeAssemblyKernel(KernelArgs a, const uint32_t* __restrict__ co
 class DeviceBuffer {
   void* ptr_ = nullptr;
   size_t bytes_ = 0;
+  size_t uploaded_ = 0;
 
  public:
+  /*--- Bytes copied to the buffer by Upload since it was created. ---*/
+  size_t Uploaded() const { return uploaded_; }
+
   DeviceBuffer() = default;
   ~DeviceBuffer() { cudaFree(ptr_); }
   DeviceBuffer(const DeviceBuffer&) = delete;
@@ -149,6 +153,7 @@ class DeviceBuffer {
   T* Upload(const T* host, size_t n) {
     Reserve(n * sizeof(T));
     if (n > 0) gpuErrChk(cudaMemcpy(ptr_, host, n * sizeof(T), cudaMemcpyHostToDevice));
+    uploaded_ += n * sizeof(T);
     return Get<T>();
   }
 };
@@ -283,6 +288,14 @@ struct CEdgeFluxDevice::Impl {
   std::array<DeviceBuffer, SLOT_NUM_SLOTS> staging;
   DeviceBuffer counter, massFlux;
   std::vector<cudaEvent_t> events;
+  size_t bytesDown = 0;
+
+  size_t BytesUp() const {
+    size_t total = node0.Uploaded() + node1.Uploaded() + edgeToLower.Uploaded() + colorEdges.Uploaded() +
+                   counter.Uploaded() + massFlux.Uploaded();
+    for (const auto& buffer : staging) total += buffer.Uploaded();
+    return total;
+  }
 };
 
 CEdgeFluxDevice::CEdgeFluxDevice(size_t nPoint, size_t nEdge, const unsigned long* node0, const unsigned long* node1,
@@ -319,6 +332,10 @@ CEdgeFluxDevice::~CEdgeFluxDevice() {
 }
 
 size_t CEdgeFluxDevice::NumColors() const { return impl->colorBegin.size() - 1; }
+
+size_t CEdgeFluxDevice::BytesUploaded() const { return impl->BytesUp(); }
+
+size_t CEdgeFluxDevice::BytesDownloaded() const { return impl->bytesDown; }
 
 bool CEdgeFluxDevice::ColoringRebuilt() const { return impl->rebuilt; }
 
@@ -425,9 +442,11 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
   /*--- Results to the host. The copies wait for the kernels (same stream). ---*/
   if (use.outlierAndCounter && h.nonPhysCounter != nullptr) {
     gpuErrChk(cudaMemcpy(h.nonPhysCounter, s.counter.Get<int8_t>(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
+    s.bytesDown += nEdge * sizeof(int8_t);
   }
   if (edgeMassFlux != nullptr) {
     gpuErrChk(cudaMemcpy(edgeMassFlux, dMassFlux, nEdge * sizeof(double), cudaMemcpyDeviceToHost));
+    s.bytesDown += nEdge * sizeof(double);
   }
   gpuErrChk(cudaDeviceSynchronize());
   gpuErrChk(cudaGetLastError());

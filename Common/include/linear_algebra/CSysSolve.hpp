@@ -128,6 +128,10 @@ class CSysSolve {
   /*!< \brief Pointer to appropriate LinSysRes (set to original or temporary in call to Solve). */
   const VectorType* LinSysRes_ptr;
 
+  /*!< \brief Bytes of the right hand side and of the solution moved to the device by UploadSystem, and of the
+   * solution brought back by DownloadSolution. */
+  mutable size_t bytesUpRhs = 0, bytesUpSol = 0, bytesDownSol = 0;
+
   /*!< \brief How the linear solvers interpret the tolerance. */
   mutable LinearToleranceType tol_type = LinearToleranceType::ABSOLUTE;
   mutable bool xIsZero = false;   /*!< \brief If true assume the initial solution is always 0. */
@@ -254,6 +258,8 @@ class CSysSolve {
       BEGIN_SU2_DEVICE_REGION {
         LinSysRes_ptr->HtDTransfer();
         LinSysSol_ptr->HtDTransfer();
+        bytesUpRhs += LinSysRes_ptr->GetLocSize() * sizeof(ScalarType);
+        bytesUpSol += LinSysSol_ptr->GetLocSize() * sizeof(ScalarType);
         VecExpr::SetUseDeviceExpressions(true);
       }
       END_SU2_DEVICE_REGION
@@ -270,6 +276,7 @@ class CSysSolve {
       if (!useCuda) return;
       BEGIN_SU2_DEVICE_REGION {
         LinSysSol_ptr->DtHTransfer();
+        bytesDownSol += LinSysSol_ptr->GetLocSize() * sizeof(ScalarType);
         VecExpr::SetUseDeviceExpressions(false);
       }
       END_SU2_DEVICE_REGION
@@ -358,6 +365,15 @@ class CSysSolve {
    * \param[in] linear_solver_mode - enum, to let CSysSolve know in what context it is
    */
   CSysSolve(LINEAR_SOLVER_MODE linear_solver_mode = LINEAR_SOLVER_MODE::STANDARD);
+
+  /*!
+   * \brief Bytes of the linear system moved between the host and the device by the solves (GPU linear solver):
+   *        the right hand side and the initial guess up, the solution down. For CUDA_OFFLOAD_VERBOSE.
+   */
+  struct TransferStats {
+    size_t upRhs = 0, upSolution = 0, downSolution = 0;
+  };
+  TransferStats GetTransferStats() const { return {bytesUpRhs, bytesUpSol, bytesDownSol}; }
 
   /*! \brief Conjugate Gradient method
    * \param[in] b - the right hand size vector

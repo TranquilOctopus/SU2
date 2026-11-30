@@ -5995,6 +5995,74 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     }
   }
 
+  /*--- Offloading of the flux and the Jacobian of the edges of the compressible flow solvers to the GPU. The device
+   * edge loop replaces the CPU one on the finest grid (the coarse multigrid levels keep using the CPU), the boundary
+   * conditions, the time step and the other terms stay on the CPU and are joined with the device matrix and residual
+   * (see CFVMFlowSolverBase::EdgeFluxResidual). It writes the residual and the Jacobian into the arrays of the GPU
+   * linear solver, so everything that would make the host read, or write off-diagonal blocks of, the host matrix is
+   * an error: there is no silent fallback to the CPU. ---*/
+
+  if (GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) {
+    string reason;
+    const bool upwind = (Kind_ConvNumScheme_Flow == SPACE_UPWIND);
+    const bool centered = (Kind_ConvNumScheme_Flow == SPACE_CENTERED);
+    const bool pointLimiter = upwind && MUSCL_Flow && (Kind_SlopeLimit_Flow != LIMITER::NONE);
+
+    /*--- The kernel reads the primitives, the gradients and the limiters from the device. ---*/
+    if (!GetCUDA_Offload(CUDA_OFFLOAD::GRADIENTS)) {
+      reason = "it requires CUDA_OFFLOAD= (GRADIENTS, FLUXES) (and LIMITERS if the scheme uses a slope limiter), "
+               "because the kernel reads the gradients from the GPU.";
+    } else if (pointLimiter && !GetCUDA_Offload(CUDA_OFFLOAD::LIMITERS)) {
+      reason = "it requires CUDA_OFFLOAD= (GRADIENTS, LIMITERS, FLUXES) when the scheme uses a slope limiter "
+               "(MUSCL_FLOW= YES and SLOPE_LIMITER_FLOW other than NONE), because the kernel reads the limiter from "
+               "the GPU.";
+    } else if (Kind_Solver != MAIN_SOLVER::EULER && Kind_Solver != MAIN_SOLVER::NAVIER_STOKES &&
+               Kind_Solver != MAIN_SOLVER::RANS) {
+      reason = "only the compressible Euler, Navier-Stokes and RANS solvers are supported (SOLVER).";
+    } else if (Kind_TimeIntScheme_Flow != EULER_IMPLICIT) {
+      reason = "it needs TIME_DISCRE_FLOW= EULER_IMPLICIT (the explicit time integration is not implemented on the "
+               "GPU yet).";
+    } else if (TimeMarching != TIME_MARCHING::STEADY) {
+      reason = "it needs a steady problem (TIME_MARCHING= NO), the dual time stepping terms are not joined with the "
+               "device matrix yet.";
+    } else if (NewtonKrylov) {
+      reason = "NEWTON_KRYLOV= YES is not supported (it evaluates the residual several times per iteration).";
+    } else if (Kind_FluidModel != STANDARD_AIR && Kind_FluidModel != IDEAL_GAS) {
+      reason = "only an ideal gas is supported (FLUID_MODEL= STANDARD_AIR or IDEAL_GAS).";
+    } else if (Low_Mach_Corr) {
+      reason = "LOW_MACH_CORR= YES is not supported (the CPU does not use the vectorized edge loop with it).";
+    } else if (!((upwind && Kind_Upwind_Flow == UPWIND::ROE) || (centered && Kind_Centered_Flow == CENTERED::JST))) {
+      reason = "only the ROE and JST convective schemes (CONV_NUM_METHOD_FLOW) have a GPU kernel so far.";
+    } else if (upwind && Kind_RoeLowDiss != NO_ROELOWDISS) {
+      reason = "the low dissipation Roe schemes (ROE_LOW_DISSIPATION) are not supported.";
+    } else if (Axisymmetric || Rotating_Frame || Body_Force || GravityForce || VorticityConfinement || Radiation ||
+               Wind_Gust) {
+      reason = "source terms are not supported (axisymmetric, rotating frame, body force, gravity, vorticity "
+               "confinement, radiation, wind gust).";
+    } else if (Wall_Functions) {
+      reason = "wall functions are not supported.";
+    } else if (Kind_Linear_Solver == PASTIX_LDLT || Kind_Linear_Solver == PASTIX_LU) {
+      reason = "the PaStiX solvers read the Jacobian on the host (LINEAR_SOLVER).";
+    } else if (Kind_Linear_Solver_Prec != IDENTITY && Kind_Linear_Solver_Prec != JACOBI &&
+               Kind_Linear_Solver_Prec != LU_SGS && Kind_Linear_Solver_Prec != ILU) {
+      reason = "the preconditioner reads the Jacobian on the host or needs quantized storage, only IDENTITY, "
+               "JACOBI, LU_SGS and ILU can be used (LINEAR_SOLVER_PREC).";
+    } else if (nMarker_PerBound > 0 || nMarker_NearFieldBound > 0 || nMarker_Fluid_InterfaceBound > 0 ||
+               nMarker_CHTInterface > 0 || nMarker_MixingPlaneInterface > 0 || nMarker_Turbomachinery > 0 ||
+               nMarker_Custom > 0 || nMarker_Riemann > 0 || nMarker_Giles > 0 || nMarker_Supersonic_Inlet > 0 ||
+               nMarker_Supersonic_Outlet > 0 || nMarker_Smoluchowski_Maxwell > 0 || nMarker_EngineInflow > 0 ||
+               nMarker_EngineExhaust > 0 || nMarker_ActDiskInlet > 0 || nMarker_ActDiskOutlet > 0 ||
+               nMarker_ActDiskBemInlet_CG > 0 || nMarker_ActDiskBemOutlet_CG > 0) {
+      reason = "only Euler walls, isothermal, heat flux and heat transfer walls, symmetry planes, far-field, inlet and "
+               "outlet markers are supported (not periodic, near-field, interface, mixing plane, turbomachinery, "
+               "custom, Riemann, Giles, supersonic inlet and outlet, Smoluchowski-Maxwell, engine and actuator "
+               "disk markers).";
+    }
+    if (!reason.empty()) {
+      SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) is not available: " + reason, CURRENT_FUNCTION);
+    }
+  }
+
   /* Protect against using CFL adaption for non-flow or certain
    unsteady flow problems. */
 

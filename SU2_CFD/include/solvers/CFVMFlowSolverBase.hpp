@@ -70,6 +70,19 @@ class CFVMFlowSolverBase : public CSolver {
    * number of checks made. */
   std::vector<int8_t> edgeFluxCounters0;
   unsigned long edgeFluxChecks = 0;
+
+  /*!< \brief CUDA_OFFLOAD= (FLUXES): whether the device matrix holds the edges of the last residual evaluation (set
+   * by the device edge loop, consumed by the join with the host matrix before the linear solve). */
+  bool edgeAssembledOnDevice = false;
+
+  /*!< \brief CUDA_OFFLOAD= (FLUXES): host staging of the residual of the edges, downloaded from the device. */
+  std::vector<double> edgeResidualHost;
+
+  /*!< \brief CUDA_OFFLOAD= (FLUXES): bytes of the edge residual brought to the host. */
+  size_t edgeResidualBytesDown = 0;
+
+  /*!< \brief Bytes per kind of transfer at the last ReportDeviceTransfers (CUDA_OFFLOAD_VERBOSE). */
+  std::vector<size_t> reportedKindUp, reportedKindDown;
 #endif
 
   /*!
@@ -330,7 +343,8 @@ class CFVMFlowSolverBase : public CSolver {
    *        that is not on the device (e.g. the primitives when no gradient is offloaded, the spectral radius and the
    *        JST sensor and Laplacian) is uploaded. The host copies of the residual and the matrix are not touched, and
    *        the device copies are the ones that are up to date afterwards.
-   * \note Not called by the iteration yet. One thread only (call it inside a safe global access).
+   * \note Called by EdgeFluxResidualOnDevice (CUDA_OFFLOAD= FLUXES) and by the SU2_GPU_CHECK_FLUXES check. One thread
+   *       only (call it inside a safe global access).
    * \param[in] geometry - Finest grid.
    * \param[in] config - Definition of the problem.
    * \param[in] clear - What to set to zero on the device before the edges are added.
@@ -341,7 +355,37 @@ class CFVMFlowSolverBase : public CSolver {
    *         (not the finest grid, no device matrix, quantized matrix, real gas, UQ, schemes other than Roe and JST).
    */
   bool EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config, ef_device::ClearMode clear,
-                              int8_t* counters = nullptr, ef_device::EdgeFluxTiming* timing = nullptr);
+                              int8_t* counters = nullptr, ef_device::EdgeFluxTiming* timing = nullptr,
+                              bool massFluxToHost = false);
+
+  /*!
+   * \brief CUDA_OFFLOAD= (FLUXES): the edge loop of EdgeFluxResidual on the device, in place of the one of the CPU.
+   *        The flux and Jacobian of the edges are assembled on the device (EdgeFluxResidualDevice), and the residual
+   *        is brought to the host and added to the host residual, so that the boundary conditions (which read and
+   *        overwrite rows of it, e.g. the strong no-slip walls and the projection of the symmetry planes) and the
+   *        rest of the iteration find the residual that the CPU loop would have left. The matrix stays on the device,
+   *        only the rows of the points of the boundary conditions that read or rewrite them are brought to the host
+   *        (CSysMatrix::DownloadRewrittenRows), they are put back by the join before the solve (see
+   *        JoinMatrixWithDevice). Counts the non-physical reconstructions as the CPU loop does.
+   * \param[in] geometry - Finest grid.
+   * \param[in,out] config - Used to set the global error counter.
+   */
+  void EdgeFluxResidualOnDevice(const CGeometry* geometry, CConfig* config);
+
+  /*!
+   * \brief Whether the edge loop of this solver runs on the device (CUDA_OFFLOAD= FLUXES, finest grid). It does not
+   *        with SU2_GPU_CHECK_FLUXES: the check needs the CPU loop, and the run continues with its result.
+   */
+  bool UseDeviceEdgeLoop(const CConfig* config) const {
+    return config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES) && (MGLevel == MESH_0) && !ef_device::CheckFluxesRequested();
+  }
+
+  /*!
+   * \brief CUDA_OFFLOAD= (FLUXES): completes the matrix of the device with what the host added to it (boundary
+   *        conditions, Vol/dt of the pseudo time step) before the linear solve, see CSysMatrix::JoinHostWithDevice.
+   *        Call it after PrepareImplicitIteration, the matrix must be marked as not assembled afterwards.
+   */
+  void JoinMatrixWithDevice(const CGeometry* geometry);
 
   /*!
    * \brief SU2_GPU_CHECK_FLUXES: runs the device edge loop after the CPU one, from the same state, and prints the

@@ -117,6 +117,11 @@ class CEdgeFluxDevice {
   /*! \brief Whether the colouring given to the constructor was not usable and was rebuilt. */
   bool ColoringRebuilt() const;
 
+  /*! \brief Bytes copied host to device and device to host by the object since its creation (the maps and the colours
+   *         at the construction, and what the calls upload to the staging buffers or bring back). */
+  size_t BytesUploaded() const;
+  size_t BytesDownloaded() const;
+
   /*!
    * \brief Computes the flux and Jacobians of every edge and adds them to the residual and the matrix. The
    *        convention is that of CNumericsSIMD::ComputeFlux with UpdateType::COLORING: residual(i) += flux,

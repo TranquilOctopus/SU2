@@ -466,4 +466,109 @@ TEST_CASE("FGMRES solve on the device matches the CPU", "[LinearAlgebra][CUDA]")
   CheckClose(xCpu, xGpu, nPointDomain * nVar, 1e-7);
 }
 
+TEST_CASE("A matrix assembled on the device is completed with the host contributions", "[LinearAlgebra][CUDA]") {
+  constexpr unsigned short nVar = 5;
+  constexpr size_t blk = nVar * nVar;
+  Mesh mesh;
+  CGeometry* geo = mesh.geo();
+  auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= JACOBI"});
+  auto mat = MakeMatrix(geo, config.get(), nVar);
+  const size_t nPoint = geo->GetnPoint(), nPointDomain = geo->GetnPointDomain();
+
+  /*--- The device matrix as an assembly kernel leaves it (here a random one, uploaded), and a copy of it. ---*/
+  FillDiagonallyDominant(*mat, geo, nVar, 11);
+  mat->HtDTransfer();
+  const auto dev = mat->DeviceBlockArrays();
+  const auto host = mat->HostBlockArrays();
+  auto fromDevice = [](const double* ptr, size_t n) {
+    std::vector<double> values(n);
+    REQUIRE(cudaMemcpy(values.data(), ptr, n * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
+    return values;
+  };
+  const auto edgeD = fromDevice(dev.d, nPoint * blk);
+  const auto edgeL = fromDevice(dev.l, dev.nnzL * blk);
+  const auto edgeU = fromDevice(dev.u, dev.nnzU * blk);
+
+  /*--- The host starts its iteration from zero, and gets the rows of the rewritten points from the device. ---*/
+  const std::vector<unsigned long> rewritten = {0, 3, 17, 40, 41, nPointDomain - 1, 3};
+  const std::vector<unsigned long> identity = {5, 9};
+  mat->SetRewrittenRows(rewritten);
+  mat->SetValZero();
+  mat->DownloadRewrittenRows();
+
+  const auto& pattern = geo->GetSparsePattern(ConnectivityType::FiniteVolume, 0);
+  std::vector<char> isRewritten(nPointDomain, 0), rowL(dev.nnzL, 0), rowU(dev.nnzU, 0);
+  size_t nRowBlocks = 0;
+  for (const auto p : rewritten) {
+    isRewritten[p] = 1;
+  }
+  for (size_t p = 0; p < nPointDomain; ++p) {
+    if (!isRewritten[p]) continue;
+    for (auto k = pattern.l.outerPtr()[p]; k < pattern.l.outerPtr()[p + 1]; ++k) rowL[k] = 1, ++nRowBlocks;
+    for (auto k = pattern.u.outerPtr()[p]; k < pattern.u.outerPtr()[p + 1]; ++k) rowU[k] = 1, ++nRowBlocks;
+  }
+  size_t nRewritten = 0;
+  for (const auto flag : isRewritten) nRewritten += flag;
+  REQUIRE(nRowBlocks > 0);
+
+  /*--- The rows are on the host, the rest of the host matrix is not. ---*/
+  size_t wrong = 0;
+  for (size_t k = 0; k < nPoint * blk; ++k) wrong += (host.d[k] != (isRewritten[k / blk] ? edgeD[k] : 0.0));
+  for (size_t k = 0; k < dev.nnzL * blk; ++k) wrong += (host.l[k] != (rowL[k / blk] ? edgeL[k] : 0.0));
+  for (size_t k = 0; k < dev.nnzU * blk; ++k) wrong += (host.u[k] != (rowU[k / blk] ? edgeU[k] : 0.0));
+  CHECK(wrong == 0);
+
+  /*--- What the host adds: a contribution to every diagonal block (BCs, Vol/dt), the strong no-slip rows of the
+   * rewritten points, the identity where there is no time step. ---*/
+  const auto contribution = RandomHost(nPointDomain * blk, 77);
+  for (size_t k = 0; k < nPointDomain * blk; ++k) host.d[k] += contribution[k];
+  for (size_t p = 0; p < nPointDomain; ++p) {
+    if (isRewritten[p]) mat->DeleteValsRowi(p, 1);
+  }
+  for (const auto p : identity) {
+    for (size_t k = 0; k < blk; ++k) host.d[p * blk + k] = (k % (nVar + 1) == 0) ? 1.0 : 0.0;
+  }
+  const auto bytesBefore = mat->GetTransferStats();
+
+  mat->JoinHostWithDevice(identity);
+  CHECK(mat->DeviceAssembled());
+
+  /*--- Device: edges + host diagonal, except the rewritten rows and the identity blocks, that are the host ones. ---*/
+  std::vector<char> isIdentity(nPointDomain, 0);
+  for (const auto p : identity) isIdentity[p] = 1;
+  const auto joinedD = fromDevice(dev.d, nPoint * blk);
+  const auto joinedL = fromDevice(dev.l, dev.nnzL * blk);
+  const auto joinedU = fromDevice(dev.u, dev.nnzU * blk);
+  size_t wrongD = 0, wrongL = 0, wrongU = 0;
+  for (size_t k = 0; k < nPointDomain * blk; ++k) {
+    const size_t p = k / blk;
+    const double expected = (isRewritten[p] || isIdentity[p]) ? host.d[k] : edgeD[k] + host.d[k];
+    wrongD += (joinedD[k] != expected);
+  }
+  for (size_t k = 0; k < dev.nnzL * blk; ++k) wrongL += (joinedL[k] != (rowL[k / blk] ? host.l[k] : edgeL[k]));
+  for (size_t k = 0; k < dev.nnzU * blk; ++k) wrongU += (joinedU[k] != (rowU[k / blk] ? host.u[k] : edgeU[k]));
+  CHECK(wrongD == 0);
+  CHECK(wrongL == 0);
+  CHECK(wrongU == 0);
+
+  /*--- Bytes moved by the join: the diagonal of the host, and the rows (and the identity blocks). ---*/
+  const auto bytes = mat->GetTransferStats();
+  CHECK(bytes.joinDiagonal - bytesBefore.joinDiagonal == nPointDomain * blk * sizeof(double));
+  CHECK(bytes.joinRows - bytesBefore.joinRows ==
+        (nRewritten + nRowBlocks) * blk * sizeof(double) + identity.size() * (blk + 1) * sizeof(double));
+  CHECK(bytes.downRows == (nRewritten + nRowBlocks) * blk * sizeof(double));
+
+  /*--- While the device matrix is complete the host one is not transferred, it is afterwards. ---*/
+  mat->SetValZero();
+  mat->HtDTransfer();
+  CHECK(mat->GetTransferStats().upDiagonal == bytesBefore.upDiagonal);
+  CHECK(mat->GetTransferStats().upOffDiagonal == bytesBefore.upOffDiagonal);
+  CHECK(fromDevice(dev.l, dev.nnzL * blk) == joinedL);
+  mat->SetDeviceAssembled(false);
+  mat->HtDTransfer();
+  CHECK(mat->GetTransferStats().upOffDiagonal > bytesBefore.upOffDiagonal);
+  const auto zeroL = fromDevice(dev.l, dev.nnzL * blk);
+  CHECK(*std::max_element(zeroL.begin(), zeroL.end()) == 0.0);
+}
+
 #endif  // SU2_ENABLE_CUDA_KERNELS

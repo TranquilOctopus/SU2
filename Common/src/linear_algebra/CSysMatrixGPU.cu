@@ -1033,6 +1033,15 @@ template <class ScalarType>
 void CSysMatrix<ScalarType>::HtDTransfer(bool trigger) const {
   SU2_ZONE_SCOPED
   if (!trigger) return;
+  /*--- A matrix that was assembled on the device (and joined with the host contributions) is complete there. ---*/
+  if (device_assembled) return;
+  transfer_stats.upDiagonal += sizeof(ScalarType) * nPoint * nVar * nEqn;
+  if (quantized_mode) {
+    transfer_stats.upOffDiagonal += (sizeof(QuantScaleType) * nVar + sizeof(QuantType) * nVar * nEqn) *
+                                    (mat.nnz_l + mat.nnz_u);
+  } else {
+    transfer_stats.upOffDiagonal += sizeof(ScalarType) * (mat.nnz_l + mat.nnz_u) * nVar * nEqn;
+  }
   gpuErrChk(cudaMemcpy(gpu.d, mat.d, sizeof(ScalarType) * nPoint * nVar * nEqn, cudaMemcpyHostToDevice));
   if (quantized_mode) {
     /*--- No gpu.l/gpu.u to transfer (never allocated); mirror the host quantized off-diagonal
@@ -1094,7 +1103,199 @@ void CSysMatrix<ScalarType>::MatrixVectorProductGPU(const CSysVector<ScalarType>
   CSysMatrixComms::CompleteGPU(prod, geometry, config);
 }
 
+namespace {
+
+/*--- Copies blocks of "blkSz" values from src[idx[b] * blkSz...] to pack[b * blkSz...] and back. ---*/
+template <class T>
+__global__ void GatherBlocksKernel(const T* __restrict__ src, const unsigned long* __restrict__ idx,
+                                   unsigned long nBlocks, unsigned long blkSz, T* __restrict__ pack) {
+  const unsigned long i = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nBlocks * blkSz) return;
+  pack[i] = src[idx[i / blkSz] * blkSz + i % blkSz];
+}
+
+template <class T>
+__global__ void ScatterBlocksKernel(T* __restrict__ dst, const unsigned long* __restrict__ idx,
+                                    unsigned long nBlocks, unsigned long blkSz, const T* __restrict__ pack) {
+  const unsigned long i = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nBlocks * blkSz) return;
+  dst[idx[i / blkSz] * blkSz + i % blkSz] = pack[i];
+}
+
+template <class T>
+__global__ void AddArrayKernel(T* __restrict__ dst, const T* __restrict__ src, unsigned long n) {
+  const unsigned long i = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] += src[i];
+}
+
+constexpr unsigned kJoinThreads = 256;
+
+inline unsigned JoinBlocks(unsigned long n) { return static_cast<unsigned>((n + kJoinThreads - 1) / kJoinThreads); }
+
+}  // namespace
+
+/*--- The rows of the points that the host rewrites (indices of their D, L and U blocks, in the layout of a pack made
+ * of the D blocks, then the L blocks, then the U blocks), and the buffers of the join. ---*/
+template <class ScalarType>
+struct CSysMatrix<ScalarType>::DeviceJoin {
+  std::vector<unsigned long> points, lIdx, uIdx;
+  unsigned long *dPoints = nullptr, *dL = nullptr, *dU = nullptr;
+  ScalarType* dPack = nullptr;  /*!< \brief Device pack of the rows. */
+  ScalarType* hPack = nullptr;  /*!< \brief Host (page-locked) pack of the rows. */
+  ScalarType* dHostD = nullptr; /*!< \brief Device copy of the host diagonal blocks. */
+  size_t hostDElems = 0;
+  unsigned long* dExtra = nullptr;
+  ScalarType* dExtraPack = nullptr;
+  size_t extraCapacity = 0;  /*!< \brief Blocks that the extra buffers can hold. */
+
+  size_t PackBlocks() const { return points.size() + lIdx.size() + uIdx.size(); }
+
+  ~DeviceJoin() {
+    cudaFree(dPoints);
+    cudaFree(dL);
+    cudaFree(dU);
+    cudaFree(dPack);
+    cudaFree(dHostD);
+    cudaFree(dExtra);
+    cudaFree(dExtraPack);
+    if (hPack != nullptr) cudaFreeHost(hPack);
+  }
+};
+
+template <class ScalarType>
+void CSysMatrix<ScalarType>::ReleaseDeviceJoin() {
+  delete join;
+  join = nullptr;
+}
+
+template <class ScalarType>
+void CSysMatrix<ScalarType>::SetRewrittenRows(const std::vector<unsigned long>& points) {
+  SU2_ZONE_SCOPED
+  ReleaseDeviceJoin();
+  join = new DeviceJoin;
+  auto& j = *join;
+
+  j.points = points;
+  std::sort(j.points.begin(), j.points.end());
+  j.points.erase(std::unique(j.points.begin(), j.points.end()), j.points.end());
+  while (!j.points.empty() && j.points.back() >= nPointDomain) j.points.pop_back();
+
+  for (const auto p : j.points) {
+    for (auto k = mat.row_ptr_l[p]; k < mat.row_ptr_l[p + 1]; ++k) j.lIdx.push_back(k);
+    for (auto k = mat.row_ptr_u[p]; k < mat.row_ptr_u[p + 1]; ++k) j.uIdx.push_back(k);
+  }
+
+  auto upload = [](unsigned long*& dst, const std::vector<unsigned long>& src) {
+    gpuErrChk(cudaMalloc(&dst, std::max<size_t>(src.size(), 1) * sizeof(unsigned long)));
+    if (!src.empty()) gpuErrChk(cudaMemcpy(dst, src.data(), src.size() * sizeof(unsigned long), cudaMemcpyHostToDevice));
+  };
+  upload(j.dPoints, j.points);
+  upload(j.dL, j.lIdx);
+  upload(j.dU, j.uIdx);
+
+  const size_t packBytes = std::max<size_t>(j.PackBlocks(), 1) * nVar * nEqn * sizeof(ScalarType);
+  gpuErrChk(cudaMalloc(&j.dPack, packBytes));
+  gpuErrChk(cudaMallocHost(&j.hPack, packBytes));
+}
+
+template <class ScalarType>
+void CSysMatrix<ScalarType>::DownloadRewrittenRows() {
+  SU2_ZONE_SCOPED
+  if (join == nullptr || join->PackBlocks() == 0) return;
+  auto& j = *join;
+  const size_t blk = nVar * nEqn;
+  const auto nD = j.points.size(), nL = j.lIdx.size(), nU = j.uIdx.size();
+
+  /*--- Gather on the device, one copy to the host. ---*/
+  if (nD) GatherBlocksKernel<<<JoinBlocks(nD * blk), kJoinThreads>>>(gpu.d, j.dPoints, nD, blk, j.dPack);
+  if (nL) GatherBlocksKernel<<<JoinBlocks(nL * blk), kJoinThreads>>>(gpu.l, j.dL, nL, blk, j.dPack + nD * blk);
+  if (nU) GatherBlocksKernel<<<JoinBlocks(nU * blk), kJoinThreads>>>(gpu.u, j.dU, nU, blk, j.dPack + (nD + nL) * blk);
+  gpuErrChk(cudaGetLastError());
+  const size_t bytes = j.PackBlocks() * blk * sizeof(ScalarType);
+  gpuErrChk(cudaMemcpy(j.hPack, j.dPack, bytes, cudaMemcpyDeviceToHost));
+  transfer_stats.downRows += bytes;
+
+  /*--- The host diagonal block adds up (the host contributions of the boundary conditions come after, as the edge
+   * loop of the CPU does), the off-diagonal blocks are set. ---*/
+  const ScalarType* pack = j.hPack;
+  for (size_t i = 0; i < nD; ++i) {
+    ScalarType* d = &mat.d[j.points[i] * blk];
+    for (size_t k = 0; k < blk; ++k) d[k] += pack[i * blk + k];
+  }
+  pack += nD * blk;
+  for (size_t i = 0; i < nL; ++i) std::memcpy(&mat.l[j.lIdx[i] * blk], pack + i * blk, blk * sizeof(ScalarType));
+  pack += nL * blk;
+  for (size_t i = 0; i < nU; ++i) std::memcpy(&mat.u[j.uIdx[i] * blk], pack + i * blk, blk * sizeof(ScalarType));
+}
+
+template <class ScalarType>
+void CSysMatrix<ScalarType>::JoinHostWithDevice(const std::vector<unsigned long>& overwriteDiagonal) {
+  SU2_ZONE_SCOPED
+  if (join == nullptr) SetRewrittenRows({});
+  auto& j = *join;
+  const size_t blk = nVar * nEqn;
+  const size_t nElem = nPointDomain * blk;
+
+  /*--- The host diagonal blocks (what the host added besides the edges) are added to the device ones. ---*/
+  if (j.hostDElems < nElem) {
+    cudaFree(j.dHostD);
+    gpuErrChk(cudaMalloc(&j.dHostD, nElem * sizeof(ScalarType)));
+    j.hostDElems = nElem;
+  }
+  gpuErrChk(cudaMemcpy(j.dHostD, mat.d, nElem * sizeof(ScalarType), cudaMemcpyHostToDevice));
+  transfer_stats.joinDiagonal += nElem * sizeof(ScalarType);
+  AddArrayKernel<<<JoinBlocks(nElem), kJoinThreads>>>(gpu.d, j.dHostD, nElem);
+
+  /*--- The rows that the host rewrote replace the ones of the device. ---*/
+  const auto nD = j.points.size(), nL = j.lIdx.size(), nU = j.uIdx.size();
+  if (j.PackBlocks() > 0) {
+    ScalarType* pack = j.hPack;
+    for (size_t i = 0; i < nD; ++i) std::memcpy(pack + i * blk, &mat.d[j.points[i] * blk], blk * sizeof(ScalarType));
+    pack += nD * blk;
+    for (size_t i = 0; i < nL; ++i) std::memcpy(pack + i * blk, &mat.l[j.lIdx[i] * blk], blk * sizeof(ScalarType));
+    pack += nL * blk;
+    for (size_t i = 0; i < nU; ++i) std::memcpy(pack + i * blk, &mat.u[j.uIdx[i] * blk], blk * sizeof(ScalarType));
+
+    const size_t bytes = j.PackBlocks() * blk * sizeof(ScalarType);
+    gpuErrChk(cudaMemcpy(j.dPack, j.hPack, bytes, cudaMemcpyHostToDevice));
+    transfer_stats.joinRows += bytes;
+    if (nD) ScatterBlocksKernel<<<JoinBlocks(nD * blk), kJoinThreads>>>(gpu.d, j.dPoints, nD, blk, j.dPack);
+    if (nL) ScatterBlocksKernel<<<JoinBlocks(nL * blk), kJoinThreads>>>(gpu.l, j.dL, nL, blk, j.dPack + nD * blk);
+    if (nU) {
+      ScatterBlocksKernel<<<JoinBlocks(nU * blk), kJoinThreads>>>(gpu.u, j.dU, nU, blk, j.dPack + (nD + nL) * blk);
+    }
+  }
+
+  /*--- Diagonal blocks that the host set (not added to). ---*/
+  if (!overwriteDiagonal.empty()) {
+    const size_t n = overwriteDiagonal.size();
+    if (j.extraCapacity < n) {
+      cudaFree(j.dExtra);
+      cudaFree(j.dExtraPack);
+      gpuErrChk(cudaMalloc(&j.dExtra, n * sizeof(unsigned long)));
+      gpuErrChk(cudaMalloc(&j.dExtraPack, n * blk * sizeof(ScalarType)));
+      j.extraCapacity = n;
+    }
+    std::vector<ScalarType> hostPack(n * blk);
+    for (size_t i = 0; i < n; ++i) {
+      std::memcpy(&hostPack[i * blk], &mat.d[overwriteDiagonal[i] * blk], blk * sizeof(ScalarType));
+    }
+    gpuErrChk(cudaMemcpy(j.dExtra, overwriteDiagonal.data(), n * sizeof(unsigned long), cudaMemcpyHostToDevice));
+    gpuErrChk(cudaMemcpy(j.dExtraPack, hostPack.data(), n * blk * sizeof(ScalarType), cudaMemcpyHostToDevice));
+    transfer_stats.joinRows += n * (blk * sizeof(ScalarType) + sizeof(unsigned long));
+    ScatterBlocksKernel<<<JoinBlocks(n * blk), kJoinThreads>>>(gpu.d, j.dExtra, n, blk, j.dExtraPack);
+  }
+
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
+  device_assembled = true;
+}
+
 #define INSTANTIATE_MATRIX(TYPE)                                                            \
+template void CSysMatrix<TYPE>::SetRewrittenRows(const std::vector<unsigned long>&);        \
+template void CSysMatrix<TYPE>::DownloadRewrittenRows();                                    \
+template void CSysMatrix<TYPE>::JoinHostWithDevice(const std::vector<unsigned long>&);      \
+template void CSysMatrix<TYPE>::ReleaseDeviceJoin();                                        \
 template void CSysMatrix<TYPE>::HtDTransfer(bool trigger) const;                            \
 template void CSysMatrix<TYPE>::MatrixVectorProductGPU(const CSysVector<TYPE>& vec,         \
                                                        CSysVector<TYPE>& prod,              \
