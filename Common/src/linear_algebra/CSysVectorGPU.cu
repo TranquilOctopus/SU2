@@ -146,71 +146,97 @@ struct MultiDotPointers {
 };
 
 /*!
- * \brief Compute the aCount*bCount matrix of dot products D(a,b) = <A[a], B[b]> in a single pass
- *        over the data: every thread reads each of the aCount+bCount vectors once per k and
- *        forms all aCount*bCount products from that same read, so the vectors are only ever read
- *        once total (aCount+bCount reads of length size, not aCount*bCount), and the reduction
- *        stays memory-bound.
- * \note Each thread accumulates its own private running aCount*bCount sums while striding over k
- *       (kept in thread-local storage, capped at MULTIDOT_MAX_NM - small enough that it should
- *       stay resident in registers or L1 for realistic shapes, cheap either way next to the
- *       K-length main loop's DRAM traffic). Only after that loop do threads combine, in a fixed
- *       order and without floating point atomics: a warp-shuffle tree, then the warps of the block
- *       are added in order (one thread per entry) into the block's row of partial sums, and the
- *       last block to finish adds the rows in the order of the blocks (see LastBlockToFinish). The
- *       result depends on the size (which fixes the grid) and not on the scheduling.
+ * \brief Register tile of MultiDotKernel: TA vectors of A times TB vectors of B, TA*TB running sums per thread.
+ */
+constexpr unsigned int MULTIDOT_TILE_A = 8;
+constexpr unsigned int MULTIDOT_TILE_B = 2;
+constexpr unsigned int MULTIDOT_TILE = MULTIDOT_TILE_A * MULTIDOT_TILE_B;
+constexpr unsigned int MULTIDOT_THREADS = 256;
+
+/*!
+ * \brief Compute the aCount*bCount matrix of dot products D(a,b) = <A[a], B[b]> = sum_k A[a][k] * B[b][k].
+ * \note The matrix is worked off in register tiles of MULTIDOT_TILE_A x MULTIDOT_TILE_B entries. For each tile
+ *       every thread strides over k (grid-stride) and keeps the tile's running sums in registers, reading the
+ *       tile's A and B vectors once, so for the usual shapes (many A vectors, one or two B vectors) the vectors
+ *       are read about once in total and the kernel stays memory bound.
+ * \note Deterministic, no floating point atomics. The sums of a thread are over a fixed set of k in increasing
+ *       order, the threads of a warp combine by a fixed shuffle tree, the warps of a block are added in order
+ *       into the block's row of partial sums, and the last block to finish adds the rows in the order of the
+ *       blocks (see LastBlockToFinish). The result depends on the size (which fixes the grid) and not on the
+ *       scheduling, and does not depend on the tiling of other entries.
  * \note A is the "large" argument (up to MULTIDOT_MAX_VEC_LARGE), B the "small" one (up to
  *       MULTIDOT_MAX_VEC_SMALL) - the caller (multiDotGPU) is responsible for putting the larger
  *       of its two vector counts into A, and transposing the result back if it had to swap.
+ *       Launched with MULTIDOT_THREADS threads per block.
  */
 template <class ScalarType>
-__global__ void MultiDotKernel(MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_LARGE> A, unsigned int aCount,
-                               MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_SMALL> B, unsigned int bCount,
-                               unsigned long size, ScalarType* __restrict__ partial,
-                               unsigned int* __restrict__ counter, ScalarType* __restrict__ D) {
+__global__ void __launch_bounds__(MULTIDOT_THREADS)
+    MultiDotKernel(MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_LARGE> A, unsigned int aCount,
+                   MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_SMALL> B, unsigned int bCount, unsigned long size,
+                   ScalarType* __restrict__ partial, unsigned int* __restrict__ counter,
+                   ScalarType* __restrict__ D) {
+  constexpr unsigned int kWarps = MULTIDOT_THREADS / 32u;
+  __shared__ ScalarType warpPartials[kWarps][MULTIDOT_TILE];
+
   const unsigned int nm = aCount * bCount;
-
-  ScalarType local[MULTIDOT_MAX_NM];
-  for (unsigned int t = 0; t < nm; ++t) local[t] = ScalarType(0);
-
-  const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
-  for (auto k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; k < size; k += stride) {
-    for (unsigned int a = 0; a < aCount; ++a) {
-      const ScalarType v = A.ptr[a][k];
-      for (unsigned int b = 0; b < bCount; ++b) local[a * bCount + b] += v * B.ptr[b][k];
-    }
-  }
-
-  /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's sum. ---*/
-  for (unsigned int t = 0; t < nm; ++t) {
-    ScalarType val = local[t];
-    for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
-    local[t] = val;
-  }
-
-  /*--- Block-level combine: warp leaders stage their sums in shared memory, then thread t adds, in the order of
-   * the warps, the sums of entry t (and t + blockDim, ...) into this block's row of the partial sums. ---*/
-  extern __shared__ __align__(sizeof(double)) char smem[];
-  auto* warpPartials = reinterpret_cast<ScalarType*>(smem);
   const unsigned int lane = threadIdx.x % 32u;
   const unsigned int warpId = threadIdx.x / 32u;
-  const unsigned int warpsPerBlock = blockDim.x / 32u;
+  const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
+  const auto first = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  if (lane == 0) {
-    for (unsigned int t = 0; t < nm; ++t) warpPartials[warpId * nm + t] = local[t];
-  }
-  __syncthreads();
+  for (unsigned int a0 = 0; a0 < aCount; a0 += MULTIDOT_TILE_A) {
+    for (unsigned int b0 = 0; b0 < bCount; b0 += MULTIDOT_TILE_B) {
+      const unsigned int na = min(MULTIDOT_TILE_A, aCount - a0);
+      const unsigned int nb = min(MULTIDOT_TILE_B, bCount - b0);
 
-  for (unsigned int t = threadIdx.x; t < nm; t += blockDim.x) {
-    ScalarType sum = 0;
-    for (unsigned int w = 0; w < warpsPerBlock; ++w) sum += warpPartials[w * nm + t];
-    partial[static_cast<unsigned long>(blockIdx.x) * nm + t] = sum;
+      ScalarType acc[MULTIDOT_TILE];
+#pragma unroll
+      for (unsigned int t = 0; t < MULTIDOT_TILE; ++t) acc[t] = ScalarType(0);
+
+      for (auto k = first; k < size; k += stride) {
+        ScalarType bv[MULTIDOT_TILE_B];
+#pragma unroll
+        for (unsigned int j = 0; j < MULTIDOT_TILE_B; ++j) bv[j] = (j < nb) ? B.ptr[b0 + j][k] : ScalarType(0);
+#pragma unroll
+        for (unsigned int i = 0; i < MULTIDOT_TILE_A; ++i) {
+          if (i < na) {
+            const ScalarType v = A.ptr[a0 + i][k];
+#pragma unroll
+            for (unsigned int j = 0; j < MULTIDOT_TILE_B; ++j) acc[i * MULTIDOT_TILE_B + j] += v * bv[j];
+          }
+        }
+      }
+
+      /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's sum. ---*/
+#pragma unroll
+      for (unsigned int t = 0; t < MULTIDOT_TILE; ++t) {
+        ScalarType val = acc[t];
+        for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        acc[t] = val;
+      }
+      if (lane == 0) {
+#pragma unroll
+        for (unsigned int t = 0; t < MULTIDOT_TILE; ++t) warpPartials[warpId][t] = acc[t];
+      }
+      __syncthreads();
+
+      /*--- Block-level combine: the warps are added in order into this block's row of the partial sums. ---*/
+      if (threadIdx.x < MULTIDOT_TILE) {
+        const unsigned int i = threadIdx.x / MULTIDOT_TILE_B, j = threadIdx.x % MULTIDOT_TILE_B;
+        if (i < na && j < nb) {
+          ScalarType sum = 0;
+          for (unsigned int w = 0; w < kWarps; ++w) sum += warpPartials[w][threadIdx.x];
+          partial[static_cast<unsigned long>(blockIdx.x) * nm + (a0 + i) * bCount + b0 + j] = sum;
+        }
+      }
+      __syncthreads();
+    }
   }
 
   if (!LastBlockToFinish(counter)) return;
 
   /*--- Last block: one warp per entry, lane l adds the rows l, l + 32, ... in order, then the shuffle tree. ---*/
-  for (unsigned int t = warpId; t < nm; t += warpsPerBlock) {
+  for (unsigned int t = warpId; t < nm; t += kWarps) {
     ScalarType sum = 0;
     for (unsigned int blk = lane; blk < gridDim.x; blk += 32u) {
       sum += __ldcg(&partial[static_cast<unsigned long>(blk) * nm + t]);
@@ -435,23 +461,10 @@ su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSys
     for (size_t j = 0; j < n; ++j) bPtrs.ptr[j] = V[i0 + j].GetDevicePointer();
   }
 
-  constexpr unsigned int threadsPerBlock = 256;
+  constexpr unsigned int threadsPerBlock = MULTIDOT_THREADS;
   const auto blocks = static_cast<unsigned int>(
       std::max<size_t>(1, std::min<size_t>((size + threadsPerBlock - 1) / threadsPerBlock, MULTIDOT_MAX_BLOCKS)));
-  const auto sharedBytes = static_cast<size_t>(threadsPerBlock / 32u) * nm * sizeof(ScalarType);
-
-  /*--- sharedBytes can exceed the default 48KB static shared-memory limit for large nm (the
-   * FGCRODR deflation matrix in particular, see MULTIDOT_MAX_NM); opt in to the device's larger
-   * "dynamic" limit once, the first time it is actually needed, rather than always paying for
-   * the query. ---*/
-  static size_t optedInSharedBytes = 0;
-  if (sharedBytes > optedInSharedBytes) {
-    gpuErrChk(cudaFuncSetAttribute(MultiDotKernel<ScalarType>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(sharedBytes)));
-    optedInSharedBytes = sharedBytes;
-  }
-
-  MultiDotKernel<ScalarType><<<blocks, threadsPerBlock, sharedBytes>>>(
+  MultiDotKernel<ScalarType><<<blocks, threadsPerBlock>>>(
       aPtrs, static_cast<unsigned int>(aCount), bPtrs, static_cast<unsigned int>(bCount), size, ws.d_partial,
       ws.d_counter, ws.d_D);
 
