@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <random>
@@ -53,7 +54,7 @@ using TestMat = CSysMatrix<TestScalar>;
 constexpr unsigned short kMaxTestVar = 5;
 
 /*--- Relative tolerance for vector expressions, dot products (scaled by the sum of absolute terms, since
- * the device reduction uses atomics and reorders the sum) and the matrix-vector product. The kernels
+ * the device reduction sums in a different order than the host) and the matrix-vector product. The kernels
  * are double precision, the only differences are reordering and possible fused multiply-adds, which stay
  * at a few ulp. ---*/
 constexpr double kRelTol = 1e-12;
@@ -304,6 +305,93 @@ TEST_CASE("CSysVector dot, norm and multiDot on the device match the CPU", "[Lin
         INFO("multiDot entry " << i << "," << j);
         CHECK(std::fabs(g - r) <= kRelTol * scale);
       }
+  }
+}
+
+TEST_CASE("CSysVector dot, norm and multiDot on the device are bitwise reproducible", "[LinearAlgebra][CUDA]") {
+  /*--- Large enough for the full grid of the reductions (1024 blocks) with several elements per thread, and not a
+   * multiple of the block size. The same reduction repeated many times has to give the same bits every time,
+   * and match a long double host reference to the rounding error of the sum (scaled by the sum of the absolute
+   * terms, which is what bounds it). ---*/
+  const unsigned long n = 1000003;
+  const int repeats = 50;
+  constexpr double kDetTol = 1e-14;
+
+  const auto ha = RandomHost(n, 4401);
+  const auto hb = RandomHost(n, 5501);
+  const auto A = MakeVec(ha);
+  const auto B = MakeVec(hb);
+  A.HtDTransfer();
+  B.HtDTransfer();
+
+  long double ref = 0.0L, scale = 0.0L;
+  for (unsigned long i = 0; i < n; ++i) {
+    ref += static_cast<long double>(ha[i]) * hb[i];
+    scale += std::fabs(static_cast<long double>(ha[i]) * hb[i]);
+  }
+
+  /*--- Single dot product and norm. ---*/
+  {
+    DeviceExpressions on(true);
+    const double dot0 = SU2_TYPE::GetValue(A.dot(B));
+    const double norm0 = SU2_TYPE::GetValue(A.norm());
+    CHECK(std::fabs(static_cast<long double>(dot0) - ref) <= kDetTol * scale);
+    int differing = 0;
+    for (int r = 0; r < repeats; ++r) {
+      const double dot = SU2_TYPE::GetValue(A.dot(B));
+      const double norm = SU2_TYPE::GetValue(A.norm());
+      if (std::memcmp(&dot, &dot0, sizeof(double)) != 0) ++differing;
+      if (std::memcmp(&norm, &norm0, sizeof(double)) != 0) ++differing;
+    }
+    CHECK(differing == 0);
+  }
+
+  /*--- Multi dot products, with and without the swap of the operands (n < m). ---*/
+  struct Shape {
+    size_t i0, n, m;
+  };
+  const Shape shapes[] = {{0, 13, 1}, {0, 2, 6}, {3, 4, 4}};
+  std::vector<TestVec> V, W;
+  std::vector<std::vector<double>> hV, hW;
+  for (unsigned seed = 600; seed < 613; ++seed) {
+    hV.push_back(RandomHost(n, seed));
+    V.push_back(MakeVec(hV.back()));
+  }
+  for (unsigned seed = 700; seed < 706; ++seed) {
+    hW.push_back(RandomHost(n, seed));
+    W.push_back(MakeVec(hW.back()));
+  }
+  for (const auto& v : V) v.HtDTransfer();
+  for (const auto& w : W) w.HtDTransfer();
+
+  DeviceExpressions on(true);
+  for (const auto& sh : shapes) {
+    INFO("multiDot shape i0=" << sh.i0 << " n=" << sh.n << " m=" << sh.m);
+    const su2matrix<TestScalar> first = TestVec::multiDot(V, sh.i0, sh.n, W, sh.m);
+    REQUIRE(first.rows() == sh.n);
+    REQUIRE(first.cols() == sh.m);
+
+    for (size_t i = 0; i < sh.n; ++i)
+      for (size_t j = 0; j < sh.m; ++j) {
+        long double r = 0.0L, sc = 0.0L;
+        for (unsigned long k = 0; k < n; ++k) {
+          const long double t = static_cast<long double>(hV[sh.i0 + i][k]) * hW[j][k];
+          r += t;
+          sc += std::fabs(t);
+        }
+        CHECK(std::fabs(static_cast<long double>(SU2_TYPE::GetValue(first(i, j))) - r) <= kDetTol * sc);
+      }
+
+    int differing = 0;
+    for (int rep = 0; rep < repeats; ++rep) {
+      const su2matrix<TestScalar> again = TestVec::multiDot(V, sh.i0, sh.n, W, sh.m);
+      for (size_t i = 0; i < sh.n; ++i)
+        for (size_t j = 0; j < sh.m; ++j) {
+          const double a = SU2_TYPE::GetValue(again(i, j)), b = SU2_TYPE::GetValue(first(i, j));
+          if (std::memcmp(&a, &b, sizeof(double)) != 0) ++differing;
+        }
+    }
+    CHECK(differing == 0);
   }
 }
 
