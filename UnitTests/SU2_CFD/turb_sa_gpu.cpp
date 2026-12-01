@@ -35,6 +35,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -47,6 +48,7 @@
 #include "catch.hpp"
 #include "../UnitQuadTestCase.hpp"
 #include "../../Common/include/containers/container_decorators.hpp"
+#include "../../Common/include/linear_algebra/CSysMatrix.hpp"
 #include "../../SU2_CFD/include/gradients/computeGradientsGreenGauss.hpp"
 #include "../../SU2_CFD/include/gradients/computeGradientsLeastSquares.hpp"
 #include "../../SU2_CFD/include/gradients/computeGradientsLeastSquaresGPU.hpp"
@@ -802,6 +804,351 @@ void CheckEdgesAll(CGeometry& geometry, const CConfig& config) {
   CheckEdges<nDim>(geometry, config, "explicit", opt, p, true, false);
 }
 
+/*============================================================================================================
+ * (4) Boundaries: the flux against a ghost state (far field, inlet, outlet), the strong wall.
+ *============================================================================================================*/
+
+const char* KindName(sa_gpu::GhostKind kind) {
+  switch (kind) {
+    case sa_gpu::GhostKind::FAR_FIELD: return "far field";
+    case sa_gpu::GhostKind::INLET: return "inlet";
+    default: return "outlet";
+  }
+}
+
+/*
+ * The flux of a marker of the device against the host: CScalarSolver::BoundaryFluxResidual for the same ghost rows (the
+ * variable classes, the convective one sided options of ScalarFluxOptions::BoundaryConvective) with, for the bounded
+ * scalar, CScalarSolver::BoundedScalarBCFlux before it. The device adds to what the residual and the diagonal hold.
+ */
+template <size_t nDim>
+void CheckGhost(CGeometry& geometry, const CConfig& config, sa_gpu::GhostKind kind, bool bounded, bool implicit,
+                bool negative) {
+  const auto setup = MakeSetup(nDim, negative ? sa_gpu::Variant::NEGATIVE : sa_gpu::Variant::BASELINE, false, false);
+  Fixture<nDim> f(geometry, config, setup, 777 + nDim);
+  auto& s = f.state;
+  auto& device = *f.device;
+  DeviceFlow<nDim> flow(s);
+  constexpr size_t nPrim = nDim + 9;
+  const size_t nPoint = s.nPoint, nEdge = s.nEdge, nPointDomain = geometry.GetnPointDomain();
+  const double farFieldSolution = 4.2e-5;
+
+  auto vec = [](const double* p, size_t n) { return std::vector<double>(p, p + n); };
+  Upload(device.Solution(), vec(s.turb->GetSolution().data(), nPoint));
+
+  /*--- The vertices: every fifth domain point, an outward normal and a ghost state of each. ---*/
+  std::mt19937_64 gen(31 + nDim + static_cast<unsigned>(kind));
+  std::uniform_real_distribution<double> uni(0.0, 1.0), sgn(-1.0, 1.0);
+  std::vector<unsigned long> points;
+  for (size_t p = 2; p < nPointDomain; p += 5) points.push_back(p);
+  const size_t n = points.size();
+  REQUIRE(n > 4);
+
+  std::vector<double> normalVec(n * nDim), primRows(n * nPrim), solVec(n);
+  su2activematrix normals(n, nDim);
+  const Indices idx(nDim, 0);
+  for (size_t k = 0; k < n; ++k) {
+    for (size_t iDim = 0; iDim < nDim; ++iDim) {
+      normalVec[k * nDim + iDim] = 0.01 * sgn(gen);
+      normals(k, iDim) = normalVec[k * nDim + iDim];
+    }
+    for (size_t j = 0; j < nPrim; ++j) primRows[k * nPrim + j] = 0.5 + uni(gen);
+    primRows[k * nPrim + idx.Density()] = 0.8 + 0.4 * uni(gen);
+    for (size_t iDim = 0; iDim < nDim; ++iDim) primRows[k * nPrim + idx.Velocity() + iDim] = 200 * sgn(gen);
+    solVec[k] = 1e-5 * (0.2 + 8.0 * uni(gen));
+  }
+  const size_t marker = device.AddGhostMarker(kind, n, points.data(), normalVec.data(), nPrim, farFieldSolution);
+  device.SetGhostState(marker, primRows.data(), kind == sa_gpu::GhostKind::INLET ? solVec.data() : nullptr);
+
+  /*--- Targets with something in them: the boundary adds. ---*/
+  std::vector<double> res0(nPoint), diag0(nPoint);
+  for (size_t i = 0; i < nPoint; ++i) {
+    res0[i] = sgn(gen);
+    diag0[i] = 1.0 + uni(gen);
+  }
+  DeviceCopy<double> dRes(res0), dDiag(diag0);
+  DeviceCopy<double> dLower(std::vector<double>(nEdge, 7.0)), dUpper(std::vector<double>(nEdge, 7.0));
+  ef_device::AssemblyTargets targets{dRes.get(), dDiag.get(), dLower.get(), dUpper.get(), nEdge, nEdge};
+
+  ScalarFluxOptions opt;
+  opt.implicit = implicit;
+  opt.oneSided = true;
+  opt.boundedScalar = bounded;
+  sa_gpu::EdgeInputs edge;
+  edge.opt = opt;
+  device.ApplyGhostFlux(marker, flow.inputs, edge, targets);
+
+  /*--- The host. ---*/
+  using Scheme = CScalarFlux_SA<su2double, Indices, nDim, 1>;
+  const Scheme flux(edge.params, idx, setup.sa);
+  CTurbSAVariable ghostTurb(1e-5, 0.0, n, nDim, 1, s.config.get());
+  const su2double velocity[3] = {1.0, 0.0, 0.0};
+  CNSVariable ghostFlow(1.0, velocity, 1e5, n, nDim, nDim + 2, s.config.get());
+  for (size_t k = 0; k < n; ++k) {
+    for (size_t j = 0; j < nPrim; ++j) ghostFlow.SetPrimitive(k, j, primRows[k * nPrim + j]);
+    const double value = (kind == sa_gpu::GhostKind::FAR_FIELD) ? farFieldSolution
+                         : (kind == sa_gpu::GhostKind::INLET)   ? solVec[k]
+                                                                 : s.turb->GetSolution()(points[k], 0);
+    ghostTurb.GetSolution()(k, 0) = value;
+  }
+  const CMatrixView<const su2double> coord(s.geometry.nodes->GetCoord());
+  const EdgeSide<CTurbSAVariable> side_i{*s.turb, s.flow.get(), coord, CMatrixView<const su2double>()};
+  const EdgeSide<CTurbSAVariable> side_j{ghostTurb, &ghostFlow, coord, CMatrixView<const su2double>()};
+
+  std::vector<double> hRes = res0, hDiag = diag0;
+  for (size_t k = 0; k < n; ++k) {
+    const auto i = points[k];
+    const auto normal = gatherVariables<nDim>(k, normals);
+    double massFlux = 0.0;
+    if (bounded) {
+      double dotProduct = 0.0;
+      for (size_t iDim = 0; iDim < nDim; ++iDim) dotProduct += primRows[k * nPrim + idx.Velocity() + iDim] * normals(k, iDim);
+      /*--- The solver reads the density of the solution (flowNodes->GetDensity), the kernel that of the primitives: the
+       *    same value in a run (the primitives are computed from the solution), different here, where the primitives
+       *    are random. ---*/
+      massFlux = s.flow->GetPrimitive()(i, idx.Density()) * dotProduct;
+      hRes[i] += s.turb->GetSolution()(i, 0) * (-massFlux);
+      if (implicit) hDiag[i] += -massFlux;
+    }
+    const auto r = flux.ComputeFlux(opt, i, side_i, k, side_j, normal, massFlux);
+    hRes[i] += r.flux_i(0);
+    if (implicit) hDiag[i] += r.jac_ii(0, 0);
+  }
+
+  const auto dr = CompareField(hRes, dRes.Download());
+  const auto dd = CompareField(hDiag, dDiag.Download());
+  std::cout << std::scientific << std::setprecision(2) << "SA ghost boundary " << nDim << "D " << KindName(kind)
+            << (bounded ? ", bounded scalar" : "") << (implicit ? "" : ", explicit") << " (" << n
+            << " vertices): device vs host max rel. diff to the array maximum residual " << dr.Rel() << " diagonal "
+            << dd.Rel() << std::endl;
+  CHECK(dr.Rel() <= kTolerance);
+  CHECK(dd.Rel() <= kTolerance);
+  /*--- Something was added. ---*/
+  CHECK(CompareField(res0, dRes.Download()).maxAbs > 0.0);
+  /*--- The matrix off the diagonal is not touched. ---*/
+  for (double x : dUpper.Download()) CHECK(x == 7.0);
+  for (double x : dLower.Download()) CHECK(x == 7.0);
+}
+
+template <size_t nDim>
+void CheckGhostAll(CGeometry& geometry, const CConfig& config) {
+  for (auto kind : {sa_gpu::GhostKind::FAR_FIELD, sa_gpu::GhostKind::INLET, sa_gpu::GhostKind::OUTLET}) {
+    CheckGhost<nDim>(geometry, config, kind, false, true, true);
+    CheckGhost<nDim>(geometry, config, kind, true, true, false);
+  }
+  CheckGhost<nDim>(geometry, config, sa_gpu::GhostKind::FAR_FIELD, false, false, true);
+}
+
+/*
+ * The strong wall against CSysMatrix::DeleteValsRowi of a host matrix with the pattern of the geometry, filled with
+ * random values: the old solution and the residual of the points are zero, the row of the matrix is the one of the
+ * identity (diagonal one, the blocks of the row in L and U zero), the others are not touched.
+ */
+template <size_t nDim>
+void CheckWall(CGeometry& geometry, const CConfig& config) {
+  const size_t nPoint = geometry.GetnPoint(), nEdge = geometry.GetnEdge(), nPointDomain = geometry.GetnPointDomain();
+  CSysMatrix<su2double> matrix;
+  matrix.Initialize(nPoint, nPointDomain, 1, 1, true, &geometry, &config);
+  const auto host = matrix.HostBlockArrays();
+  REQUIRE(matrix.EdgeToLowerMap() != nullptr);
+  REQUIRE(host.nnzU == nEdge);
+
+  std::mt19937_64 gen(2024 + nDim);
+  std::uniform_real_distribution<double> uni(1.0, 2.0);
+  std::vector<double> res(nPoint), solOld(nPoint);
+  for (size_t i = 0; i < nPoint; ++i) {
+    res[i] = uni(gen);
+    solOld[i] = uni(gen);
+    host.d[i] = uni(gen);
+  }
+  for (size_t k = 0; k < host.nnzL; ++k) host.l[k] = uni(gen);
+  for (size_t k = 0; k < host.nnzU; ++k) host.u[k] = uni(gen);
+  const std::vector<double> d0(host.d, host.d + nPoint), l0(host.l, host.l + host.nnzL), u0(host.u, host.u + host.nnzU);
+
+  /*--- Two wall markers (one point in both). ---*/
+  std::vector<unsigned long> wallA, wallB;
+  for (size_t p = 1; p < nPointDomain; p += 6) wallA.push_back(p);
+  for (size_t p = 4; p < nPointDomain; p += 11) wallB.push_back(p);
+  wallB.push_back(wallA.front());
+
+  /*--- The CPU: what BC_HeatFlux_Wall does to every point of the markers. ---*/
+  std::vector<double> hRes = res, hSolOld = solOld;
+  for (const auto* wall : {&wallA, &wallB}) {
+    for (auto p : *wall) {
+      hSolOld[p] = 0.0;
+      hRes[p] = 0.0;
+      matrix.DeleteValsRowi(p, 0);
+    }
+  }
+  const std::vector<double> hD(host.d, host.d + nPoint), hL(host.l, host.l + host.nnzL), hU(host.u, host.u + host.nnzU);
+
+  /*--- The device, with the map of the matrix. ---*/
+  const auto setup = MakeSetup(nDim, sa_gpu::Variant::NEGATIVE, false, false);
+  State<nDim> s(geometry, 99);
+  sa_gpu::CTurbSADevice device(geometry.GetDevice(&config), setup, nEdge, geometry.edges->GetNodePtr(0),
+                               geometry.edges->GetNodePtr(1), matrix.EdgeToLowerMap(), {}, s.dist.data(),
+                               s.roughness.data(), true);
+  Upload(device.SolutionOld(), solOld);
+  DeviceCopy<double> dRes(res), dDiag(d0), dLower(l0), dUpper(u0);
+  ef_device::AssemblyTargets targets{dRes.get(), dDiag.get(), dLower.get(), dUpper.get(), host.nnzL, host.nnzU};
+  const auto markerA = device.AddWallMarker(wallA.size(), wallA.data());
+  const auto markerB = device.AddWallMarker(wallB.size(), wallB.data());
+  device.ApplyWall(markerA, targets, true);
+  device.ApplyWall(markerB, targets, true);
+
+  CHECK(CompareField(hSolOld, DownloadArray(device.SolutionOld(), nPoint)).maxAbs == 0.0);
+  CHECK(CompareField(hRes, dRes.Download()).maxAbs == 0.0);
+  CHECK(CompareField(hD, dDiag.Download()).maxAbs == 0.0);
+  CHECK(CompareField(hL, dLower.Download()).maxAbs == 0.0);
+  CHECK(CompareField(hU, dUpper.Download()).maxAbs == 0.0);
+  /*--- Rows were really deleted. ---*/
+  CHECK(CompareField(hL, l0).maxAbs > 0.0);
+  CHECK(CompareField(hU, u0).maxAbs > 0.0);
+
+  /*--- Explicit: only the old solution and the residual. ---*/
+  DeviceCopy<double> eRes(res), eDiag(d0), eLower(l0), eUpper(u0);
+  ef_device::AssemblyTargets explicitTargets{eRes.get(), eDiag.get(), eLower.get(), eUpper.get(), host.nnzL, host.nnzU};
+  device.ApplyWall(markerA, explicitTargets, false);
+  CHECK(CompareField(d0, eDiag.Download()).maxAbs == 0.0);
+  CHECK(CompareField(l0, eLower.Download()).maxAbs == 0.0);
+  CHECK(CompareField(u0, eUpper.Download()).maxAbs == 0.0);
+  for (auto p : wallA) CHECK(eRes.Download()[p] == 0.0);
+
+  std::cout << "SA wall " << nDim << "D: " << wallA.size() + wallB.size() << " wall points, device rows identical to "
+            << "CSysMatrix::DeleteValsRowi (" << nEdge << " edges)." << std::endl;
+}
+
+/*============================================================================================================
+ * (5) The system and the update.
+ *============================================================================================================*/
+
+/*
+ * Vol/dt, right hand side, zero guess and norm of the system against CScalarSolver::PrepareImplicitIteration
+ * (written out for one equation), then the update against CTurbSolver::ComputeUnderRelaxationFactorHelper (written out)
+ * and the CVariable::AddClippedSolution of the host variable, with and without the negative SA.
+ */
+template <size_t nDim>
+void CheckSystemAndUpdate(CGeometry& geometry, const CConfig& config, bool negative) {
+  const auto setup = MakeSetup(nDim, negative ? sa_gpu::Variant::NEGATIVE : sa_gpu::Variant::BASELINE, false, false);
+  Fixture<nDim> f(geometry, config, setup, 1357 + nDim);
+  auto& s = f.state;
+  auto& device = *f.device;
+  DeviceFlow<nDim> flow(s);
+  const size_t nPoint = s.nPoint, nPointDomain = geometry.GetnPointDomain();
+
+  /*--- The time step of the device (some points with a zero time step). ---*/
+  device.SetLocalCFL(s.cflTurb.data(), s.cflFlow.data());
+  device.ComputeTimeStep(flow.inputs);
+  const auto dt = DownloadArray(device.DeltaTime(), nPoint);
+
+  std::mt19937_64 gen(8642 + nDim);
+  std::uniform_real_distribution<double> uni(0.0, 1.0), sgn(-1.0, 1.0);
+  std::vector<double> diag0(nPoint), res0(nPoint);
+  for (size_t i = 0; i < nPoint; ++i) {
+    diag0[i] = 1.0 + uni(gen);
+    res0[i] = (i % 17 == 3) ? 0.0 : 1e-3 * sgn(gen);
+  }
+  /*--- One point holds the largest residual, to find it. ---*/
+  const size_t pMax = nPointDomain / 2 + 1;
+  res0[pMax] = -7.5;
+
+  DeviceCopy<double> dDiag(diag0), dRes(res0), dInc(std::vector<double>(nPoint, 3.0));
+  const auto norm = device.PrepareImplicitSystem(dDiag.get(), dRes.get(), dInc.get());
+
+  /*--- The host: CScalarSolver::PrepareImplicitIteration, one equation. ---*/
+  std::vector<double> hDiag = diag0, hRes = res0;
+  double sumSquares = 0.0, maximum = 0.0;
+  size_t maxPoint = 0;
+  for (size_t i = 0; i < nPointDomain; ++i) {
+    if (dt[i] != 0.0) {
+      hDiag[i] += (s.geometry.nodes->GetVolume(i) + s.geometry.nodes->GetPeriodicVolume(i)) / dt[i];
+    } else {
+      hDiag[i] = 1.0;
+      hRes[i] = 0.0;
+    }
+    hRes[i] = -hRes[i];
+    sumSquares += hRes[i] * hRes[i];
+    if (std::abs(hRes[i]) > maximum) {
+      maximum = std::abs(hRes[i]);
+      maxPoint = i;
+    }
+  }
+  for (size_t i = nPointDomain; i < nPoint; ++i) hRes[i] = 0.0;
+  CHECK(CompareField(hDiag, dDiag.Download()).maxAbs == 0.0);
+  CHECK(CompareField(hRes, dRes.Download()).maxAbs == 0.0);
+  for (double x : dInc.Download()) CHECK(x == 0.0);
+  CHECK(std::abs(norm.sumSquares - sumSquares) <= 1e-12 * sumSquares);
+  CHECK(norm.maximum == maximum);
+  CHECK(norm.point == maxPoint);
+  CHECK(norm.point == pMax);
+
+  /*--- The update. ---*/
+  std::vector<double> solution(nPoint), solOld(nPoint), increment(nPoint);
+  for (size_t i = 0; i < nPoint; ++i) {
+    const double nu = 1e-5;
+    solution[i] = nu * (0.1 + 5.0 * uni(gen));
+    solOld[i] = solution[i] * (0.9 + 0.2 * uni(gen));
+    /*--- Small, large (limited by the factor) and very negative (clipped) increments. ---*/
+    switch (i % 4) {
+      case 0: increment[i] = 1e-7 * sgn(gen); break;
+      case 1: increment[i] = 1e-4 * sgn(gen); break;
+      case 2: increment[i] = -3.0 * solOld[i]; break;
+      default: increment[i] = 0.0;
+    }
+  }
+  Upload(device.Solution(), solution);
+  Upload(device.SolutionOld(), solOld);
+  dInc.Set(increment);
+  const double allowable = 0.99, lower = negative ? std::numeric_limits<double>::lowest() : EPS;
+  device.UpdateSolution(dInc.get(), !negative, allowable, lower);
+
+  /*--- The host: the helper of the solver for the factor (the variable class for the update). ---*/
+  CTurbSAVariable host(1e-5, 0.0, nPoint, nDim, 1, s.config.get());
+  std::vector<double> relax(nPoint, 1.0);
+  for (size_t i = 0; i < nPointDomain; ++i) {
+    host.GetSolution()(i, 0) = solution[i];
+    host.SetSolution_Old(i, 0, solOld[i]);
+    if (!negative) {
+      su2double local = 1.0;
+      const su2double ratio = std::fabs(increment[i] / (solution[i] + EPS));
+      if (ratio > allowable) local = std::min<su2double>(allowable / ratio, local);
+      if (local < 1e-10) local = 0.0;
+      relax[i] = local;
+    }
+    host.SetUnderRelaxation(i, relax[i]);
+    host.AddClippedSolution(i, 0, host.GetUnderRelaxation(i) * increment[i], lower, std::numeric_limits<double>::max());
+  }
+  std::vector<double> hSol(nPoint);
+  for (size_t i = 0; i < nPointDomain; ++i) hSol[i] = host.GetSolution()(i, 0);
+  std::vector<double> dSol = DownloadArray(device.Solution(), nPoint);
+  dSol.resize(nPointDomain);
+  hSol.resize(nPointDomain);
+  const auto ds = CompareField(hSol, dSol);
+  std::cout << std::scientific << std::setprecision(2) << "SA update " << nDim << "D " << (negative ? "negative" : "baseline")
+            << ": device vs host max rel. diff to the field maximum " << ds.Rel() << " (bitwise " << ds.nBitwise << "/"
+            << ds.nTotal << ")" << std::endl;
+  CHECK(ds.Rel() <= kTolerance);
+  CHECK(ds.fieldMax > 0.0);
+  if (!negative) {
+    auto devRelax = DownloadArray(device.UnderRelaxation(), nPoint);
+    devRelax.resize(nPointDomain);
+    relax.resize(nPointDomain);
+    CHECK(CompareField(relax, devRelax).maxAbs == 0.0);
+    bool anyLimited = false, anyZeroOrOne = false;
+    for (double x : relax) anyLimited = anyLimited || (x > 0.0 && x < 1.0);
+    for (double x : relax) anyZeroOrOne = anyZeroOrOne || x == 1.0;
+    CHECK(anyLimited);
+    CHECK(anyZeroOrOne);
+    /*--- The clip: nothing is below EPS. ---*/
+    for (double x : dSol) CHECK(x >= EPS);
+  } else {
+    /*--- Negative SA: no limiting of the update, and values below zero are allowed. ---*/
+    bool anyNegative = false;
+    for (double x : dSol) anyNegative = anyNegative || x < 0.0;
+    CHECK(anyNegative);
+  }
+}
+
 }  // namespace
 
 TEST_CASE("SA on the GPU: gradient and limiter of a scalar field (3D)", "[CUDA]") {
@@ -849,6 +1196,42 @@ TEST_CASE("SA on the GPU: assembly of the edge fluxes (2D)", "[CUDA]") {
   UnitQuadTestCase testCase;
   InitMesh2D(testCase);
   CheckEdgesAll<2>(*testCase.geometry, *testCase.config);
+}
+
+TEST_CASE("SA on the GPU: far field, inlet and outlet fluxes against a ghost state (3D)", "[CUDA]") {
+  UnitQuadTestCase testCase;
+  InitMesh3D(testCase);
+  CheckGhostAll<3>(*testCase.geometry, *testCase.config);
+}
+
+TEST_CASE("SA on the GPU: far field, inlet and outlet fluxes against a ghost state (2D)", "[CUDA]") {
+  UnitQuadTestCase testCase;
+  InitMesh2D(testCase);
+  CheckGhostAll<2>(*testCase.geometry, *testCase.config);
+}
+
+TEST_CASE("SA on the GPU: strong wall condition against CSysMatrix::DeleteValsRowi", "[CUDA]") {
+  {
+    UnitQuadTestCase testCase;
+    InitMesh3D(testCase);
+    CheckWall<3>(*testCase.geometry, *testCase.config);
+  }
+  UnitQuadTestCase testCase;
+  InitMesh2D(testCase);
+  CheckWall<2>(*testCase.geometry, *testCase.config);
+}
+
+TEST_CASE("SA on the GPU: system, residual norm, under-relaxation and clipped update (3D and 2D)", "[CUDA]") {
+  {
+    UnitQuadTestCase testCase;
+    InitMesh3D(testCase);
+    CheckSystemAndUpdate<3>(*testCase.geometry, *testCase.config, false);
+    CheckSystemAndUpdate<3>(*testCase.geometry, *testCase.config, true);
+  }
+  UnitQuadTestCase testCase;
+  InitMesh2D(testCase);
+  CheckSystemAndUpdate<2>(*testCase.geometry, *testCase.config, false);
+  CheckSystemAndUpdate<2>(*testCase.geometry, *testCase.config, true);
 }
 
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE
