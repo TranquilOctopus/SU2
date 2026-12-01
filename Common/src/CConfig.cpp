@@ -6095,6 +6095,84 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     }
   }
 
+  /*--- Offloading of the Spalart-Allmaras model of the compressible RANS solver to the GPU. The model runs device
+   * resident on the finest grid (gradient, limiter, edge fluxes, source, boundary conditions, linear system, update,
+   * eddy viscosity), the coarse multigrid levels keep the CPU path. It reads and writes the flow state that FLUXES
+   * keeps on the device, so FLUXES is required. What the device code does not do is an error: there is no silent
+   * fallback to the CPU. ---*/
+
+  if (GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE)) {
+    string reason;
+    const auto sa = GetSAParsedOptions();
+
+    if (!GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) {
+      reason = "it requires CUDA_OFFLOAD= (GRADIENTS, LIMITERS, FLUXES, TURBULENCE), because the model reads and "
+               "writes the flow state that FLUXES keeps on the GPU.";
+    } else if (Kind_Solver != MAIN_SOLVER::RANS) {
+      reason = "only the compressible RANS solver is supported (SOLVER= RANS).";
+    } else if (Kind_Turb_Model != TURB_MODEL::SA) {
+      reason = "only the Spalart-Allmaras model is supported (KIND_TURB_MODEL= SA), not SST or any other model.";
+    } else if (sa.version == SA_OPTIONS::EDW) {
+      reason = "the Edwards modification of SA (SA_OPTIONS= EDWARDS) is not supported.";
+    } else if (sa.qcr2000) {
+      reason = "the quadratic constitutive relation of SA (SA_OPTIONS= QCR2000) is not supported.";
+    } else if (sa.comp) {
+      reason = "the compressibility correction of SA (SA_OPTIONS= COMPRESSIBILITY) is not supported.";
+    } else if (sa.rot) {
+      reason = "the rotation correction of SA (SA_OPTIONS= ROTATION) is not supported.";
+    } else if (sa.bc) {
+      reason = "the Bas-Cakmakcioglu transition model of SA (SA_OPTIONS= BCM) is not supported.";
+    } else if (Kind_HybridRANSLES != NO_HYBRIDRANSLES || SBSParam.StochasticBackscatter) {
+      reason = "hybrid RANS/LES (DES, SA_EDDES, stochastic backscatter) is not supported.";
+    } else if (Kind_Trans_Model != TURB_TRANS_MODEL::NONE) {
+      reason = "transition models are not supported.";
+    } else if (Wall_Functions) {
+      reason = "wall functions are not supported.";
+    } else if (Axisymmetric) {
+      reason = "axisymmetric flow is not supported.";
+    } else if (Kind_TimeIntScheme_Turb != EULER_IMPLICIT) {
+      reason = "it needs TIME_DISCRE_TURB= EULER_IMPLICIT.";
+    } else if (Kind_ConvNumScheme_Turb != SPACE_UPWIND) {
+      reason = "it needs an upwind scheme for the turbulence model (CONV_NUM_METHOD_TURB= SCALAR_UPWIND or "
+               "BOUNDED_SCALAR).";
+    } else if (Kind_Gradient_Method != GREEN_GAUSS && Kind_Gradient_Method != WEIGHTED_LEAST_SQUARES) {
+      reason = "only the Green-Gauss and weighted least squares gradients (NUM_METHOD_GRAD) are supported.";
+    } else if (Turb_Fixed_Values) {
+      reason = "fixed turbulence values on a half plane (TURB_FIXED_VALUES) are not supported.";
+    } else if (nMarker_HeatTransfer > 0) {
+      reason = "heat transfer walls (MARKER_HEATTRANSFER) are not supported.";
+    } else if (PyCustomSource) {
+      reason = "custom source terms are not supported.";
+    }
+    if (reason.empty()) {
+      for (unsigned short iRough = 0; iRough < nRough_Wall; ++iRough) {
+        if (Roughness_Height[iRough] > 0.0) {
+          reason = "wall roughness (WALL_ROUGHNESS with a non-zero height) is not supported.";
+          break;
+        }
+      }
+    }
+    if (reason.empty() && MUSCL_Turb) {
+      switch (Kind_SlopeLimit_Turb) {
+        case LIMITER::NONE:
+        case LIMITER::BARTH_JESPERSEN:
+        case LIMITER::VENKATAKRISHNAN:
+        case LIMITER::NISHIKAWA_R3:
+        case LIMITER::NISHIKAWA_R4:
+        case LIMITER::NISHIKAWA_R5:
+        case LIMITER::VENKATAKRISHNAN_WANG:
+          break;
+        default:
+          reason = "the slope limiter of the turbulence model (SLOPE_LIMITER_TURB) is not implemented on the GPU. "
+                   "Supported: NONE, BARTH_JESPERSEN, VENKATAKRISHNAN, NISHIKAWA_R3, NISHIKAWA_R4, NISHIKAWA_R5, "
+                   "VENKATAKRISHNAN_WANG.";
+      }
+    }
+    if (!reason.empty()) {
+      SU2_MPI::Error("CUDA_OFFLOAD= (TURBULENCE) is not available: " + reason, CURRENT_FUNCTION);
+    }
+  }
+
   /* Protect against using CFL adaption for non-flow or certain
    unsteady flow problems. */
 

@@ -1282,11 +1282,15 @@ enum class CUDA_OFFLOAD {
   LIMITERS,  /*!< \brief Slope limiters of the primitive variables of the flow solvers (needs GRADIENTS). */
   FLUXES,    /*!< \brief Flux and Jacobian of the edges of the compressible flow solvers, assembled on the GPU
                          (needs GRADIENTS and the LIMITERS if the scheme uses them, and ENABLE_CUDA= YES). */
+  TURBULENCE, /*!< \brief The SA turbulence model of the compressible RANS solver on the finest grid, device
+                          resident: gradients, edge fluxes, source, boundary conditions, linear system and update
+                          (needs FLUXES). */
 };
 static const MapType<std::string, CUDA_OFFLOAD> CUDA_Offload_Map = {
   MakePair("GRADIENTS", CUDA_OFFLOAD::GRADIENTS)
   MakePair("LIMITERS", CUDA_OFFLOAD::LIMITERS)
   MakePair("FLUXES", CUDA_OFFLOAD::FLUXES)
+  MakePair("TURBULENCE", CUDA_OFFLOAD::TURBULENCE)
 };
 
 /*!
