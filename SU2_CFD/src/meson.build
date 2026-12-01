@@ -204,7 +204,8 @@ su2_cfd_src += files(['limiters/CLimiterDetails.cpp'])
 # computeGradientsLeastSquaresGPU.cu, see the tolerance in its header and in the unit test. The same holds for
 # computeLimitersGPU.cu (limiters). edgeFluxDeviceCheck.cu is the proof that the numerics of the compressible flow
 # edge fluxes (numerics_simd/flow) compile for the device, and what the unit tests run on it, it is not used by the
-# solver yet.
+# solver yet. saDeviceCheck.cu is the same for the Spalart-Allmaras numerics (scalar edge flux, source, eddy
+# viscosity, vorticity and strain rate).
 su2_cfd_cuda_src = []
 su2_cfd_cuda_args = []
 if get_option('enable-cuda')
@@ -212,6 +213,7 @@ if get_option('enable-cuda')
                              'gradients/computeGradientsLeastSquaresGPU.cu',
                              'limiters/computeLimitersGPU.cu',
                              'numerics_simd/edgeFluxDeviceCheck.cu',
+                             'numerics/turbulent/saDeviceCheck.cu',
                              'numerics_simd/computeEdgeFluxesGPU.cu',
                              'solvers/CFlowStateDevice.cu'])
   foreach arg : su2_cpp_args

@@ -78,7 +78,7 @@ SU2_HOST_DEVICE inline T SquaredNorm(Int nDim, const T* a) {
 
 /*! \return ||a|| */
 template <class T, typename Int>
-inline T Norm(Int nDim, const T* a) {
+SU2_HOST_DEVICE inline T Norm(Int nDim, const T* a) {
   return sqrt(SquaredNorm(nDim, a));
 }
 

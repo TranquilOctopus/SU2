@@ -60,6 +60,11 @@ struct AdPreacc {
   static void OutVector(T& data) {
     setPreaccOut(data, data.size());
   }
+  /*--- Output given as a static container of which only the first "size" entries are used. ---*/
+  template <class T>
+  static void OutVector(T& data, size_t size) {
+    setPreaccOut(data, size);
+  }
   /*--- For the regions that were started unconditionally by the original code. ---*/
   static void StartUnguarded() { AD::StartPreacc(); }
   static void End() { AD::EndPreacc(); }

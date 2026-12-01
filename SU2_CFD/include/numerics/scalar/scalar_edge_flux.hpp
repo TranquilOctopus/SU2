@@ -31,19 +31,41 @@
 #include "../../../../Common/include/CConfig.hpp"
 #include "../../../../Common/include/containers/container_decorators.hpp"
 #include "../util.hpp"
+#include "../../gradients/AdPreacc.hpp"
 #include "../../variables/CFlowVariable.hpp"
+#include "scalar_edge_data.hpp"
+
+/*!
+ * \brief The types of the flow variables and of the matrix views that go with the type of the scalar variables of
+ *        an EdgeSide: those of the host classes, except for the flat views (sf::ScalarNodesView), which are
+ *        accompanied by flat views.
+ */
+template <class VariableType>
+struct EdgeSideTraits {
+  using FlowNodes = CFlowVariable;
+  using Matrix = CMatrixView<const su2double>;
+};
+
+template <>
+struct EdgeSideTraits<sf::ScalarNodesView> {
+  using FlowNodes = sf::FlowNodesView;
+  using Matrix = ef::MatrixView<su2double>;
+};
 
 /*!
  * \brief Locates the data of one endpoint of an edge.
  * \note The j side of a boundary flux indexes per-marker ghost containers, which have the
  *       same types as the solver's own, so the kernels read both through one code path.
+ *       The data may also be flat views (VariableType being sf::ScalarNodesView), as on the device.
  */
 template <class VariableType>
 struct EdgeSide {
-  const VariableType& scalarNodes;      /*!< \brief Scalar solver variables. */
-  const CFlowVariable* flowNodes;       /*!< \brief Flow variables, null for solid heat transfer. */
-  CMatrixView<const su2double> coord;   /*!< \brief Point coordinates. */
-  CMatrixView<const su2double> gridVel; /*!< \brief Empty when the grid is static. */
+  using Traits = EdgeSideTraits<VariableType>;
+
+  const VariableType& scalarNodes;              /*!< \brief Scalar solver variables. */
+  const typename Traits::FlowNodes* flowNodes;  /*!< \brief Flow variables, null for solid heat transfer. */
+  typename Traits::Matrix coord;                /*!< \brief Point coordinates. */
+  typename Traits::Matrix gridVel;              /*!< \brief Empty when the grid is static. */
 };
 
 /*!
@@ -152,11 +174,12 @@ class CAvgGradScalarBase {
    * \param[in] rho - Density of both endpoints, read once by ComputeFlux.
    */
   template <class VariableType>
-  FORCEINLINE void diffusionTerms(const FlowIndices& idx, const ScalarFluxOptions& opt, Int iPoint,
-                                  const EdgeSide<VariableType>& side_i, Int jPoint,
-                                  const EdgeSide<VariableType>& side_j, const CPair<Double>& rho,
-                                  const Vector<Double, nDim>& normal, const Vector<Double, nDim>& vector_ij,
-                                  EdgeResidual<Double, nVar>& res) const {
+  SU2_HOST_DEVICE FORCEINLINE void diffusionTerms(const FlowIndices& idx, const ScalarFluxOptions& opt, Int iPoint,
+                                                  const EdgeSide<VariableType>& side_i, Int jPoint,
+                                                  const EdgeSide<VariableType>& side_j, const CPair<Double>& rho,
+                                                  const Vector<Double, nDim>& normal,
+                                                  const Vector<Double, nDim>& vector_ij,
+                                                  EdgeResidual<Double, nVar>& res) const {
     if (!opt.viscous) return;
 
     constexpr size_t Size = EdgeResidual<Double, nVar>::Size;
@@ -246,21 +269,21 @@ class CAvgGradScalarBase {
    * \brief Contribution of the derivatives of the coefficients themselves.
    */
   template <class... Ts>
-  FORCEINLINE void coefficientJacobians(Ts&&...) const {}
+  SU2_HOST_DEVICE FORCEINLINE void coefficientJacobians(Ts&&...) const {}
 
   /*!
    * \brief Flux that couples the equations through the projected gradients, with the Jacobians
    *        w.r.t. the conserved variables.
    */
   template <class... Ts>
-  FORCEINLINE void diffusionCorrection(Ts&&...) const {}
+  SU2_HOST_DEVICE FORCEINLINE void diffusionCorrection(Ts&&...) const {}
 
   /*!
    * \brief Diffusion of a model that transports more than one gradient, of states it
    *        synthesises from its own containers.
    */
   template <class... Ts>
-  FORCEINLINE void extraDiffusionTerms(Ts&&...) const {}
+  SU2_HOST_DEVICE FORCEINLINE void extraDiffusionTerms(Ts&&...) const {}
 };
 
 /*!
@@ -274,6 +297,7 @@ class CUpwScalarFlux : public CAvgGradScalarBase<Double, Derived, FlowIndices, n
  protected:
   using Int = typename CLaneTraits<Double>::Int;
 
+  SU2_HOST_DEVICE CUpwScalarFlux() {}
   explicit CUpwScalarFlux(const CConfig&) {}
 
   /*!
@@ -289,10 +313,11 @@ class CUpwScalarFlux : public CAvgGradScalarBase<Double, Derived, FlowIndices, n
    *       the density therefore multiplies the flux and not the Jacobian.
    */
   template <class VariableType, size_t Size>
-  FORCEINLINE void finalizeFlux(const FlowIndices&, const ScalarFluxOptions& opt, Int, const EdgeSide<VariableType>&,
-                                Int, const EdgeSide<VariableType>&, const Double& a0, const Double& a1,
-                                const CPair<Double>& rho, const CPair<CScalarValues<Double, Size>>& phi,
-                                EdgeResidual<Double, nVar>& res) const {
+  SU2_HOST_DEVICE FORCEINLINE void finalizeFlux(const FlowIndices&, const ScalarFluxOptions& opt, Int,
+                                                const EdgeSide<VariableType>&, Int, const EdgeSide<VariableType>&,
+                                                const Double& a0, const Double& a1, const CPair<Double>& rho,
+                                                const CPair<CScalarValues<Double, Size>>& phi,
+                                                EdgeResidual<Double, nVar>& res) const {
     Double w0 = a0, w1 = a1;
     if constexpr (Derived::Conservative) {
       w0 *= rho.i;
@@ -353,12 +378,40 @@ class CUpwScalarBase : public CUpwScalarFlux<Double_, Derived, FlowIndices, nDim
    *        this is also where the scalar limiter's freezing (GetLimiterIter) is resolved, by
    *        collapsing its type to NONE once frozen. The flow limiter is not frozen this way: once
    *        the flow solver stops recomputing it, it keeps applying the last values it has.
+   *        Plain data (see sf::ScalarFluxParams), so that the device builds the flux from it.
    */
-  const su2double kappa, umusclRamp, kappaFlow;
-  const LIMITER limiterType, limiterTypeFlow;
-  const bool musclFlow;
+  const sf::ScalarFluxParams params;
 
  public:
+  /*!
+   * \brief The parameters of the configuration, see above.
+   */
+  static sf::ScalarFluxParams ParamsFromConfig(const CConfig& config) {
+    sf::ScalarFluxParams p;
+    p.kappa = config.GetMUSCL_Kappa();
+    p.umusclRamp = config.GetMUSCLRampValue();
+    p.kappaFlow = config.GetMUSCL_Kappa_Flow();
+    p.limiterType = config.GetInnerIter() <= config.GetLimiterIter() ? config.GetKind_SlopeLimit() : LIMITER::NONE;
+    p.limiterTypeFlow = config.GetKind_SlopeLimit_Flow() != LIMITER::VAN_ALBADA_EDGE ? config.GetKind_SlopeLimit_Flow()
+                                                                                     : LIMITER::NONE;
+    p.musclFlow = config.GetMUSCL_Flow() && config.GetKind_ConvNumScheme_Flow() == SPACE_UPWIND;
+    return p;
+  }
+
+  /*!
+   * \brief Parameters of the discretization of the scalar, as built by the constructor.
+   */
+  SU2_HOST_DEVICE const sf::ScalarFluxParams& Params() const { return params; }
+
+  /*!
+   * \brief Constructor from plain data, for the device (and for the host code that has no CConfig).
+   * \param[in] p - Parameters of the discretization.
+   * \param[in] idx_ - Flow indices.
+   * \param[in] nEqn_ - Equations of the model, up to the size of the static arrays (not checked here).
+   */
+  SU2_HOST_DEVICE CUpwScalarBase(const sf::ScalarFluxParams& p, const FlowIndices& idx_, size_t nEqn_ = nVar_)
+      : Base(), idx(idx_), nEqn(nEqn_), params(p) {}
+
   /*!
    * \brief Constructor, inherited by the model with `using Base::Base`.
    * \note Public, not protected: a using-declaration that inherits a constructor keeps the
@@ -369,27 +422,27 @@ class CUpwScalarBase : public CUpwScalarFlux<Double_, Derived, FlowIndices, nDim
       : Base(config),
         idx(nDim, config.GetnSpecies()),
         nEqn(nEqn_),
-        kappa(config.GetMUSCL_Kappa()),
-        umusclRamp(config.GetMUSCLRampValue()),
-        kappaFlow(config.GetMUSCL_Kappa_Flow()),
-        limiterType(config.GetInnerIter() <= config.GetLimiterIter() ? config.GetKind_SlopeLimit() : LIMITER::NONE),
-        limiterTypeFlow(config.GetKind_SlopeLimit_Flow() != LIMITER::VAN_ALBADA_EDGE ? config.GetKind_SlopeLimit_Flow()
-                                                                                     : LIMITER::NONE),
-        musclFlow(config.GetMUSCL_Flow() && config.GetKind_ConvNumScheme_Flow() == SPACE_UPWIND) {
+        params(ParamsFromConfig(config)) {
     if (nEqn > Size) {
       SU2_MPI::Error("The number of equations exceeds MAX_TRANSPORTED_SPECIES, the size of the static arrays. Increase it\n"
                      "in Common/include/option_structure.hpp and recompile.", CURRENT_FUNCTION);
     }
   }
 
-  template <class VariableType>
-  FORCEINLINE EdgeResidual<Double, nVar> ComputeFlux(const ScalarFluxOptions& opt, Int iPoint,
-                                                     const EdgeSide<VariableType>& side_i, Int jPoint,
-                                                     const EdgeSide<VariableType>& side_j,
-                                                     const Vector<Double, nDim>& normal, const Double& massFlux) const {
+  template <class Preacc = detail::AdPreacc, class VariableType>
+  SU2_HOST_DEVICE FORCEINLINE EdgeResidual<Double, nVar> ComputeFlux(const ScalarFluxOptions& opt, Int iPoint,
+                                                                     const EdgeSide<VariableType>& side_i, Int jPoint,
+                                                                     const EdgeSide<VariableType>& side_j,
+                                                                     const Vector<Double, nDim>& normal,
+                                                                     const Double& massFlux) const {
     /*--- Inputs are registered as they are read, by each of the two terms. ---*/
-    AD::StartPreacc();
-    AD::SetPreaccIn(normal, nDim);
+    /*--- The constants are read once, as plain values, as the members of the class were before they became data. ---*/
+    const su2double kappa = params.kappa, umusclRamp = params.umusclRamp, kappaFlow = params.kappaFlow;
+    const LIMITER limiterType = params.limiterType, limiterTypeFlow = params.limiterTypeFlow;
+    const bool musclFlow = params.musclFlow;
+
+    Preacc::StartUnguarded();
+    Preacc::InArray(normal, nDim);
 
     EdgeResidual<Double, nVar> res(nEqn);
 
@@ -415,7 +468,7 @@ class CUpwScalarBase : public CUpwScalarFlux<Double_, Derived, FlowIndices, nDim
       CPair<Double> rhoConv = rho;
 
       if (opt.boundedScalar) {
-        AD::SetPreaccIn(massFlux);
+        Preacc::In(massFlux);
         a0 = fmax(0.0, massFlux) / rho.i;
         a1 = fmin(0.0, massFlux) / rho.j;
       } else {
@@ -425,8 +478,8 @@ class CUpwScalarBase : public CUpwScalarFlux<Double_, Derived, FlowIndices, nDim
 
         if (opt.muscl && musclFlow) {
           reconstruct<nDim>(iPoint, jPoint, vector_ij, side_i.flowNodes->GetGradient_Reconstruction(),
-                            side_i.flowNodes->GetLimiter_Primitive(), limiterTypeFlow, idx.Velocity(), u, kappaFlow,
-                            umusclRamp);
+                            side_i.flowNodes->GetLimiter_Primitive(), limiterTypeFlow, idx.Velocity(), u,
+                            kappaFlow, umusclRamp);
 
           if constexpr (Derived::Conservative) {
             /*--- Density is not adjacent to the velocity in the primitive row, so it is a second
@@ -439,8 +492,8 @@ class CUpwScalarBase : public CUpwScalarFlux<Double_, Derived, FlowIndices, nDim
               r.i.all(0) = rho.i;
               r.j.all(0) = rho.j;
               reconstruct<1>(iPoint, jPoint, vector_ij, side_i.flowNodes->GetGradient_Reconstruction(),
-                             side_i.flowNodes->GetLimiter_Primitive(), limiterTypeFlow, idx.Density(), r, kappaFlow,
-                             umusclRamp);
+                             side_i.flowNodes->GetLimiter_Primitive(), limiterTypeFlow, idx.Density(), r,
+                             kappaFlow, umusclRamp);
               rhoConv.i = r.i.all(0);
               rhoConv.j = r.j.all(0);
             }
@@ -476,12 +529,14 @@ class CUpwScalarBase : public CUpwScalarFlux<Double_, Derived, FlowIndices, nDim
       if (opt.muscl) {
         if constexpr (nVar != Dynamic) {
           reconstruct<nVar>(iPoint, jPoint, vector_ij, side_i.scalarNodes.GetGradient_Reconstruction(),
-                            side_i.scalarNodes.GetLimiter(), limiterType, 0, phi, kappa, umusclRamp);
+                            side_i.scalarNodes.GetLimiter(), limiterType, 0, phi, kappa,
+                            umusclRamp);
         } else {
           /*--- A dynamic model's equation count is only known at runtime, so the reconstructed
            * width is passed as an argument instead of a template parameter. ---*/
           reconstruct(iPoint, jPoint, vector_ij, side_i.scalarNodes.GetGradient_Reconstruction(),
-                      side_i.scalarNodes.GetLimiter(), limiterType, 0, phi, kappa, umusclRamp, res.nVar);
+                      side_i.scalarNodes.GetLimiter(), limiterType, 0, phi, kappa, umusclRamp,
+                      res.nVar);
         }
       }
 
@@ -491,9 +546,9 @@ class CUpwScalarBase : public CUpwScalarFlux<Double_, Derived, FlowIndices, nDim
 
     Base::diffusionTerms(idx, opt, iPoint, side_i, jPoint, side_j, rho, normal, vector_ij, res);
 
-    setPreaccOut(res.flux_i, res.nVar);
-    if (!opt.oneSided) setPreaccOut(res.flux_j, res.nVar);
-    AD::EndPreacc();
+    Preacc::OutVector(res.flux_i, res.nVar);
+    if (!opt.oneSided) Preacc::OutVector(res.flux_j, res.nVar);
+    Preacc::End();
 
     return res;
   }

@@ -78,6 +78,8 @@ struct NoPreacc {
   /*--- Output given as a static container (the flux of an edge, whose lanes are one or more edges). ---*/
   template <class T>
   SU2_HOST_DEVICE static void OutVector(T&) {}
+  template <class T>
+  SU2_HOST_DEVICE static void OutVector(T&, size_t) {}
   SU2_HOST_DEVICE static void End() {}
 };
 

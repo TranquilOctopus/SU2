@@ -30,6 +30,21 @@
 #include "../scalar/scalar_edge_flux.hpp"
 
 /*!
+ * \brief Constants of the SA edge flux that are read from the configuration (plain data, see CScalarFlux_SA).
+ */
+struct SAEdgeParams {
+  bool negativeSA = false;        /*!< \brief SA_OPTIONS= NEGATIVE. */
+  bool accurateJacobians = false; /*!< \brief USE_ACCURATE_TURB_JACOBIANS. */
+
+  static SAEdgeParams FromConfig(const CConfig& config) {
+    SAEdgeParams p;
+    p.negativeSA = config.GetSAParsedOptions().version == SA_OPTIONS::NEG;
+    p.accurateJacobians = config.GetUse_Accurate_Turb_Jacobians();
+    return p;
+  }
+};
+
+/*!
  * \class CScalarFlux_SA
  * \ingroup ConvDiscr
  * \ingroup ViscDiscr
@@ -52,8 +67,17 @@ class CScalarFlux_SA
 
   explicit CScalarFlux_SA(const CConfig& config)
       : Base(config),
-        negativeSA(config.GetSAParsedOptions().version == SA_OPTIONS::NEG),
-        accurateJacobians(config.GetUse_Accurate_Turb_Jacobians()) {}
+        negativeSA(SAEdgeParams::FromConfig(config).negativeSA),
+        accurateJacobians(SAEdgeParams::FromConfig(config).accurateJacobians) {}
+
+  /*!
+   * \brief Constructor from plain data, for the device.
+   * \param[in] p - Parameters of the discretization of the scalar.
+   * \param[in] idx - Flow indices.
+   * \param[in] sa - Constants of the model.
+   */
+  SU2_HOST_DEVICE CScalarFlux_SA(const sf::ScalarFluxParams& p, const FlowIndices& idx, const SAEdgeParams& sa)
+      : Base(p, idx), negativeSA(sa.negativeSA), accurateJacobians(sa.accurateJacobians) {}
 
  private:
   static constexpr passivedouble sigma = 2.0 / 3.0; /*!< \brief Constant of the diffusion term. */
@@ -70,10 +94,11 @@ class CScalarFlux_SA
    * \brief SA convection, plus the centered advection of the backscatter equations when nVar > 1.
    */
   template <class VariableType, size_t Size>
-  FORCEINLINE void finalizeFlux(const FlowIndices&, const ScalarFluxOptions& opt, Int, const EdgeSide<VariableType>&,
-                                Int, const EdgeSide<VariableType>&, const Double& a0, const Double& a1,
-                                const CPair<Double>&, const CPair<CScalarValues<Double, Size>>& phi,
-                                EdgeResidual<Double, nVar>& res) const {
+  SU2_HOST_DEVICE FORCEINLINE void finalizeFlux(const FlowIndices&, const ScalarFluxOptions& opt, Int,
+                                                const EdgeSide<VariableType>&, Int, const EdgeSide<VariableType>&,
+                                                const Double& a0, const Double& a1, const CPair<Double>&,
+                                                const CPair<CScalarValues<Double, Size>>& phi,
+                                                EdgeResidual<Double, nVar>& res) const {
     const Double flux = a0 * phi.i.all(0) + a1 * phi.j.all(0);
 
     res.flux_i(0) += flux;
@@ -112,7 +137,7 @@ class CScalarFlux_SA
    * \brief fn, the positivity-preserving correction to the SA-neg diffusion coefficient
    *        (Allmaras, Johnson & Spalart), 1 when nu_tilde is not negative enough to need it.
    */
-  FORCEINLINE Double fn(const Double& zeta) const {
+  SU2_HOST_DEVICE FORCEINLINE Double fn(const Double& zeta) const {
     if (!negativeSA || zeta >= 0.0) return 1.0;
     const Double zeta3 = zeta * zeta * zeta;
     return (cn1 + zeta3) / (cn1 - zeta3);
@@ -125,10 +150,10 @@ class CScalarFlux_SA
    *       Coefficients past index 0 are left at zero, the backscatter equations have no diffusion.
    */
   template <class VariableType>
-  FORCEINLINE CPair<Vector<Double, nVar>> coefficients(const FlowIndices& idx, Int iPoint,
-                                                       const EdgeSide<VariableType>& side_i, Int jPoint,
-                                                       const EdgeSide<VariableType>& side_j,
-                                                       const CPair<Double>& rho) const {
+  SU2_HOST_DEVICE FORCEINLINE CPair<Vector<Double, nVar>> coefficients(const FlowIndices& idx, Int iPoint,
+                                                                       const EdgeSide<VariableType>& side_i, Int jPoint,
+                                                                       const EdgeSide<VariableType>& side_j,
+                                                                       const CPair<Double>& rho) const {
     const Double nu_i = gatherVariables(iPoint, side_i.flowNodes->GetPrimitive(), idx.LaminarViscosity()) / rho.i;
     const Double nu_j = gatherVariables(jPoint, side_j.flowNodes->GetPrimitive(), idx.LaminarViscosity()) / rho.j;
 
@@ -162,8 +187,9 @@ class CScalarFlux_SA
    *       pre-migration default of using frozen Jacobians there as well.
    */
   template <class Coefficients, size_t Size>
-  FORCEINLINE void coefficientJacobians(const ScalarFluxOptions& opt, const Coefficients&,
-                                        const Vector<Double, Size>& projGrad, EdgeResidual<Double, nVar>& res) const {
+  SU2_HOST_DEVICE FORCEINLINE void coefficientJacobians(const ScalarFluxOptions& opt, const Coefficients&,
+                                                        const Vector<Double, Size>& projGrad,
+                                                        EdgeResidual<Double, nVar>& res) const {
     if (negativeSA || !accurateJacobians) return;
 
     /*--- d(diffusion coefficient of i)/d(nu_tilde_i), and its counterpart w.r.t. nu_tilde_j;

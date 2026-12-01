@@ -61,6 +61,150 @@ struct CSAVariables {
 };
 
 /*!
+ * \brief Auxiliary variables of the SA source at a point, everything up to the intermittency: Ji, fv1, fv2, Omega,
+ *        the modified vorticity, the rotation correction, ft2, r and fw, with their derivatives w.r.t. nue.
+ * \note The function takes plain data only (no CNumerics, no CConfig), so that it runs on the device as it is. The
+ *       CPU source calls it, and so does SASourceResidual for the device, the policies (Omega, ModVort...) are
+ *       those of the CSourceBase_TurbSA below. The caller sets the intermittency afterwards, as the transition
+ *       models, which only the host has, change it.
+ * \tparam Omega, ft2, ModVort, rFunc - Policies (see CSourceBase_TurbSA).
+ * \tparam MatrixType - Gradient of the velocity, indexed [iDim][jDim].
+ * \param[in] rotation - Dacles-Mariani rotation correction ("ROT" in SA_OPTIONS).
+ * \param[in] stochasticLES - Point in the LES zone of the stochastic backscatter model, which freezes fv1, fv2, fw.
+ * \param[in] nue - SA variable.
+ * \param[in] nu - Laminar kinematic viscosity.
+ * \param[in] dist - Distance to the wall, must be greater than the threshold of the source (1e-10).
+ * \param[in] roughness - Roughness of the nearest wall, 0 for smooth walls.
+ * \param[in] strainMag - Magnitude of the strain rate.
+ * \param[in] vorticity - Vorticity (3 components).
+ * \param[in] nDim - Number of dimensions.
+ * \param[in] velocityGradient - Gradient of the velocity.
+ * \param[in] gradNue - Gradient of nue (nDim components).
+ * \param[out] var - The variables.
+ */
+template <class Omega, class ft2, class ModVort, class rFunc, class MatrixType>
+SU2_HOST_DEVICE FORCEINLINE void SAComputeVariables(bool rotation, bool stochasticLES, const su2double& nue,
+                                                    const su2double& nu, const su2double& dist,
+                                                    const su2double& roughness, const su2double& strainMag,
+                                                    const su2double* vorticity, unsigned short nDim,
+                                                    const MatrixType& velocityGradient, const su2double* gradNue,
+                                                    CSAVariables& var) {
+  var.dist_i_2 = pow(dist, 2);
+  var.inv_k2_d2 = 1.0 / (var.k2 * var.dist_i_2);
+
+  /*--- Modified values for roughness, roughness = 0 for smooth walls and Ji remains the same.
+   * Ref: Aupoix, B. and Spalart, P. R., "Extensions of the Spalart-Allmaras Turbulence Model to Account for Wall
+   * Roughness," International Journal of Heat and Fluid Flow, Vol. 24, 2003, pp. 454-462.
+   * See https://turbmodels.larc.nasa.gov/spalart.html#sarough for detailed explanation. ---*/
+  var.Ji = nue / nu + var.cr1 * (roughness / (dist + EPS));
+  var.d_Ji = 1.0 / nu;
+
+  const su2double Ji_2 = pow(var.Ji, 2);
+  const su2double Ji_3 = Ji_2 * var.Ji;
+
+  if (stochasticLES) {
+    var.fv1 = 1.0;
+    var.d_fv1 = 0.0;
+  } else {
+    var.fv1 = Ji_3 / (Ji_3 + var.cv1_3);
+    var.d_fv1 = 3 * Ji_2 * var.cv1_3 / (nu * pow(Ji_3 + var.cv1_3, 2));
+  }
+
+  /*--- Using a modified relation so as to not change the Shat that depends on fv2.
+   * From NASA turb modeling resource and 2003 paper. ---*/
+  if (stochasticLES) {
+    var.fv2 = 0.0;
+    var.d_fv2 = 0.0;
+  } else {
+    var.fv2 = 1 - nue / (nu + nue * var.fv1);
+    var.d_fv2 = -(1 / nu - Ji_2 * var.d_fv1) / pow(1 + var.Ji * var.fv1, 2);
+  }
+
+  /*--- Evaluate Omega with a rotational correction term. ---*/
+
+  Omega::get(vorticity, nDim, velocityGradient, var);
+
+  /*--- Compute modified vorticity ---*/
+  ModVort::get(nue, nu, var);
+  var.inv_Shat = 1.0 / var.Shat;
+  var.Prod = var.Shat;
+
+  /*--- Dacles-Mariani et. al. rotation correction ("-R"). ---*/
+  if (rotation) {
+    var.Prod += var.CRot * min(0.0, strainMag - var.Omega);
+    /*--- Do not allow negative production for SA-neg. ---*/
+    if (nue < 0) var.Prod = abs(var.Prod);
+  }
+
+  /*--- Compute ft2 term ---*/
+  ft2::get(var);
+
+  /*--- Compute auxiliary function r ---*/
+  rFunc::get(nue, var);
+
+  if (stochasticLES) {
+    var.fw = 0.0;
+    var.d_fw = 0.0;
+  } else {
+    var.g = var.r + var.cw2 * (pow(var.r, 6) - var.r);
+    var.g_6 = pow(var.g, 6);
+    var.glim = pow((1 + var.cw3_6) / (var.g_6 + var.cw3_6), 1.0 / 6.0);
+    var.fw = var.g * var.glim;
+    var.d_g = var.d_r * (1 + var.cw2 * (6 * pow(var.r, 5) - 1));
+    var.d_fw = var.d_g * var.glim * (1 - var.g_6 / (var.g_6 + var.cw3_6));
+  }
+
+  var.norm2_Grad = GeometryToolbox::SquaredNorm(nDim, gradNue);
+}
+
+/*!
+ * \brief Residual and (diagonal) Jacobian of the SA source at a point, without the extensions that only the host has
+ *        (transition models, stochastic backscatter, axisymmetric diffusion), which set the intermittency, add
+ *        terms, or change the order of the operations of the CPU source.
+ * \note This is what the CPU source does for a point with those extensions disabled, with the same functions
+ *       (SAComputeVariables and SourceTerms::get). The device kernels call this function.
+ * \tparam SourceTerms - Policy of the production and destruction (see CSourceBase_TurbSA), the others as in
+ *         SAComputeVariables.
+ * \param[in] rotation - Rotation correction.
+ * \param[in] nue - SA variable.
+ * \param[in] nu - Laminar kinematic viscosity.
+ * \param[in] dist - Distance to the wall (the source is zero for points closer than 1e-10).
+ * \param[in] roughness - Roughness of the nearest wall.
+ * \param[in] strainMag - Magnitude of the strain rate.
+ * \param[in] vorticity - Vorticity (3 components).
+ * \param[in] nDim - Number of dimensions.
+ * \param[in] velocityGradient - Gradient of the velocity, indexed [iDim][jDim].
+ * \param[in] gradNue - Gradient of nue (nDim components).
+ * \param[in] volume - Volume of the control volume.
+ * \param[out] residual - Source, times the volume.
+ * \param[out] jacobian - Derivative of the residual w.r.t. nue.
+ */
+template <class Omega, class ft2, class ModVort, class rFunc, class SourceTerms, class MatrixType>
+SU2_HOST_DEVICE FORCEINLINE void SASourceResidual(bool rotation, const su2double& nue, const su2double& nu,
+                                                  const su2double& dist, const su2double& roughness,
+                                                  const su2double& strainMag, const su2double* vorticity,
+                                                  unsigned short nDim, const MatrixType& velocityGradient,
+                                                  const su2double* gradNue, const su2double& volume,
+                                                  su2double& residual, su2double& jacobian) {
+  residual = 0.0;
+  jacobian = 0.0;
+  if (dist > 1e-10) {
+    CSAVariables var;
+    SAComputeVariables<Omega, ft2, ModVort, rFunc>(rotation, false, nue, nu, dist, roughness, strainMag, vorticity,
+                                                   nDim, velocityGradient, gradNue, var);
+    /*--- Do not modify the production. ---*/
+    var.intermittency = 1.0;
+    var.interDestrFactor = 1.0;
+
+    su2double production = 0.0, destruction = 0.0;
+    SourceTerms::get(nue, var, production, destruction, jacobian);
+
+    residual = (production - destruction) * volume;
+    jacobian *= volume;
+  }
+}
+
+/*!
  * \class CSourceBase_TurbSA
  * \ingroup SourceDiscr
  * \brief Class for integrating the source terms of the Spalart-Allmaras turbulence model equation.
@@ -232,73 +376,15 @@ class CSourceBase_TurbSA : public CNumerics {
 
     if (dist_i > 1e-10) {
 
-      var.dist_i_2 = pow(dist_i, 2);
       const su2double nu = laminar_viscosity / density;
-      var.inv_k2_d2 = 1.0 / (var.k2 * var.dist_i_2);
 
-      /*--- Modified values for roughness, roughness_i = 0 for smooth walls and Ji remains the same.
-       * Ref: Aupoix, B. and Spalart, P. R., "Extensions of the Spalart-Allmaras Turbulence Model to Account for Wall
-       * Roughness," International Journal of Heat and Fluid Flow, Vol. 24, 2003, pp. 454-462.
-       * See https://turbmodels.larc.nasa.gov/spalart.html#sarough for detailed explanation. ---*/
-      var.Ji = ScalarVar_i[0] / nu + var.cr1 * (roughness_i / (dist_i + EPS));
-      var.d_Ji = 1.0 / nu;
+      const bool stochasticLES =
+          config->GetSBSParam().StochasticBackscatter && lesMode_i > config->GetSBSParam().stochFdThreshold;
 
-      const su2double Ji_2 = pow(var.Ji, 2);
-      const su2double Ji_3 = Ji_2 * var.Ji;
-
-      if (config->GetSBSParam().StochasticBackscatter && lesMode_i > config->GetSBSParam().stochFdThreshold) {
-        var.fv1 = 1.0;
-        var.d_fv1 = 0.0;
-      } else {
-        var.fv1 = Ji_3 / (Ji_3 + var.cv1_3);
-        var.d_fv1 = 3 * Ji_2 * var.cv1_3 / (nu * pow(Ji_3 + var.cv1_3, 2));
-      }
-
-      /*--- Using a modified relation so as to not change the Shat that depends on fv2.
-       * From NASA turb modeling resource and 2003 paper. ---*/
-      if (config->GetSBSParam().StochasticBackscatter && lesMode_i > config->GetSBSParam().stochFdThreshold) {
-        var.fv2 = 0.0;
-        var.d_fv2 = 0.0;
-      } else {
-        var.fv2 = 1 - ScalarVar_i[0] / (nu + ScalarVar_i[0] * var.fv1);
-        var.d_fv2 = -(1 / nu - Ji_2 * var.d_fv1) / pow(1 + var.Ji * var.fv1, 2);
-      }
-
-      /*--- Evaluate Omega with a rotational correction term. ---*/
-
-      Omega::get(Vorticity_i, nDim, PrimVar_Grad_i + idx.Velocity(), var);
-
-      /*--- Compute modified vorticity ---*/
-      ModVort::get(ScalarVar_i[0], nu, var);
-      var.inv_Shat = 1.0 / var.Shat;
-      var.Prod = var.Shat;
-
-      /*--- Dacles-Mariani et. al. rotation correction ("-R"). ---*/
-      if (options.rot) {
-        var.Prod += var.CRot * min(0.0, StrainMag_i - var.Omega);
-        /*--- Do not allow negative production for SA-neg. ---*/
-        if (ScalarVar_i[0] < 0) var.Prod = abs(var.Prod);
-      }
-
-      /*--- Compute ft2 term ---*/
-      ft2::get(var);
-
-      /*--- Compute auxiliary function r ---*/
-      rFunc::get(ScalarVar_i[0], var);
-
-      if (config->GetSBSParam().StochasticBackscatter && lesMode_i > config->GetSBSParam().stochFdThreshold) {
-        var.fw = 0.0;
-        var.d_fw = 0.0;
-      } else {
-        var.g = var.r + var.cw2 * (pow(var.r, 6) - var.r);
-        var.g_6 = pow(var.g, 6);
-        var.glim = pow((1 + var.cw3_6) / (var.g_6 + var.cw3_6), 1.0 / 6.0);
-        var.fw = var.g * var.glim;
-        var.d_g = var.d_r * (1 + var.cw2 * (6 * pow(var.r, 5) - 1));
-        var.d_fw = var.d_g * var.glim * (1 - var.g_6 / (var.g_6 + var.cw3_6));
-      }
-
-      var.norm2_Grad = GeometryToolbox::SquaredNorm(nDim, ScalarVar_Grad_i[0]);
+      /*--- Everything up to the intermittency is computed by the function that the device runs. ---*/
+      SAComputeVariables<Omega, ft2, ModVort, rFunc>(options.rot, stochasticLES, ScalarVar_i[0], nu, dist_i,
+                                                     roughness_i, StrainMag_i, Vorticity_i, nDim,
+                                                     PrimVar_Grad_i + idx.Velocity(), ScalarVar_Grad_i[0], var);
 
       if (options.bc) {
         /*--- BC transition model (2020 revision). This should only be used with SA-noft2.
@@ -384,7 +470,7 @@ struct Omega {
 /*! \brief Baseline. */
 struct Bsl {
   template <class MatrixType>
-  static void get(const su2double* vorticity, unsigned short, const MatrixType&, CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(const su2double* vorticity, unsigned short, const MatrixType&, CSAVariables& var) {
     var.Omega = GeometryToolbox::Norm(3, vorticity);
   }
 };
@@ -392,7 +478,7 @@ struct Bsl {
 /*! \brief Edward. Here Omega is the Strain Rate. */
 struct Edw {
   template <class MatrixType>
-  static void get(const su2double*, unsigned short nDim, const MatrixType& velocity_grad, CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(const su2double*, unsigned short nDim, const MatrixType& velocity_grad, CSAVariables& var) {
     su2double Sbar = 0.0;
     for (unsigned short iDim = 0; iDim < nDim; ++iDim) {
       for (unsigned short jDim = 0; jDim < nDim; ++jDim) {
@@ -416,7 +502,7 @@ struct ft2 {
 
 /*! \brief No-ft2 term. */
 struct Zero {
-  static void get(CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(CSAVariables& var) {
     var.ft2 = 0.0;
     var.d_ft2 = 0.0;
   }
@@ -424,7 +510,7 @@ struct Zero {
 
 /*! \brief Non-zero ft2 term according to the literature. */
 struct Nonzero {
-  static void get(CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(CSAVariables& var) {
     const su2double xsi2 = pow(var.Ji, 2);
     var.ft2 = var.ct3 * exp(-var.ct4 * xsi2);
     var.d_ft2 = -2.0 * var.ct4 * var.Ji * var.ft2 * var.d_Ji;
@@ -443,7 +529,7 @@ struct ModVort {
 
 /*! \brief Baseline. */
 struct Bsl {
-  static void get(const su2double& nue, const su2double& nu, CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(const su2double& nue, const su2double& nu, CSAVariables& var) {
     const su2double Sbar = nue * var.fv2 * var.inv_k2_d2;
     const su2double c2 = 0.7, c3 = 0.9;
 
@@ -468,7 +554,7 @@ struct Bsl {
 
 /*! \brief Edward. */
 struct Edw {
-  static void get(const su2double& nue, const su2double& nu, CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(const su2double& nue, const su2double& nu, CSAVariables& var) {
     var.Shat = max(var.Omega * ((1.0 / max(var.Ji, 1.0e-16)) + var.fv1), 1.0e-16);
     var.Shat = max(var.Shat, 1.0e-10);
     if (var.Shat <= 1.0e-10) {
@@ -481,7 +567,7 @@ struct Edw {
 
 /*! \brief Negative. */
 struct Neg {
-  static void get(const su2double& nue, const su2double& nu, CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(const su2double& nue, const su2double& nu, CSAVariables& var) {
     if (nue > 0.0) {
       // Baseline solution
       Bsl::get(nue, nu, var);
@@ -507,7 +593,7 @@ struct r {
 
 /*! \brief Baseline. */
 struct Bsl {
-  static void get(const su2double& nue, CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(const su2double& nue, CSAVariables& var) {
     var.r = min(nue * var.inv_Shat * var.inv_k2_d2, 10.0);
     var.d_r = (var.Shat - nue * var.d_Shat) * pow(var.inv_Shat, 2) * var.inv_k2_d2;
     if (var.r >= 10.0) var.d_r = 0.0;
@@ -516,7 +602,7 @@ struct Bsl {
 
 /*! \brief Edward. */
 struct Edw {
-  static void get(const su2double& nue, CSAVariables& var) {
+  SU2_HOST_DEVICE static void get(const su2double& nue, CSAVariables& var) {
     var.r = min(nue * var.inv_Shat * var.inv_k2_d2, 10.0);
     var.r = tanh(var.r) / tanh(1.0);
 
@@ -540,20 +626,20 @@ struct SourceTerms {
 
 /*! \brief Baseline (Original SA model). */
 struct Bsl {
-  static void get(const su2double& nue, const CSAVariables& var, su2double& production, su2double& destruction,
+  SU2_HOST_DEVICE static void get(const su2double& nue, const CSAVariables& var, su2double& production, su2double& destruction,
                   su2double& jacobian) {
     ComputeProduction(nue, var, production, jacobian);
     ComputeDestruction(nue, var, destruction, jacobian);
   }
 
-  static void ComputeProduction(const su2double& nue, const CSAVariables& var, su2double& production,
+  SU2_HOST_DEVICE static void ComputeProduction(const su2double& nue, const CSAVariables& var, su2double& production,
                                 su2double& jacobian) {
     const su2double factor = var.intermittency * var.cb1;
     production = factor * (1.0 - var.ft2) * var.Prod * nue;
     jacobian += factor * (-var.Prod * nue * var.d_ft2 + (1.0 - var.ft2) * (nue * var.d_Shat + var.Prod));
   }
 
-  static void ComputeDestruction(const su2double& nue, const CSAVariables& var, su2double& destruction,
+  SU2_HOST_DEVICE static void ComputeDestruction(const su2double& nue, const CSAVariables& var, su2double& destruction,
                                  su2double& jacobian) {
     const su2double cb1_k2 = var.cb1 / var.k2;
     const su2double factor = var.cw1 * var.fw - cb1_k2 * var.ft2;
@@ -565,7 +651,7 @@ struct Bsl {
 
 /*! \brief Negative. */
 struct Neg {
-  static void get(const su2double& nue, const CSAVariables& var, su2double& production, su2double& destruction,
+  SU2_HOST_DEVICE static void get(const su2double& nue, const CSAVariables& var, su2double& production, su2double& destruction,
                   su2double& jacobian) {
     if (nue > 0.0) {
       Bsl::get(nue, var, production, destruction, jacobian);
@@ -575,14 +661,14 @@ struct Neg {
     }
   }
 
-  static void ComputeProduction(const su2double& nue, const CSAVariables& var, su2double& production,
+  SU2_HOST_DEVICE static void ComputeProduction(const su2double& nue, const CSAVariables& var, su2double& production,
                                 su2double& jacobian) {
     const su2double dP_dnu = var.intermittency * var.cb1 * (1.0 - var.ct3) * var.Prod;
     production = dP_dnu * nue;
     jacobian += dP_dnu;
   }
 
-  static void ComputeDestruction(const su2double& nue, const CSAVariables& var, su2double& destruction,
+  SU2_HOST_DEVICE static void ComputeDestruction(const su2double& nue, const CSAVariables& var, su2double& destruction,
                                  su2double& jacobian) {
     /*--- The destruction when nue < 0 is added instead of the usual subtraction, hence the negative sign. ---*/
     const su2double dD_dnu = -var.cw1 * nue / var.dist_i_2;

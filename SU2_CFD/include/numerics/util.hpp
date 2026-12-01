@@ -182,7 +182,7 @@ struct EdgeResidual {
    * \note The storage is constructed uninitialized, so that a dynamic model, whose backing is
    *       sized for the maximum, only pays for zeroing the leading nVar rows and columns.
    */
-  FORCEINLINE explicit EdgeResidual(size_t nEqn)
+  SU2_HOST_DEVICE FORCEINLINE explicit EdgeResidual(size_t nEqn)
       : flux_i(C2DUninitialized{}),
         flux_j(C2DUninitialized{}),
         jac_ii(C2DUninitialized{}),

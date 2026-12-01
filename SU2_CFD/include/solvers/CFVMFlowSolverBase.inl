@@ -33,6 +33,7 @@
 #include "../gradients/computeGradientsGreenGauss.hpp"
 #include "../gradients/computeGradientsLeastSquares.hpp"
 #include "../limiters/computeLimiters.hpp"
+#include "../numerics/flow/vorticity_strain.hpp"
 #include "../numerics_simd/CNumericsSIMD.hpp"
 #include "CFVMFlowSolverBase.hpp"
 
@@ -965,14 +966,7 @@ void CFVMFlowSolverBase<V, R>::ComputeVorticityAndStrainMag(const CConfig& confi
 
     /*--- Vorticity ---*/
 
-    Vorticity[0] = 0.0;
-    Vorticity[1] = 0.0;
-    Vorticity[2] = VelocityGradient(1,0)-VelocityGradient(0,1);
-
-    if (nDim == 3) {
-      Vorticity[0] = VelocityGradient(2,1)-VelocityGradient(1,2);
-      Vorticity[1] = -(VelocityGradient(2,0)-VelocityGradient(0,2));
-    }
+    ComputeVorticityAtPoint(nDim, VelocityGradient, Vorticity);
 
     /*--- Strain Magnitude ---*/
 
@@ -982,27 +976,7 @@ void CFVMFlowSolverBase<V, R>::ComputeVorticityAndStrainMag(const CConfig& confi
     AD::SetPreaccIn(VelocityGradient, nDim, nDim);
     AD::SetPreaccIn(vy, y);
 
-    StrainMag(iPoint) = 0.0;
-
-    /*--- Add diagonal part ---*/
-
-    for (unsigned long iDim = 0; iDim < nDim; iDim++) {
-      StrainMag(iPoint) += pow(VelocityGradient(iDim, iDim), 2);
-    }
-    if (config.GetAxisymmetric() && y > EPS) {
-      StrainMag(iPoint) += pow(vy / y, 2);
-    }
-
-    /*--- Add off diagonals ---*/
-
-    StrainMag(iPoint) += 2.0*pow(0.5*(VelocityGradient(0,1) + VelocityGradient(1,0)), 2);
-
-    if (nDim == 3) {
-      StrainMag(iPoint) += 2.0*pow(0.5*(VelocityGradient(0,2) + VelocityGradient(2,0)), 2);
-      StrainMag(iPoint) += 2.0*pow(0.5*(VelocityGradient(1,2) + VelocityGradient(2,1)), 2);
-    }
-
-    StrainMag(iPoint) = sqrt(2.0*StrainMag(iPoint));
+    ComputeStrainMagAtPoint(nDim, config.GetAxisymmetric(), VelocityGradient, vy, y, StrainMag(iPoint));
     AD::SetPreaccOut(StrainMag(iPoint));
     AD::EndPreacc();
 

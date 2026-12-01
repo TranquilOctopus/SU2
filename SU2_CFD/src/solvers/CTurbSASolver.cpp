@@ -30,6 +30,7 @@
 #include "../../include/variables/CTurbSAVariable.hpp"
 #include "../../include/variables/CFlowVariable.hpp"
 #include "../../include/numerics/turbulent/turb_sa_edge_flux.hpp"
+#include "../../include/numerics/turbulent/turb_sa_eddy_viscosity.hpp"
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 #include "../../../Common/include/toolboxes/random_toolbox.hpp"
@@ -259,8 +260,6 @@ void CTurbSASolver::Preprocessing(CGeometry *geometry, CSolver **solver_containe
 void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iMesh) {
   SU2_ZONE_SCOPED
 
-  const su2double cv1_3 = 7.1*7.1*7.1, cR1 = 0.5, rough_const = 0.03;
-
   const bool neg_spalart_allmaras = config->GetSAParsedOptions().version == SA_OPTIONS::NEG;
 
   /*--- Compute eddy viscosity ---*/
@@ -273,23 +272,11 @@ void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_contain
     const su2double rho = solver_container[FLOW_SOL]->GetNodes()->GetDensity(iPoint);
     const su2double mu = solver_container[FLOW_SOL]->GetNodes()->GetLaminarViscosity(iPoint);
 
-    const su2double nu = mu/rho;
     const su2double nu_hat = nodes->GetSolution(iPoint,0);
     const su2double roughness = geometry->nodes->GetRoughnessHeight(iPoint);
-    const su2double dist = geometry->nodes->GetWall_Distance(iPoint) + rough_const * roughness;
+    const su2double wallDistance = geometry->nodes->GetWall_Distance(iPoint);
 
-    su2double Ji = nu_hat/nu;
-    if (roughness > 1.0e-10)
-      Ji += cR1*roughness/(dist+EPS);
-
-    const su2double Ji_3 = Ji*Ji*Ji;
-    const su2double fv1  = Ji_3/(Ji_3+cv1_3);
-
-    su2double muT = rho*fv1*nu_hat;
-
-    if (neg_spalart_allmaras && nu_hat < 0) muT = 0.0;
-
-    nodes->SetmuT(iPoint,muT);
+    nodes->SetmuT(iPoint, SAEddyViscosity(neg_spalart_allmaras, rho, mu, nu_hat, roughness, wallDistance));
 
   }
   END_SU2_OMP_FOR
