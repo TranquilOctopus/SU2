@@ -117,7 +117,14 @@ void CNSSolver::Preprocessing(CGeometry *geometry, CSolver **solver_container, C
     SetPrimitive_Limiter(geometry, config);
   }
 
-  if (Output || config->GetVorticityConfinement()) {
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the turbulence model computes the vorticity and the strain rate on the device
+   *    (and gives them to the host for the output), the host gradient is not complete. ---*/
+  bool hostVorticity = true;
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  hostVorticity = !UseDeviceTurbulence(config);
+#endif
+
+  if ((Output && hostVorticity) || config->GetVorticityConfinement()) {
     ComputeVorticityAndStrainMag(*config, geometry, iMesh);
   }
 

@@ -171,6 +171,7 @@ inline void ComputeGradientsGreenGauss(CFlowDeviceData& data, const CGeometryDev
                       halo.NumDownloads() - nDown0);
 
   grad.DeviceModified();
+  if (data.deferHostCopies) return;
   if (nVarStore == nVarGrad) {
     grad.ToHost();
   } else {

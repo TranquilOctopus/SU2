@@ -336,6 +336,7 @@ inline void ComputeLimiters(CFlowDeviceData& data, CGeometry& geometry, const CG
                       halo.NumDownloads() - nDown0);
 
   limiter.DeviceModified();
+  if (data.deferHostCopies) return;
   if (limiterLd == nVarLim) {
     limiter.ToHost();
   } else {

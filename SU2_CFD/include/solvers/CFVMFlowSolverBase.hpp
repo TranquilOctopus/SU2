@@ -417,6 +417,10 @@ class CFVMFlowSolverBase : public CSolver {
   /*! \brief Rows of the solution, primitives and velocity2 of the points of the boundary conditions to the host. */
   void DownloadBoundaryState();
 
+  /*! \brief With the turbulence model on the device: the rows of the gradient of the primitives (the ones that were
+   *         just computed) of the points of the boundary conditions to the host. One thread. */
+  void DownloadBoundaryGradient(su2double* hostGradient, size_t rowLength, bool reconstruction);
+
   /*!
    * \brief CommonPreprocessing of the finest grid with the flow state on the device: primitive variables (and the
    *        spectral radius, sensor and Laplacian of the JST scheme) on the device, and the zeroing of the residual
@@ -451,6 +455,15 @@ class CFVMFlowSolverBase : public CSolver {
    */
   bool UseDeviceState(const CConfig* config) const { return UseDeviceEdgeLoop(config); }
 
+  /*!
+   * \brief Whether the turbulence model runs on the device too (CUDA_OFFLOAD= (..., TURBULENCE)), in which case the
+   *        gradients and limiters of the flow stay on the device (the host gets the rows of the boundary points), the
+   *        host does not compute the vorticity, and the turbulence model does not need the flow state on the host.
+   */
+  bool UseDeviceTurbulence(const CConfig* config) const {
+    return UseDeviceState(config) && config->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE);
+  }
+
   void ImplicitEulerOnDevice(CGeometry* geometry, CConfig* config);
 
   void Set_OldSolution() override;
@@ -461,6 +474,7 @@ class CFVMFlowSolverBase : public CSolver {
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   CFlowDeviceData* GetFlowDeviceData() override { return deviceData.get(); }
   flow_gpu::CFlowStateDevice* GetFlowStateDevice() override { return flowState.get(); }
+  const double* GetEdgeMassFluxDevice() override { return edgeFluxDevice ? edgeFluxDevice->MassFluxDevice() : nullptr; }
 #endif
 
   /*!

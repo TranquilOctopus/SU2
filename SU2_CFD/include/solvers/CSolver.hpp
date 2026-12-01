@@ -671,6 +671,15 @@ public:
 
   /*! \brief The device state of a flow solver with CUDA_OFFLOAD= (FLUXES), null for the others. */
   virtual flow_gpu::CFlowStateDevice* GetFlowStateDevice() { return nullptr; }
+
+  /*! \brief Density flux of the edges of the last residual evaluation of the flow, a device array (bounded scalar). */
+  virtual const double* GetEdgeMassFluxDevice() { return nullptr; }
+
+  /*!
+   * \brief CUDA_OFFLOAD= (..., TURBULENCE): the eddy viscosity of all the points on the device, when the turbulence
+   *        model keeps it there (the flow state reads it without an upload), null if the host one is the current one.
+   */
+  virtual const double* GetEddyViscosityDevice() const { return nullptr; }
 #endif
 
   /*!

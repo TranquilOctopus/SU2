@@ -618,6 +618,14 @@ __global__ void GatherRowsKernel(const double* src, size_t nCol, const unsigned 
   pack[k] = src[idx[k / nCol] * nCol + k % nCol];
 }
 
+/*--- The first nCol entries of rows of ld entries. ---*/
+__global__ void GatherRowPrefixKernel(const double* src, size_t ld, size_t nCol, const unsigned long* idx, size_t nRows,
+                                      double* pack) {
+  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= nRows * nCol) return;
+  pack[k] = src[idx[k / nCol] * ld + k % nCol];
+}
+
 __global__ void ScatterRowsKernel(double* dst, size_t nCol, const unsigned long* idx, size_t nRows, const double* pack) {
   const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k >= nRows * nCol) return;
@@ -704,6 +712,18 @@ struct CFlowStateDevice::Impl {
     gpuErrChk(cudaGetLastError());
   }
 
+  /*--- The first nCol entries of the rows of ld entries of a device array, to the host array of the same layout. ---*/
+  void DownloadPrefix(RowSet& set, const double* dev, double* host, size_t ld, size_t nCol, size_t& counter) {
+    const size_t n = set.rows.size();
+    if (n == 0) return;
+    GatherRowPrefixKernel<<<Blocks(n * nCol), BLOCK_SIZE>>>(dev, ld, nCol, set.deviceRows.get(), n, set.devicePack.get());
+    gpuErrChk(cudaGetLastError());
+    gpuErrChk(cudaMemcpy(set.hostPack.get(), set.devicePack.get(), n * nCol * sizeof(double), cudaMemcpyDeviceToHost));
+    counter += n * nCol * sizeof(double);
+    const double* pack = set.hostPack.get();
+    for (size_t k = 0; k < n; ++k) std::memcpy(host + set.rows[k] * ld, pack + k * nCol, nCol * sizeof(double));
+  }
+
   void Exchange(double* data, size_t pitch, size_t width) { geometry.GetHalo().Exchange(data, pitch, width); }
 
   /*--- Final reduction of the per block partial results of the norms kernels, in a fixed order. ---*/
@@ -778,7 +798,8 @@ CFlowStateDevice::CFlowStateDevice(const CGeometryDevice& geometry, const Setup&
   s.partialIdx.Resize(REDUCE_GRID * s.nVar);
   s.partialC.Resize(REDUCE_GRID);
 
-  const size_t maxCols = std::max(s.nVar, s.nPrim);
+  /*--- The rows of the gradient of the primitives (nPrim x nDim entries at most) go through the same staging. ---*/
+  const size_t maxCols = std::max(std::max(s.nVar, s.nPrim), s.nPrim * s.nDim);
   s.stateRows.Setup(stateRows, maxCols);
   s.residualRows.Setup(residualRows, maxCols);
   s.oldRows.Setup(projectedPoints, maxCols);
@@ -815,6 +836,20 @@ void CFlowStateDevice::SetTurbulenceInputs(const double* muT, const double* kine
   }
   sync(s.muT, s.muTShadow, muT);
   sync(s.kineticEnergy, s.keShadow, kineticEnergy);
+}
+
+void CFlowStateDevice::SetTurbulenceInputsDevice(const double* deviceMuT) {
+  auto& s = *impl;
+  if (s.muT.size() == 0 || deviceMuT == nullptr) return;
+  gpuErrChk(cudaMemcpy(s.muT.get(), deviceMuT, s.nPoint * sizeof(double), cudaMemcpyDeviceToDevice));
+  /*--- The copy of the host that was uploaded before is not the current one any more. ---*/
+  s.muTShadow.clear();
+}
+
+void CFlowStateDevice::DownloadGradientRows(const double* gradient, double* hostGradient, size_t rowLength,
+                                            size_t width) {
+  auto& s = *impl;
+  s.DownloadPrefix(s.stateRows, gradient, hostGradient, rowLength, width, s.counters.gradientRowsDown);
 }
 
 unsigned long CFlowStateDevice::ComputePrimitives(double* solution, const double* solutionOld, double* primitives,

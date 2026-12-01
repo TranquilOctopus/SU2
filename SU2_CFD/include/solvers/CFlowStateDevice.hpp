@@ -122,6 +122,8 @@ struct TransferCounters {
   size_t cflUp = 0;             /*!< \brief Local CFL numbers (only when they changed). */
   size_t scalarsDown = 0;       /*!< \brief Partial results of the reductions, counters. */
   size_t timeStepDown = 0;      /*!< \brief The time step of the points, for the solvers that read it on the host. */
+  size_t gradientRowsDown = 0;  /*!< \brief Rows of the gradient of the boundary points (with the turbulence model on
+                                            the device, the host reads the gradient only there). */
 };
 
 /*!
@@ -155,6 +157,20 @@ class CFlowStateDevice {
    *        each. They are copied to the device if they differ from the ones copied before.
    */
   void SetTurbulenceInputs(const double* muT, const double* kineticEnergy);
+
+  /*!
+   * \brief Eddy viscosity of the turbulence model when it is on the device already (CUDA_OFFLOAD= TURBULENCE): a copy
+   *        within the device, nothing crosses the bus. The inputs of the host are not read afterwards.
+   * \param[in] deviceMuT - Device array of nPoint values.
+   */
+  void SetTurbulenceInputsDevice(const double* deviceMuT);
+
+  /*!
+   * \brief The first width entries of every row of a device array of rows of rowLength values (the gradient of the
+   *        primitives) of the stateRows points to the host array, which has the layout of the device one. The other
+   *        entries of the rows of the host are not touched.
+   */
+  void DownloadGradientRows(const double* gradient, double* hostGradient, size_t rowLength, size_t width);
 
   /*!
    * \brief Primitive variables of all the points (halos included) from the solution, as CEulerVariable::SetPrimVar

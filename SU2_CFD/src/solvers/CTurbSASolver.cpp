@@ -210,6 +210,21 @@ void CTurbSASolver::Preprocessing(CGeometry *geometry, CSolver **solver_containe
   SU2_ZONE_SCOPED
   SU2_OMP_SAFE_GLOBAL_ACCESS(config->SetGlobalParam(config->GetKind_Solver(), RunTime_EqSystem);)
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the gradients, the limiter and the vorticity on the device. The preprocessing
+   *    of the output (the host gradient of nu tilde) is not needed, the host does not read it. ---*/
+  SU2_OMP_SAFE_GLOBAL_ACCESS(DecideDeviceRun(geometry, config);)
+  if (deviceRun) {
+    if (!Output) {
+      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+        DevicePreprocessing(geometry, solver_container, config);
+      }
+      END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    }
+    return;
+  }
+#endif
+
   const auto kind_hybridRANSLES = config->GetKind_HybridRANSLES();
 
   /*--- Clear Residual and Jacobian. Upwind second order reconstruction and gradients ---*/
@@ -259,6 +274,21 @@ void CTurbSASolver::Preprocessing(CGeometry *geometry, CSolver **solver_containe
 
 void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iMesh) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the eddy viscosity on the device, from the new solution and the density and
+   *    laminar viscosity of the flow; the flow state reads it there at its next preprocessing (the same lag as on the
+   *    CPU), the host gets it when the multigrid restriction or the output ask. ---*/
+  if (deviceRun && deviceSA) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      deviceSA->ComputeEddyViscosity(deviceFlow);
+      deviceMuTValid = true;
+      hostSolutionStale = true;
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
+#endif
 
   const bool neg_spalart_allmaras = config->GetSAParsedOptions().version == SA_OPTIONS::NEG;
 
@@ -344,6 +374,20 @@ void CTurbSASolver::Upwind_Residual(CGeometry* geometry, CSolver** solver_contai
                                     CConfig* config, unsigned short iMesh) {
   SU2_ZONE_SCOPED
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the edge loop on the device. The residual and the diagonal are cleared there,
+   *    the off-diagonal blocks are overwritten by the edges. ---*/
+  if (deviceRun) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      if (!deviceSA->ComputeEdgeResidual(deviceFlow, deviceEdge, DeviceTargets(), ef_device::ClearMode::DIAGONAL)) {
+        SU2_MPI::Error("CUDA_OFFLOAD= (TURBULENCE): the edge loop of this problem has no GPU kernel.", CURRENT_FUNCTION);
+      }
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
+#endif
+
   const auto opt = ScalarFluxOptions::Interior(*config, config->GetBounded_Turb(),
                                                config->GetUse_Accurate_Turb_Jacobians());
 
@@ -364,6 +408,16 @@ void CTurbSASolver::BC_Far_Field(CGeometry *geometry, CSolver **solver_container
                                  CConfig *config, unsigned short val_marker) {
   SU2_ZONE_SCOPED
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (deviceRun) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      DeviceGhostBoundary(geometry, solver_container, config, val_marker, sa_gpu::GhostKind::FAR_FIELD);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
+#endif
+
   auto* flowSolver = solver_container[FLOW_SOL];
 
   SU2_OMP_FOR_STAT(OMP_MIN_SIZE)
@@ -382,6 +436,17 @@ void CTurbSASolver::BC_Far_Field(CGeometry *geometry, CSolver **solver_container
 void CTurbSASolver::Source_Residual(CGeometry *geometry, CSolver **solver_container,
                                     CNumerics **numerics_container, CConfig *config, unsigned short iMesh) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the source term on the device. ---*/
+  if (deviceRun) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      deviceSA->ComputeSourceResidual(deviceFlow, config->GetKind_TimeIntScheme() == EULER_IMPLICIT, DeviceTargets());
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
+#endif
 
   bool axisymmetric = config->GetAxisymmetric();
 
@@ -538,6 +603,18 @@ void CTurbSASolver::BC_HeatFlux_Wall(CGeometry *geometry, CSolver **solver_conta
                                      CNumerics *visc_numerics, CConfig *config, unsigned short val_marker) {
   SU2_ZONE_SCOPED
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the strong condition of the smooth wall on the device (no wall functions and
+   *    no roughness, which the configuration rejects). ---*/
+  if (deviceRun) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      DeviceWallBoundary(geometry, config, val_marker);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
+#endif
+
   /*--- Evaluate nu tilde at the closest point to the surface using the wall functions. ---*/
 
   if (config->GetWall_Functions()) {
@@ -619,6 +696,16 @@ void CTurbSASolver::BC_Inlet(CGeometry *geometry, CSolver **solver_container, CN
                              CConfig *config, unsigned short val_marker) {
   SU2_ZONE_SCOPED
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (deviceRun) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      DeviceGhostBoundary(geometry, solver_container, config, val_marker, sa_gpu::GhostKind::INLET);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
+#endif
+
   auto* flowSolver = solver_container[FLOW_SOL];
   CFluidModel* FluidModel = flowSolver->GetFluidModel();
   const su2double* Turb_Properties = config->GetInlet_TurbVal(config->GetMarker_All_TagBound(val_marker));
@@ -665,6 +752,16 @@ void CTurbSASolver::BC_Inlet(CGeometry *geometry, CSolver **solver_container, CN
 void CTurbSASolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container, CNumerics*, CNumerics*,
                               CConfig *config, unsigned short val_marker) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (deviceRun) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      DeviceGhostBoundary(geometry, solver_container, config, val_marker, sa_gpu::GhostKind::OUTLET);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
+#endif
 
   auto* flowSolver = solver_container[FLOW_SOL];
 

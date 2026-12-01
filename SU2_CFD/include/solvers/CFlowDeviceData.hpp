@@ -81,6 +81,13 @@ struct CFlowDeviceData {
 
   std::vector<char> useMarker; /*!< @brief Scratch: markers that contribute to the Green-Gauss gradient. */
 
+  /*!
+   * @brief CUDA_OFFLOAD= (..., TURBULENCE): the gradients and the limiter are not downloaded when the kernels have
+   *        computed them, the host reads them only at the boundary points (the solver downloads those rows) and at the
+   *        output (SyncHostFlowState). The mirrors stay in the "device is current" state until then.
+   */
+  bool deferHostCopies = false;
+
   /*! @brief Declare that the CPU wrote the primitives (the device copy is stale until the next upload). */
   void PrimitivesModified() { primitives.HostModified(); }
 

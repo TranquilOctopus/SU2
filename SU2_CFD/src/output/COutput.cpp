@@ -1726,6 +1726,8 @@ void COutput::LoadDataIntoSorter(CConfig* config, CGeometry* geometry, CSolver**
 
   /*--- The flow state of a solver that keeps it on the device (CUDA_OFFLOAD= FLUXES) is brought to the host. ---*/
   if (solver != nullptr && solver[FLOW_SOL] != nullptr) solver[FLOW_SOL]->SyncHostFlowState(config);
+  /*--- Same for the turbulence model that runs on the device (CUDA_OFFLOAD= TURBULENCE), after the flow. ---*/
+  if (solver != nullptr && solver[TURB_SOL] != nullptr) solver[TURB_SOL]->SyncHostFlowState(config);
 
   unsigned short iMarker = 0;
   unsigned long iPoint = 0, jPoint = 0;

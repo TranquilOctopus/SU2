@@ -149,6 +149,10 @@ class CEdgeFluxDevice {
   /*! \brief Resident mode: the density flux of the edges of the last call that asked for it, to the host. */
   void DownloadMassFlux(double* host);
 
+  /*! \brief Resident mode: the device array of the density flux of the edges (null before the first call that asked
+   *         for it). The scalar solvers that run on the device read it there. */
+  const double* MassFluxDevice() const;
+
   /*! \brief Bytes copied host to device and device to host by the object since its creation (the maps and the colours
    *         at the construction, and what the calls upload to the staging buffers or bring back). */
   size_t BytesUploaded() const;

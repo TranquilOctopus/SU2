@@ -393,6 +393,10 @@ void CEdgeFluxDevice::DownloadMassFlux(double* host) {
   s.bytesDown += s.nEdge * sizeof(double);
 }
 
+const double* CEdgeFluxDevice::MassFluxDevice() const {
+  return impl->nEdge == 0 ? nullptr : impl->massFlux.Get<double>();
+}
+
 size_t CEdgeFluxDevice::BytesUploaded() const { return impl->BytesUp(); }
 
 size_t CEdgeFluxDevice::BytesDownloaded() const { return impl->bytesDown; }

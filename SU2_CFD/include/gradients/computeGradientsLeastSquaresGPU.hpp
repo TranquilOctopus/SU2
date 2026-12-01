@@ -127,6 +127,7 @@ inline void ComputeGradientsLeastSquares(CFlowDeviceData& data, const CGeometryD
                       halo.NumDownloads() - nDown0);
 
   grad.DeviceModified();
+  if (data.deferHostCopies) return;
   if (nVarStore == nVarGrad) {
     grad.ToHost();
   } else {

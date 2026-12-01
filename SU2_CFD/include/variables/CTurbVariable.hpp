@@ -69,6 +69,7 @@ public:
    * \brief Raw array of the eddy viscosity of all the points (the device flow state reads it, CUDA_OFFLOAD= FLUXES).
    */
   inline const su2double* GetmuTData() const { return muT.data(); }
+  inline su2double* GetmuTData() { return muT.data(); }
 
   /*!
    * \brief Set the value of the eddy viscosity.

@@ -82,8 +82,10 @@ void CFluidIteration::Iterate(COutput* output, CIntegration**** integration, CGe
   integration[val_iZone][val_iInst][FLOW_SOL]->MultiGrid_Iteration(geometry, solver, numerics, config, RUNTIME_FLOW_SYS,
                                                                    val_iZone, val_iInst);
 
-  /*--- CUDA_OFFLOAD= (FLUXES): the other solvers read the flow state of the finest grid on the host. ---*/
-  if (config[val_iZone]->GetKind_Turb_Model() != TURB_MODEL::NONE ||
+  /*--- CUDA_OFFLOAD= (FLUXES): the other solvers read the flow state of the finest grid on the host, except the
+   *    turbulence model with CUDA_OFFLOAD= (..., TURBULENCE), which reads it on the device. ---*/
+  const bool turbulenceOnDevice = config[val_iZone]->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE);
+  if ((config[val_iZone]->GetKind_Turb_Model() != TURB_MODEL::NONE && !turbulenceOnDevice) ||
       config[val_iZone]->GetKind_Species_Model() != SPECIES_MODEL::NONE ||
       config[val_iZone]->GetWeakly_Coupled_Heat() || config[val_iZone]->AddRadiation()) {
     solver[val_iZone][val_iInst][MESH_0][FLOW_SOL]->SyncHostFlowState(config[val_iZone]);
@@ -122,6 +124,9 @@ void CFluidIteration::Iterate(COutput* output, CIntegration**** integration, CGe
 
   /*--- CPU-GPU traffic of the iteration (CUDA_OFFLOAD_VERBOSE), after the auxiliary solvers. ---*/
   solver[val_iZone][val_iInst][MESH_0][FLOW_SOL]->ReportDeviceTransfers(config[val_iZone], InnerIter);
+  if (turbulenceOnDevice) {
+    solver[val_iZone][val_iInst][MESH_0][TURB_SOL]->ReportDeviceTransfers(config[val_iZone], InnerIter);
+  }
 }
 
 void CFluidIteration::CommonAuxiliarySolvers(CIntegration**** integration, CGeometry**** geometry,

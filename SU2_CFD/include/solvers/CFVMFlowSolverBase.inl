@@ -431,6 +431,7 @@ void CFVMFlowSolverBase<V, R>::ReportDeviceTransfers(const CConfig* config, unsi
            mirrors.velocity2.BytesDownloaded()},
       {"residual rows of the BCs", flowTr.residualRowsUp, flowTr.residualRowsDown},
       {"state rows of the BCs", flowTr.oldRowsUp, flowTr.stateRowsDown},
+      {"gradient rows of the BCs", 0, flowTr.gradientRowsDown},
       {"turbulence inputs, local CFL", flowTr.turbulenceUp + flowTr.cflUp, 0},
       {"time step, reductions", 0, flowTr.scalarsDown + flowTr.timeStepDown},
       {"edge kernel (host data, counters)", edgeFluxDevice ? edgeFluxDevice->BytesUploaded() : 0,
@@ -514,7 +515,7 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_GG_Device(CGeometry* geomet
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
-    if (!deviceData) deviceData.reset(new CFlowDeviceData);
+    if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
 
     /*--- Same selection of markers as in the CPU implementation. ---*/
     std::vector<char> skipped(geometry->GetnMarker());
@@ -532,6 +533,7 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_GG_Device(CGeometry* geomet
       std::cout << "CUDA_OFFLOAD: the Green-Gauss gradient of the primitive variables is computed on the GPU"
                 << (reconstruction ? " (reconstruction gradient)." : ".") << std::endl;
     }
+    DownloadBoundaryGradient(gradient.data(), gradient.rows() * nDim, reconstruction);
     if (checkComms) deviceResult.assign(gradient.data(), gradient.data() + nPoint * gradient.rows() * nDim);
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
@@ -603,7 +605,7 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_LS_Device(CGeometry* geomet
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
-    if (!deviceData) deviceData.reset(new CFlowDeviceData);
+    if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
 
     bool firstCall = false;
     ls_gpu::ComputeGradientsLeastSquares(*deviceData, device, weighted, primitives.data(), primitives.cols(),
@@ -614,6 +616,7 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_LS_Device(CGeometry* geomet
                 << "least-squares gradient of the primitive variables is computed on the GPU"
                 << (reconstruction ? " (reconstruction gradient)." : ".") << std::endl;
     }
+    DownloadBoundaryGradient(gradient.data(), gradient.rows() * nDim, reconstruction);
     if (checkComms) deviceResult.assign(gradient.data(), gradient.data() + nPoint * gradient.rows() * nDim);
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
@@ -676,7 +679,7 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Limiter_Device(CGeometry* geometry, 
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
-    if (!deviceData) deviceData.reset(new CFlowDeviceData);
+    if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
 
     bool firstCall = false;
     lim_gpu::ComputeLimiters(*deviceData, *geometry, device, *config, kindLimiter, umusclKappa, primitives.data(),
@@ -2155,7 +2158,7 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
     SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): the device flow state is created by the preprocessing of the solver, "
                    "which has not run.", CURRENT_FUNCTION);
   }
-  if (!deviceData) deviceData.reset(new CFlowDeviceData);
+  if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
   auto& d = *deviceData;
   const auto& geomDevice = geometry->GetDevice(config);
 
@@ -2232,6 +2235,15 @@ void CFVMFlowSolverBase<V, R>::DownloadBoundaryState() {
 }
 
 template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::DownloadBoundaryGradient(su2double* hostGradient, size_t rowLength, bool reconstruction) {
+  /*--- With the turbulence model on the device the gradient is not downloaded (see CFlowDeviceData), the host reads it
+   *    at the points of the boundary conditions (and the forces on the walls). The reconstruction gradient is read by
+   *    the edge kernels alone. ---*/
+  if (!deviceData || !deviceData->deferHostCopies || reconstruction || !flowState) return;
+  flowState->DownloadGradientRows(deviceData->gradient[0].DeviceData(), hostGradient, rowLength, nPrimVarGrad * nDim);
+}
+
+template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CSolver** solvers, CConfig* config,
                                                          bool output) {
   SU2_ZONE_SCOPED
@@ -2247,7 +2259,13 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
     auto& d = *deviceData;
 
     /*--- The eddy viscosity (and turbulent kinetic energy) of the turbulence model are inputs of the primitives. ---*/
-    if (deviceTurbulent && solvers[TURB_SOL] != nullptr) {
+    const double* deviceEddyViscosity = (deviceTurbulent && solvers[TURB_SOL] != nullptr && UseDeviceTurbulence(config))
+                                            ? solvers[TURB_SOL]->GetEddyViscosityDevice()
+                                            : nullptr;
+    if (deviceEddyViscosity != nullptr) {
+      /*--- The turbulence model keeps its eddy viscosity on the device: a copy within the device, no upload. ---*/
+      flowState->SetTurbulenceInputsDevice(deviceEddyViscosity);
+    } else if (deviceTurbulent && solvers[TURB_SOL] != nullptr) {
       const auto* turbNodes = solvers[TURB_SOL]->GetNodes();
       deviceMuT.resize(nPoint);
       for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) deviceMuT[iPoint] = SU2_TYPE::GetValue(turbNodes->GetmuT(iPoint));
@@ -2288,7 +2306,12 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
      *    what the other solvers read: all the points, then (turbulence model, species, heat, radiation). Otherwise
      *    the host reads only the boundary points (forces, monitoring, boundary conditions of the next solvers). ---*/
     if (output) {
-      const bool auxiliary = (config->GetKind_Turb_Model() != TURB_MODEL::NONE) ||
+      /*--- The turbulence model that runs on the device reads the flow state there, once it runs (its eddy viscosity
+       *    is on the device): before that (the initialization of the drivers, the first iteration) the host solver
+       *    still computes its eddy viscosity from the flow state of the host. ---*/
+      const bool turbulenceResident = UseDeviceTurbulence(config) && solvers[TURB_SOL] != nullptr &&
+                                      solvers[TURB_SOL]->GetEddyViscosityDevice() != nullptr;
+      const bool auxiliary = ((config->GetKind_Turb_Model() != TURB_MODEL::NONE) && !turbulenceResident) ||
                              (config->GetKind_Species_Model() != SPECIES_MODEL::NONE) ||
                              config->GetWeakly_Coupled_Heat() || config->AddRadiation();
       if (auxiliary) {
@@ -2533,6 +2556,13 @@ void CFVMFlowSolverBase<V, R>::SyncHostFlowState(const CConfig* config) {
     d.solution.ToHost();
     d.primitives.ToHost();
     d.velocity2.ToHost();
+    /*--- The gradients and limiters that were not downloaded when they were computed (turbulence model on the
+     *    device), the output reads them everywhere. ---*/
+    if (d.deferHostCopies) {
+      d.gradient[0].ToHost();
+      d.gradient[1].ToHost();
+      d.limiter.ToHost();
+    }
     flowState->DownloadDeltaTime(nodes->GetDelta_TimeData(), nPointDomain);
     if (config->GetBounded_Scalar() && edgeFluxDevice) edgeFluxDevice->DownloadMassFlux(EdgeMassFluxes.data());
   }

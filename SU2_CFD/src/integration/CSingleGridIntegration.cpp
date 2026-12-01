@@ -99,6 +99,10 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
 
   if (RunTime_EqSystem == RUNTIME_TURB_SYS || RunTime_EqSystem == RUNTIME_SPECIES_SYS) {
 
+    /*--- CUDA_OFFLOAD= TURBULENCE: the restriction reads the solution and the eddy viscosity of the finest grid on the
+     *    host, only if there are coarse grids. ---*/
+    if (FinestMesh < config[iZone]->GetnMGLevels()) solvers_fine[Solver_Position]->SyncHostSolution();
+
     for (unsigned short iMesh = FinestMesh; iMesh < config[iZone]->GetnMGLevels(); iMesh++) {
 
       SetRestricted_Solution(RunTime_EqSystem,

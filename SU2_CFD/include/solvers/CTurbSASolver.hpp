@@ -72,7 +72,48 @@ private:
    * \brief The data of the flow that the kernels read, as views of device arrays: the mirrors that the flow solver
    *        keeps (primitives, gradients, limiters) if it has them, a copy of the host arrays otherwise.
    */
-  sa_gpu::FlowInputs MakeDeviceFlowInputs(CSolver* flowSolver, const CConfig* config, const sf::ScalarFluxParams& params);
+  sa_gpu::FlowInputs MakeDeviceFlowInputs(CSolver* flowSolver, const CConfig* config, const sf::ScalarFluxParams& params,
+                                          bool requireDevice = false);
+
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the iteration of the model on the device. The device holds the solution, the
+   *    old solution, the residual and the matrix, the host copies of the solution and of the eddy viscosity are
+   *    brought back only when something reads them (the multigrid restriction, the output). ---*/
+
+  bool deviceRun = false;              /*!< \brief Whether this solver runs its iteration on the device. */
+  bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
+  bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
+  bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
+  CSolver* deviceFlowSolver = nullptr; /*!< \brief The flow solver of the finest grid (for the output sync). */
+  sa_gpu::FlowInputs deviceFlow;       /*!< \brief Flow data of the iteration that is running (device views). */
+  sa_gpu::EdgeInputs deviceEdge;       /*!< \brief Constants of the interior edge flux of the iteration. */
+  std::vector<long> deviceGhostSlot;   /*!< \brief Per marker: its ghost marker of the device (-1 if none). */
+  std::vector<long> deviceWallSlot;    /*!< \brief Per marker: its wall marker of the device (-1 if none). */
+  std::vector<std::vector<unsigned long>> deviceGhostVertex; /*!< \brief Per marker: the vertices that contribute. */
+  std::vector<double> ghostPrimStage, ghostSolStage; /*!< \brief Host staging of the ghost states. */
+  std::vector<size_t> reportedKindUp, reportedKindDown; /*!< \brief Totals at the last report, by kind. */
+
+  /*! \brief Decides, once, whether the iteration runs on the device (CUDA_OFFLOAD= TURBULENCE, finest grid), and
+   *         ends the run if the problem is not one the device can solve. One thread. */
+  void DecideDeviceRun(CGeometry* geometry, CConfig* config);
+
+  /*! \brief Targets of the assembly: the device residual and matrix of the linear system. */
+  ef_device::AssemblyTargets DeviceTargets();
+
+  /*! \brief Creates the device state, uploads the host solution (first time). One thread. */
+  void StartDeviceRun(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! \brief CTurbSASolver::Preprocessing on the device: gradients, limiter, flow data, local CFL, vorticity. */
+  void DevicePreprocessing(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! \brief Far field, inlet and outlet: the flux against the ghost state, as BoundaryFluxResidual does. */
+  void DeviceGhostBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short val_marker,
+                           sa_gpu::GhostKind kind);
+
+  /*! \brief The strong boundary condition of the smooth walls. */
+  void DeviceWallBoundary(CGeometry* geometry, CConfig* config, unsigned short val_marker);
+
+  /*! \brief CScalarSolver::ImplicitEuler_Iteration on the device: system, norms, linear solve, update. */
+  void DeviceImplicitIteration(CGeometry* geometry, CSolver** solver_container, CConfig* config);
 #endif
 
   /*!
@@ -180,6 +221,25 @@ public:
    * \brief SU2_GPU_CHECK_TURB: the eddy viscosity of the device against the host one, after Postprocessing.
    */
   void CheckEddyViscosityDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the steps of the iteration that differ from the CPU solver. ---*/
+  void Set_OldSolution() override;
+  void SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iMesh,
+                    unsigned long Iteration) override;
+  void ImplicitEuler_Iteration(CGeometry* geometry, CSolver** solver_container, CConfig* config) override;
+
+  /*! \brief Brings the solution, the eddy viscosity (and the vorticity and strain rate of the flow) to the host. */
+  void SyncHostFlowState(const CConfig* config) override;
+
+  /*! \brief Brings the solution and the eddy viscosity to the host (the multigrid restriction), if they are stale. */
+  void SyncHostSolution() override;
+
+  const double* GetEddyViscosityDevice() const override {
+    return (deviceRun && deviceMuTValid && deviceSA) ? deviceSA->EddyViscosityData() : nullptr;
+  }
+
+  /*! \brief CUDA_OFFLOAD_VERBOSE: the bytes of the model that crossed the bus in this iteration, by kind. */
+  void ReportDeviceTransfers(const CConfig* config, unsigned long iter) override;
 #endif
 
   /*!
