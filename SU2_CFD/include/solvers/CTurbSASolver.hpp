@@ -83,6 +83,7 @@ private:
   bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
   bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
   bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
+  bool hostResidualStale = false;      /*!< \brief The device residual (right hand side of the last system) is newer. */
   CSolver* deviceFlowSolver = nullptr; /*!< \brief The flow solver of the finest grid (for the output sync). */
   sa_gpu::FlowInputs deviceFlow;       /*!< \brief Flow data of the iteration that is running (device views). */
   sa_gpu::EdgeInputs deviceEdge;       /*!< \brief Constants of the interior edge flux of the iteration. */

@@ -712,6 +712,7 @@ void CTurbSASolver::DeviceImplicitIteration(CGeometry* geometry, CSolver** solve
     deviceSA->UpdateSolution(LinSysSol.GetDevicePointer(), !negative, SU2_TYPE::GetValue(config->GetMaxUpdateFractionSA()),
                              lower);
     hostSolutionStale = true;
+    hostResidualStale = true;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
@@ -756,6 +757,15 @@ void CTurbSASolver::SyncHostSolution() {
 void CTurbSASolver::SyncHostFlowState(const CConfig* config) {
   if (!deviceRun || !deviceSA) return;
   SyncHostSolution();
+
+  /*--- The residual of the output is the right hand side of the last system, which stays on the device. ---*/
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    if (hostResidualStale) {
+      sa_gpu::DownloadArray(&LinSysRes[0], LinSysRes.GetDevicePointer(), nPoint * sizeof(double));
+      hostResidualStale = false;
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
   /*--- The vorticity and the strain rate of the flow are computed here (not on the host) with the model on the
    *    device. ---*/
