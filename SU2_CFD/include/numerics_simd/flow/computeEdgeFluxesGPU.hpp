@@ -56,6 +56,24 @@ struct EdgeColor {
 };
 
 /*!
+ * \brief The colouring that the device kernels of the edge loops (flow, scalar) use, edges of all the colours one after
+ *        the other.
+ */
+struct EdgeColoringData {
+  std::vector<uint32_t> edges; /*!< \brief Edges of all the colours, colour by colour. */
+  std::vector<size_t> begin;   /*!< \brief Offset of the first edge of every colour, one more than colours. */
+  bool rebuilt = false;        /*!< \brief True if the given colouring was not usable and a first fit one was made. */
+};
+
+/*!
+ * \brief Colouring of the edges for the device: the one given if it colours every edge exactly once and no two edges
+ *        of a colour share a point (it is not one if made for the host reducer strategy), else a first fit colouring in
+ *        the order of the edges (4 colours on the flat plates, 24 on ONERA M6). Shared by the flow and scalar kernels.
+ */
+EdgeColoringData BuildEdgeColoring(size_t nPoint, size_t nEdge, const unsigned long* node0, const unsigned long* node1,
+                                   const std::vector<EdgeColor>& colors);
+
+/*!
  * \brief Device arrays that the kernel assembles into. The layout is that of CSysVector (residual, one row of nVar
  *        per point) and of CSysMatrix with the FVM pattern (see CSysMatrix::BlockArrays): the diagonal block of a
  *        point, the U block of an edge (index = edge) and the L block of an edge (index = EdgeToLowerMap()[edge]).

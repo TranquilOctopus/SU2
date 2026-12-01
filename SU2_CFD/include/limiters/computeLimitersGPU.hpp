@@ -129,16 +129,22 @@ inline const char* Name(LIMITER kind) {
 
 namespace detail {
 
-/*! @brief The limiter of one kind: "preprocess" on the host, then the kernel. */
+/*!
+ * @brief The limiter of one kind of any field that is on the device: "preprocess" on the host, then the kernel. The
+ *        flow primitives (RunKind) and the scalar fields of the turbulence models (the solution of SA) use it.
+ * @param[in] field - Device array, one row of length fieldLd per point (all points).
+ * @param[in] gradient - Device array, one row of length gradLd (variables stored times nDim) per point.
+ * @param[out] limiter - Device array, one row of length limiterLd per point.
+ * @param[out] bytesDown - If not null, receives the bytes brought to the host by the reductions (Venkatakrishnan-Wang).
+ */
 template <LIMITER Kind>
-void RunKind(CFlowDeviceData& data, CGeometry& geometry, const CGeometryDevice& device, const CConfig& config,
-             su2double umusclKappa, const su2double* gradient, size_t nPrimVar, size_t nVarStore, size_t nVarLim,
-             size_t limiterLd) {
+void RunKindOnField(CGeometry& geometry, const CGeometryDevice& device, const CConfig& config, su2double umusclKappa,
+                    const su2double* field, size_t fieldLd, const su2double* gradient, size_t gradLd,
+                    su2double* limiter, size_t limiterLd, size_t nVarLim, size_t* bytesDown = nullptr) {
   const size_t nDim = device.GetnDim();
   const size_t varBegin = 0, varEnd = nVarLim;
 
   CLimiterDetails<Kind> details;
-  const su2double* prim = data.primitives.DeviceRead();
 
   if constexpr (Kind == LIMITER::VENKATAKRISHNAN_WANG) {
     /*--- Global minimum and maximum of each variable: per rank on the device, then the reduction between ranks of
@@ -147,8 +153,8 @@ void RunKind(CFlowDeviceData& data, CGeometry& geometry, const CGeometryDevice& 
     const su2double largeNum = 0.1 * std::numeric_limits<passivedouble>::max();
 
     std::vector<su2double> rankMin(nVarLim), rankMax(nVarLim);
-    ReduceFieldMinMax(device, prim, nPrimVar, varBegin, varEnd, largeNum, rankMin.data(), rankMax.data());
-    data.AddTransfer(0, 2 * nVarLim * sizeof(su2double), 0, 1);
+    ReduceFieldMinMax(device, field, fieldLd, varBegin, varEnd, largeNum, rankMin.data(), rankMax.data());
+    if (bytesDown) *bytesDown += 2 * nVarLim * sizeof(su2double);
 
     su2activevector localMin(varEnd), localMax(varEnd), globalMin(varEnd), globalMax(varEnd);
     localMin = largeNum;
@@ -167,11 +173,59 @@ void RunKind(CFlowDeviceData& data, CGeometry& geometry, const CGeometryDevice& 
     details.preprocess(geometry, config, begin, end, noField);
   }
 
-  ComputeLimiterDomain<Kind>(device, nDim, details, umusclKappa, prim, nPrimVar, gradient,
-                             nVarStore * nDim, data.limiter.DeviceWrite(), limiterLd, varBegin, varEnd);
+  ComputeLimiterDomain<Kind>(device, nDim, details, umusclKappa, field, fieldLd, gradient, gradLd, limiter, limiterLd,
+                             varBegin, varEnd);
+}
+
+/*! @brief The limiter of one kind of the primitives: the mirrors of the flow data, then RunKindOnField. */
+template <LIMITER Kind>
+void RunKind(CFlowDeviceData& data, CGeometry& geometry, const CGeometryDevice& device, const CConfig& config,
+             su2double umusclKappa, const su2double* gradient, size_t nPrimVar, size_t nVarStore, size_t nVarLim,
+             size_t limiterLd) {
+  size_t bytesDown = 0;
+  RunKindOnField<Kind>(geometry, device, config, umusclKappa, data.primitives.DeviceRead(), nPrimVar, gradient,
+                       nVarStore * device.GetnDim(), data.limiter.DeviceWrite(), limiterLd, nVarLim, &bytesDown);
+  if (bytesDown > 0) data.AddTransfer(0, bytesDown, 0, 1);
 }
 
 }  // namespace detail
+
+/*!
+ * @brief The limiter of any field that is on the device (the same kernels and parameters as the limiter of the flow
+ *        primitives, for the scalar fields of the turbulence models), the halo rows are exchanged on the device. All
+ *        the arrays are device arrays and nothing is copied to or from the host.
+ * @note Called by a single thread of every rank (collective). Synchronous.
+ * @param[in] kind - Kind of limiter, must be supported (IsSupported).
+ * @param[in] field, fieldLd - Field and its row length.
+ * @param[in] gradient, gradLd - Reconstruction gradient and its row length (variables stored times nDim).
+ * @param[out] limiter, limiterLd - Limiter and its row length.
+ * @param[in] nVarLim - Number of variables (the first ones) for which the limiter is computed.
+ */
+inline void ComputeFieldLimiter(CGeometry& geometry, const CGeometryDevice& device, const CConfig& config, LIMITER kind,
+                                su2double umusclKappa, const su2double* field, size_t fieldLd, const su2double* gradient,
+                                size_t gradLd, su2double* limiter, size_t limiterLd, size_t nVarLim) {
+  if (nVarLim > LIMITER_MAX_NVAR) {
+    SU2_MPI::Error("Number of variables is too large for the limiters on the GPU, increase LIMITER_MAX_NVAR.",
+                   CURRENT_FUNCTION);
+  }
+  switch (kind) {
+#define SU2_LIMITER_CASE(KIND)                                                                                 \
+  case KIND:                                                                                                   \
+    detail::RunKindOnField<KIND>(geometry, device, config, umusclKappa, field, fieldLd, gradient, gradLd,      \
+                                 limiter, limiterLd, nVarLim);                                                 \
+    break;
+    SU2_LIMITER_CASE(LIMITER::BARTH_JESPERSEN)
+    SU2_LIMITER_CASE(LIMITER::VENKATAKRISHNAN)
+    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R3)
+    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R4)
+    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R5)
+    SU2_LIMITER_CASE(LIMITER::VENKATAKRISHNAN_WANG)
+#undef SU2_LIMITER_CASE
+    default:
+      SU2_MPI::Error("This limiter is not available on the GPU.", CURRENT_FUNCTION);
+  }
+  device.GetHalo().Exchange(limiter, limiterLd, nVarLim);
+}
 
 /*!
  * @brief Run the limiter of the primitive variables on the GPU: the limiter of every variable at the domain points

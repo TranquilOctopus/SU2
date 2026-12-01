@@ -458,6 +458,10 @@ class CFVMFlowSolverBase : public CSolver {
   void SyncHostSolution() override;
   void SyncHostResidual() override;
   void SolutionModifiedOnHost() override;
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  CFlowDeviceData* GetFlowDeviceData() override { return deviceData.get(); }
+  flow_gpu::CFlowStateDevice* GetFlowStateDevice() override { return flowState.get(); }
+#endif
 
   /*!
    * \brief SU2_GPU_CHECK_FLUXES: runs the device edge loop after the CPU one, from the same state, and prints the

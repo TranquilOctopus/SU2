@@ -328,6 +328,16 @@ void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_contain
   }
 
   AD::EndNoSharedReading();
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- SU2_GPU_CHECK_TURB: the eddy viscosity of the device against this one. ---*/
+  if (sa_gpu::CheckTurbRequested() && (iMesh == MESH_0) && (geometry->GetnPoint() == nPoint)) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      CheckEddyViscosityDevice(geometry, solver_container, config);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
 }
 
 void CTurbSASolver::Upwind_Residual(CGeometry* geometry, CSolver** solver_container, CNumerics**,
@@ -506,6 +516,16 @@ void CTurbSASolver::Source_Residual(CGeometry *geometry, CSolver **solver_contai
   if (config->GetPyCustomSource()) {
     CustomSourceResidual(geometry, solver_container, numerics_container, config, iMesh);
   }
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- SU2_GPU_CHECK_TURB: the edge fluxes and the source of the device against the ones of the host. ---*/
+  if (sa_gpu::CheckTurbRequested() && (iMesh == MESH_0)) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      CheckResidualDevice(geometry, solver_container, config);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
 
 }
 

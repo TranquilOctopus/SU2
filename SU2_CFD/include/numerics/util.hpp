@@ -175,7 +175,15 @@ struct EdgeResidual {
 
   Vector<Double, Size> flux_i, flux_j;
   Matrix<Double, Size, Size> jac_ii, jac_ij, jac_ji, jac_jj;
+  /*!< \brief Number of equations in use. On the device it is a compile-time constant (the models that run there have
+   *   a static size): with a bound that is only known at runtime the loops over it are not unrolled and the arrays
+   *   that they index (the fluxes and the four blocks of the Jacobian) stay in local memory, a stack frame of 264 to
+   *   280 bytes per thread in the SA edge kernel. The host keeps the runtime value (a Dynamic model needs it). */
+#if defined(__CUDA_ARCH__)
+  static constexpr size_t nVar = (nVar_ == Dynamic) ? MaxScalarVar : nVar_;
+#else
   const size_t nVar;
+#endif
 
   /*!
    * \brief Zero the terms of the equations in use, so that both terms can accumulate into them.
@@ -188,8 +196,12 @@ struct EdgeResidual {
         jac_ii(C2DUninitialized{}),
         jac_ij(C2DUninitialized{}),
         jac_ji(C2DUninitialized{}),
-        jac_jj(C2DUninitialized{}),
-        nVar(nEqn) {
+        jac_jj(C2DUninitialized{})
+#if !defined(__CUDA_ARCH__)
+        ,
+        nVar(nEqn)
+#endif
+  {
     for (size_t iVar = 0; iVar < nVar; ++iVar) {
       flux_i(iVar) = 0.0;
       flux_j(iVar) = 0.0;

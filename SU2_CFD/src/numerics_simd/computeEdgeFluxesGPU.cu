@@ -293,6 +293,26 @@ void Dispatch(const ef::EdgeKernelSetup& setup, const KernelArgs& args, const ui
 
 }  // namespace
 
+EdgeColoringData BuildEdgeColoring(size_t nPoint, size_t nEdge, const unsigned long* node0, const unsigned long* node1,
+                                   const std::vector<EdgeColor>& colors) {
+  EdgeColoringData data;
+  data.edges.reserve(nEdge);
+  data.begin.assign(1, 0);
+  if (ValidColoring(colors, nPoint, nEdge, node0, node1)) {
+    for (const auto& color : colors) {
+      data.edges.insert(data.edges.end(), color.edges, color.edges + color.size);
+      data.begin.push_back(data.edges.size());
+    }
+  } else {
+    data.rebuilt = true;
+    for (const auto& color : GreedyColoring(nPoint, nEdge, node0, node1)) {
+      data.edges.insert(data.edges.end(), color.begin(), color.end());
+      data.begin.push_back(data.edges.size());
+    }
+  }
+  return data;
+}
+
 /*--- Slots of the staging buffers of the data that comes from the host. ---*/
 enum Slot {
   SLOT_NORMAL, SLOT_COORD, SLOT_PRIMITIVES, SLOT_GRAD_RECON, SLOT_GRAD_PRIM, SLOT_LIMITER, SLOT_LAMBDA, SLOT_SENSOR, SLOT_LAPLACIAN, SLOT_ROE_DISSIP, SLOT_GRID_VEL,
@@ -326,21 +346,10 @@ CEdgeFluxDevice::CEdgeFluxDevice(size_t nPoint, size_t nEdge, const unsigned lon
   impl->nEdge = nEdge;
 
   /*--- The colouring of the host, in the order it has, or ours. ---*/
-  std::vector<uint32_t> concatenated;
-  concatenated.reserve(nEdge);
-  impl->colorBegin.assign(1, 0);
-  if (ValidColoring(colors, nPoint, nEdge, node0, node1)) {
-    for (const auto& color : colors) {
-      concatenated.insert(concatenated.end(), color.edges, color.edges + color.size);
-      impl->colorBegin.push_back(concatenated.size());
-    }
-  } else {
-    impl->rebuilt = true;
-    for (const auto& color : GreedyColoring(nPoint, nEdge, node0, node1)) {
-      concatenated.insert(concatenated.end(), color.begin(), color.end());
-      impl->colorBegin.push_back(concatenated.size());
-    }
-  }
+  auto coloring = BuildEdgeColoring(nPoint, nEdge, node0, node1, colors);
+  impl->rebuilt = coloring.rebuilt;
+  impl->colorBegin = std::move(coloring.begin);
+  const auto& concatenated = coloring.edges;
 
   impl->node0.Upload(node0, nEdge);
   impl->node1.Upload(node1, nEdge);

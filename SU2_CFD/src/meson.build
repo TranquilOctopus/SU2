@@ -119,6 +119,7 @@ su2_cfd_src += files(['solvers/CSolverFactory.cpp',
                       'solvers/CTransLMSolver.cpp',
                       'solvers/CTurbSolver.cpp',
                       'solvers/CTurbSASolver.cpp',
+                      'solvers/CTurbSASolverDevice.cpp',
                       'solvers/CTurbSSTSolver.cpp',
                       'solvers/CFEASolverBase.cpp',
                       'solvers/CGradientSmoothingSolver.cpp'])
@@ -215,7 +216,8 @@ if get_option('enable-cuda')
                              'numerics_simd/edgeFluxDeviceCheck.cu',
                              'numerics/turbulent/saDeviceCheck.cu',
                              'numerics_simd/computeEdgeFluxesGPU.cu',
-                             'solvers/CFlowStateDevice.cu'])
+                             'solvers/CFlowStateDevice.cu',
+                             'solvers/CTurbSADevice.cu'])
   foreach arg : su2_cpp_args
     if arg.startswith('-D') or arg.startswith('-U')
       su2_cfd_cuda_args += arg

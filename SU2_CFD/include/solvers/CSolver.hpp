@@ -59,6 +59,8 @@
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 #include "../limiters/CLimiterDetails.hpp"
 #include "../variables/CVariable.hpp"
+#include "CFlowDeviceData.hpp"
+#include "CFlowStateDevice.hpp"
 
 #include "../output/CTurboOutput.hpp"
 
@@ -658,6 +660,18 @@ public:
    * \brief Declares that the host wrote the solution (multigrid prolongation), the device copy is stale.
    */
   virtual void SolutionModifiedOnHost() {}
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*!
+   * \brief The device mirrors of the primitives, gradients and limiters of a flow solver of the finest grid, null for
+   *        the solvers that have none (or before the first offloaded call). The turbulence models read them to run on
+   *        the device what the flow already has there.
+   */
+  virtual CFlowDeviceData* GetFlowDeviceData() { return nullptr; }
+
+  /*! \brief The device state of a flow solver with CUDA_OFFLOAD= (FLUXES), null for the others. */
+  virtual flow_gpu::CFlowStateDevice* GetFlowStateDevice() { return nullptr; }
+#endif
 
   /*!
    * \brief Set the new solution variables to the current solution value for classical RK.

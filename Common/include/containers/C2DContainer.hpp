@@ -116,7 +116,7 @@ class AccessorImpl {
    * to "MOVE" those fields, i.e. copy and set "other" appropriately.
    */
 #define CUSTOM_CTOR_AND_DTOR_BASE(INIT, MOVE)              \
-  AccessorImpl() noexcept : m_data(nullptr) { INIT; }      \
+  SU2_HOST_DEVICE AccessorImpl() noexcept : m_data(nullptr) { INIT; } \
                                                            \
   AccessorImpl(AccessorImpl&& other) noexcept {            \
     MOVE;                                                  \

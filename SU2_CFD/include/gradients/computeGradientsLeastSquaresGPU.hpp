@@ -36,6 +36,7 @@
 
 #include "../../../Common/include/containers/CDeviceMirror.hpp"
 #include "../../../Common/include/geometry/CGeometryDevice.hpp"
+#include "../../../Common/include/option_structure.hpp"
 #include "../solvers/CFlowDeviceData.hpp"
 #include "computeGradientsGreenGaussGPU.hpp"
 
@@ -131,6 +132,39 @@ inline void ComputeGradientsLeastSquares(CFlowDeviceData& data, const CGeometryD
   } else {
     grad.ToHostRowPrefix(nVarGrad * nDim, nVarStore * nDim);
   }
+}
+
+/*!
+ * @brief The gradient of any field that is on the device (the primitives of the flow, the solution of a turbulence
+ *        model...): Green-Gauss or least squares at the domain points, the symmetry and Euler wall corrections, and the
+ *        halo exchange, all on the device with the kernels of the flow gradients (which are generic: a field, its row
+ *        length, a range of variables). Nothing is copied to or from the host.
+ * @note Called by a single thread of every rank (collective). Synchronous. The markers that contribute to Green-Gauss
+ *       are those of the CPU implementation (not the internal, near-field and periodic ones).
+ * @param[in] geometry - Device copy of the finest grid.
+ * @param[in] leastSquares - Least squares (weighted or not) instead of Green-Gauss.
+ * @param[in] weighted - Inverse-distance weights (least squares).
+ * @param[in] field - Device array, one row of length fieldLd per point (all points).
+ * @param[in] fieldLd - Row length of the field.
+ * @param[out] grad - Device array (point, variable, dimension) with nVar variables per point, all points.
+ * @param[in] nVar - Number of variables of the field that have a gradient (the first ones), and stored per point.
+ * @param[in] idxVel - Variable index where a velocity starts (for the symmetry correction), -1 if all are scalars.
+ */
+inline void ComputeFieldGradient(const CGeometryDevice& geometry, bool leastSquares, bool weighted,
+                                 const su2double* field, size_t fieldLd, su2double* grad, size_t nVar, int idxVel) {
+  const size_t nDim = geometry.GetnDim();
+  if (leastSquares) {
+    ComputeLeastSquaresDomain(geometry, nDim, weighted, field, fieldLd, grad, nVar, 0, nVar);
+  } else {
+    std::vector<char> useMarker(geometry.GetnMarker());
+    for (size_t iMarker = 0; iMarker < useMarker.size(); ++iMarker) {
+      const auto kind = geometry.GetMarker(iMarker).kindBC;
+      useMarker[iMarker] = !((kind == INTERNAL_BOUNDARY) || (kind == NEARFIELD_BOUNDARY) || (kind == PERIODIC_BOUNDARY));
+    }
+    gg_gpu::ComputeGreenGaussDomain(geometry, nDim, field, fieldLd, grad, nVar, 0, nVar, useMarker);
+  }
+  gg_gpu::CorrectGradientsSymmetry(geometry, nDim, grad, nVar, 0, nVar, idxVel);
+  geometry.GetHalo().Exchange(grad, nVar * nDim, nVar * nDim);
 }
 
 }  // namespace ls_gpu
