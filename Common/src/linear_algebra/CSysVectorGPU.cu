@@ -45,31 +45,49 @@ namespace {
  */
 constexpr unsigned int DOT_THREADS_PER_BLOCK = 256;
 constexpr unsigned int DOT_WARPS_PER_BLOCK = DOT_THREADS_PER_BLOCK / 32u;
+/*! \brief Upper bound of the grid of the reductions (the grid is a function of the vector size only). */
+constexpr unsigned long DOT_MAX_BLOCKS = 1024;
 
 /*!
- * \brief Single dot product result[0] = <x, y>, same single-pass grid-stride + warp-shuffle +
- *        block-combine + atomicAdd reduction as MultiDotKernel (see its comment), specialized for
- *        the one-running-sum case: no per-thread array, no dynamic shared memory, just a plain
- *        register accumulator and a small static warpSums buffer.
+ * \brief Retirement protocol shared by the reductions: every block publishes its partial results to global memory,
+ *        and the block that retires last (the counter says so) combines them. The counter is an integer, so
+ *        the atomic does not influence the numbers, it only decides which block does the final pass, and that
+ *        pass reads the partials in a fixed order. The counter wraps to zero by itself (atomicInc), so the
+ *        next launch finds it ready and no memset is needed in front of the kernels.
+ * \note Must be called by every thread of the block after it wrote its partial results.
+ */
+__device__ __forceinline__ bool LastBlockToFinish(unsigned int* counter) {
+  __shared__ bool isLast;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) isLast = (atomicInc(counter, gridDim.x - 1) == gridDim.x - 1);
+  __syncthreads();
+  if (isLast) __threadfence();
+  return isLast;
+}
+
+/*!
+ * \brief Single dot product result[0] = <x, y>. Deterministic: every thread sums a fixed set of elements in a fixed
+ *        order (grid-stride loop), the warps combine by a fixed shuffle tree, the warps of a block by a fixed
+ *        loop, and the per-block partial sums are added in the order of the blocks by the last block. For a given
+ *        size (and so grid) the result does not depend on the scheduling. No floating point atomics.
  */
 template <class ScalarType>
 __global__ void DotKernel(const ScalarType* __restrict__ x, const ScalarType* __restrict__ y, unsigned long size,
+                          ScalarType* __restrict__ partial, unsigned int* __restrict__ counter,
                           ScalarType* __restrict__ result) {
+  __shared__ ScalarType warpSums[DOT_WARPS_PER_BLOCK];
+  const unsigned int lane = threadIdx.x % 32u;
+  const unsigned int warpId = threadIdx.x / 32u;
+
   ScalarType sum = 0;
   const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
   for (auto k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; k < size; k += stride) {
     sum += x[k] * y[k];
   }
 
-  /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's true sum. ---*/
+  /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's sum. ---*/
   for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
-
-  /*--- Block-level combine: warp leaders stage their partials in static shared memory, thread 0
-   * sums them and issues the one atomicAdd this block contributes to the global result
-   * (pre-zeroed by the caller). ---*/
-  __shared__ ScalarType warpSums[DOT_WARPS_PER_BLOCK];
-  const unsigned int lane = threadIdx.x % 32u;
-  const unsigned int warpId = threadIdx.x / 32u;
 
   if (lane == 0) warpSums[warpId] = sum;
   __syncthreads();
@@ -77,7 +95,21 @@ __global__ void DotKernel(const ScalarType* __restrict__ x, const ScalarType* __
   if (threadIdx.x == 0) {
     ScalarType blockSum = 0;
     for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) blockSum += warpSums[w];
-    atomicAdd(result, blockSum);
+    partial[blockIdx.x] = blockSum;
+  }
+
+  if (!LastBlockToFinish(counter)) return;
+
+  /*--- Last block: thread t adds the partials t, t + blockDim, ... (in that order), then the same tree as above. ---*/
+  sum = 0;
+  for (unsigned int b = threadIdx.x; b < gridDim.x; b += blockDim.x) sum += __ldcg(&partial[b]);
+  for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+  if (lane == 0) warpSums[warpId] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    ScalarType total = 0;
+    for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) total += warpSums[w];
+    result[0] = total;
   }
 }
 
@@ -92,6 +124,7 @@ __global__ void DotKernel(const ScalarType* __restrict__ x, const ScalarType* __
  *        rather than silently truncating if a caller ever needs more.
  */
 constexpr unsigned int MULTIDOT_MAX_NM = 1024;
+constexpr size_t MULTIDOT_MAX_BLOCKS = DOT_MAX_BLOCKS;
 
 /*!
  * \brief Caps on the individual vector counts n and m, bounding the fixed-size pointer arrays
@@ -121,9 +154,11 @@ struct MultiDotPointers {
  * \note Each thread accumulates its own private running aCount*bCount sums while striding over k
  *       (kept in thread-local storage, capped at MULTIDOT_MAX_NM - small enough that it should
  *       stay resident in registers or L1 for realistic shapes, cheap either way next to the
- *       K-length main loop's DRAM traffic). Only after that loop do threads combine: a
- *       warp-shuffle reduction, then one shared-memory combine and one atomicAdd per (a,b) per
- *       block, so total atomics are O(aCount*bCount * numBlocks), not O(aCount*bCount * size).
+ *       K-length main loop's DRAM traffic). Only after that loop do threads combine, in a fixed
+ *       order and without floating point atomics: a warp-shuffle tree, then the warps of the block
+ *       are added in order (one thread per entry) into the block's row of partial sums, and the
+ *       last block to finish adds the rows in the order of the blocks (see LastBlockToFinish). The
+ *       result depends on the size (which fixes the grid) and not on the scheduling.
  * \note A is the "large" argument (up to MULTIDOT_MAX_VEC_LARGE), B the "small" one (up to
  *       MULTIDOT_MAX_VEC_SMALL) - the caller (multiDotGPU) is responsible for putting the larger
  *       of its two vector counts into A, and transposing the result back if it had to swap.
@@ -131,7 +166,8 @@ struct MultiDotPointers {
 template <class ScalarType>
 __global__ void MultiDotKernel(MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_LARGE> A, unsigned int aCount,
                                MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_SMALL> B, unsigned int bCount,
-                               unsigned long size, ScalarType* __restrict__ D) {
+                               unsigned long size, ScalarType* __restrict__ partial,
+                               unsigned int* __restrict__ counter, ScalarType* __restrict__ D) {
   const unsigned int nm = aCount * bCount;
 
   ScalarType local[MULTIDOT_MAX_NM];
@@ -145,16 +181,15 @@ __global__ void MultiDotKernel(MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_LAR
     }
   }
 
-  /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's true sum. ---*/
+  /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's sum. ---*/
   for (unsigned int t = 0; t < nm; ++t) {
     ScalarType val = local[t];
     for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
     local[t] = val;
   }
 
-  /*--- Block-level combine: warp leaders stage their partials in shared memory, thread 0 sums
-   * them and issues the one atomicAdd per (i,j) this block contributes to the global result
-   * (pre-zeroed by the caller). ---*/
+  /*--- Block-level combine: warp leaders stage their sums in shared memory, then thread t adds, in the order of
+   * the warps, the sums of entry t (and t + blockDim, ...) into this block's row of the partial sums. ---*/
   extern __shared__ __align__(sizeof(double)) char smem[];
   auto* warpPartials = reinterpret_cast<ScalarType*>(smem);
   const unsigned int lane = threadIdx.x % 32u;
@@ -166,12 +201,22 @@ __global__ void MultiDotKernel(MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_LAR
   }
   __syncthreads();
 
-  if (threadIdx.x == 0) {
-    for (unsigned int t = 0; t < nm; ++t) {
-      ScalarType sum = 0;
-      for (unsigned int w = 0; w < warpsPerBlock; ++w) sum += warpPartials[w * nm + t];
-      atomicAdd(&D[t], sum);
+  for (unsigned int t = threadIdx.x; t < nm; t += blockDim.x) {
+    ScalarType sum = 0;
+    for (unsigned int w = 0; w < warpsPerBlock; ++w) sum += warpPartials[w * nm + t];
+    partial[static_cast<unsigned long>(blockIdx.x) * nm + t] = sum;
+  }
+
+  if (!LastBlockToFinish(counter)) return;
+
+  /*--- Last block: one warp per entry, lane l adds the rows l, l + 32, ... in order, then the shuffle tree. ---*/
+  for (unsigned int t = warpId; t < nm; t += warpsPerBlock) {
+    ScalarType sum = 0;
+    for (unsigned int blk = lane; blk < gridDim.x; blk += 32u) {
+      sum += __ldcg(&partial[static_cast<unsigned long>(blk) * nm + t]);
     }
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+    if (lane == 0) D[t] = sum;
   }
 }
 
@@ -284,15 +329,22 @@ ScalarType CSysVector<ScalarType>::dotGPU(const CSysVector& other) const {
   SU2_ZONE_SCOPED
   /*--- Both operands are already on the device, the caller owns the transfers. This reduces over
    * MPI, so it must be called by a single thread (see SU2_DEVICE_REGION). ---*/
+  /*--- The per-block partial sums, the counter of the blocks that finished (zero between launches, see
+   * LastBlockToFinish, so no memset is needed) and the result, all allocated once. ---*/
   static ScalarType* d_result = nullptr;
-  if (d_result == nullptr) gpuErrChk(cudaMalloc(&d_result, sizeof(ScalarType)));
+  static ScalarType* d_partial = nullptr;
+  static unsigned int* d_counter = nullptr;
+  if (d_result == nullptr) {
+    gpuErrChk(cudaMalloc(&d_result, sizeof(ScalarType)));
+    gpuErrChk(cudaMalloc(&d_partial, DOT_MAX_BLOCKS * sizeof(ScalarType)));
+    gpuErrChk(cudaMalloc(&d_counter, sizeof(unsigned int)));
+    gpuErrChk(cudaMemset(d_counter, 0, sizeof(unsigned int)));
+  }
 
-  gpuErrChk(cudaMemsetAsync(d_result, 0, sizeof(ScalarType)));
-
-  const auto blocks = static_cast<unsigned int>(
-      std::min<unsigned long>((nElmDomain + DOT_THREADS_PER_BLOCK - 1) / DOT_THREADS_PER_BLOCK, 1024));
+  const auto blocks = static_cast<unsigned int>(std::max<unsigned long>(
+      1, std::min<unsigned long>((nElmDomain + DOT_THREADS_PER_BLOCK - 1) / DOT_THREADS_PER_BLOCK, DOT_MAX_BLOCKS)));
   DotKernel<ScalarType><<<blocks, DOT_THREADS_PER_BLOCK>>>(GetDevicePointer(), other.GetDevicePointer(), nElmDomain,
-                                                           d_result);
+                                                           d_partial, d_counter, d_result);
 
   ScalarType local_dot = ScalarType(0);
   gpuErrChk(cudaMemcpyAsync(&local_dot, d_result, sizeof(ScalarType), cudaMemcpyDeviceToHost));
@@ -346,17 +398,29 @@ su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSys
    * by-value launch parameters (see MultiDotPointers/MULTIDOT_MAX_VEC_LARGE/SMALL). ---*/
   struct Workspace {
     ScalarType* d_D = nullptr;
+    ScalarType* d_partial = nullptr;  /*!< One row of nm partial sums per block. */
+    unsigned int* d_counter = nullptr;
     size_t capacity = 0;
 
     void EnsureCapacity(size_t nm) {
+      if (d_counter == nullptr) {
+        gpuErrChk(cudaMalloc(&d_counter, sizeof(unsigned int)));
+        gpuErrChk(cudaMemset(d_counter, 0, sizeof(unsigned int)));
+      }
       if (nm > capacity) {
         cudaFree(d_D);
+        cudaFree(d_partial);
         gpuErrChk(cudaMalloc(&d_D, nm * sizeof(ScalarType)));
+        gpuErrChk(cudaMalloc(&d_partial, nm * MULTIDOT_MAX_BLOCKS * sizeof(ScalarType)));
         capacity = nm;
       }
     }
 
-    ~Workspace() { cudaFree(d_D); }
+    ~Workspace() {
+      cudaFree(d_D);
+      cudaFree(d_partial);
+      cudaFree(d_counter);
+    }
   };
   static Workspace ws;
   ws.EnsureCapacity(nm);
@@ -371,10 +435,9 @@ su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSys
     for (size_t j = 0; j < n; ++j) bPtrs.ptr[j] = V[i0 + j].GetDevicePointer();
   }
 
-  gpuErrChk(cudaMemsetAsync(ws.d_D, 0, nm * sizeof(ScalarType)));
-
   constexpr unsigned int threadsPerBlock = 256;
-  const auto blocks = static_cast<unsigned int>(std::min<size_t>((size + threadsPerBlock - 1) / threadsPerBlock, 1024));
+  const auto blocks = static_cast<unsigned int>(
+      std::max<size_t>(1, std::min<size_t>((size + threadsPerBlock - 1) / threadsPerBlock, MULTIDOT_MAX_BLOCKS)));
   const auto sharedBytes = static_cast<size_t>(threadsPerBlock / 32u) * nm * sizeof(ScalarType);
 
   /*--- sharedBytes can exceed the default 48KB static shared-memory limit for large nm (the
@@ -389,7 +452,8 @@ su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSys
   }
 
   MultiDotKernel<ScalarType><<<blocks, threadsPerBlock, sharedBytes>>>(
-      aPtrs, static_cast<unsigned int>(aCount), bPtrs, static_cast<unsigned int>(bCount), size, ws.d_D);
+      aPtrs, static_cast<unsigned int>(aCount), bPtrs, static_cast<unsigned int>(bCount), size, ws.d_partial,
+      ws.d_counter, ws.d_D);
 
   if (!swap) {
     gpuErrChk(cudaMemcpyAsync(local.data(), ws.d_D, nm * sizeof(ScalarType), cudaMemcpyDeviceToHost));
