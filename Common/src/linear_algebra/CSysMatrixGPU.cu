@@ -1167,9 +1167,10 @@ inline std::vector<uint2> BuildSyncFreeChunks(const std::vector<su2uint>& level_
  *        kWarpsPerLevelChunk warps per chunk of an average level (the parallelism the dependencies offer), at least
  *        kMinWarps and at most what fits the GPU. SU2_GPU_ILU_SF_WARPS=n overrides the number of warps (tuning).
  */
-template <class K>
+template <int N, class K>
 inline unsigned SyncFreeBlocks(K kernel, unsigned long nChunks, unsigned long nLevels) {
-  constexpr unsigned long kWarpsPerLevelChunk = 8, kMinWarps = 32;
+  /*--- Measured: the best is about 16 for nVar = 1 (32 rows per chunk) and 4 to 8 for the others. ---*/
+  constexpr unsigned long kWarpsPerLevelChunk = N == 1 ? 16 : 6, kMinWarps = 32;
   int dev = 0, nSM = 1, perSM = 1;
   gpuErrChk(cudaGetDevice(&dev));
   gpuErrChk(cudaDeviceGetAttribute(&nSM, cudaDevAttrMultiProcessorCount, dev));
@@ -1177,7 +1178,9 @@ inline unsigned SyncFreeBlocks(K kernel, unsigned long nChunks, unsigned long nL
   const unsigned long maxBlocks = static_cast<unsigned long>(std::max(nSM, 1)) * std::max(perSM, 1);
   const unsigned wpb = kSyncFreeThreads / 32;
   const unsigned long perLevel = (nChunks + std::max(nLevels, 1ul) - 1) / std::max(nLevels, 1ul);
-  unsigned long warps = std::max(kMinWarps, kWarpsPerLevelChunk * perLevel);
+  unsigned long factor = kWarpsPerLevelChunk;
+  if (const char* e = std::getenv("SU2_GPU_ILU_SF_FACTOR")) factor = std::max(1l, std::atol(e));
+  unsigned long warps = std::max(kMinWarps, factor * perLevel);
   if (const char* e = std::getenv("SU2_GPU_ILU_SF_WARPS")) warps = std::max(1l, std::atol(e));
   warps = std::min<unsigned long>(warps, nChunks);
   return static_cast<unsigned>(std::min<unsigned long>(maxBlocks, std::max<unsigned long>(1, (warps + wpb - 1) / wpb)));
@@ -1233,9 +1236,9 @@ void LaunchIluSyncFree(cudaStream_t stream, const uint4* rec_l, const uint4* rec
   IluSyncFreeFillKernel<ScalarType><<<fillBlocks, 256, 0, stream>>>(nullptr, 0, tmp, n, tickets);
   const auto fwd = IluForwardSyncFreeKernel<ScalarType, N>;
   const auto bwd = IluBackwardSyncFreeKernel<ScalarType, N>;
-  fwd<<<SyncFreeBlocks(fwd, nChunks, nLevels), kSyncFreeThreads, 0, stream>>>(rec_l, chunks, nChunks, M, slots, tmp, tickets);
+  fwd<<<SyncFreeBlocks<N>(fwd, nChunks, nLevels), kSyncFreeThreads, 0, stream>>>(rec_l, chunks, nChunks, M, slots, tmp, tickets);
   IluSyncFreeFillKernel<ScalarType><<<fillBlocks, 256, 0, stream>>>(slots, 1, nullptr, n, nullptr);
-  bwd<<<SyncFreeBlocks(bwd, nChunks, nLevels), kSyncFreeThreads, 0, stream>>>(rec_u, chunks, nChunks, nRows, M, slots, tmp,
+  bwd<<<SyncFreeBlocks<N>(bwd, nChunks, nLevels), kSyncFreeThreads, 0, stream>>>(rec_u, chunks, nChunks, nRows, M, slots, tmp,
                                                                      tickets);
 }
 
