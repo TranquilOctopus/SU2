@@ -177,6 +177,8 @@ CSysMatrix<ScalarType>::~CSysMatrix() {
     GPUMemoryAllocation::gpu_free(d_invM);
     GPUMemoryAllocation::gpu_free(d_ilu_color_idx);
     GPUMemoryAllocation::gpu_free(d_precond_level_idx);
+    GPUMemoryAllocation::gpu_free(d_precond_rec_l);
+    GPUMemoryAllocation::gpu_free(d_precond_rec_u);
 #ifdef SU2_ENABLE_CUDA_KERNELS
     if constexpr (su2_gpu_capable_v<ScalarType>) {
       if (join != nullptr) ReleaseDeviceJoin();

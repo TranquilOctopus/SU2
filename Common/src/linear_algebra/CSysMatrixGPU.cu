@@ -602,6 +602,16 @@ __global__ void IluFactorColorPackedKernel(const su2uint* __restrict__ color_idx
   M.d[iRow * blockSize + tid] = inv;
 }
 
+/*! \brief rec[pos] = {row, first, end, 0} of the row at position pos of the level table, with the range in
+ *         the given row pointer array, see CSysMatrix::d_precond_rec_l. */
+__global__ void BuildLevelRecordsKernel(const su2uint* __restrict__ level_idx, unsigned long n,
+                                        const su2uint* __restrict__ row_ptr, uint4* __restrict__ rec) {
+  const unsigned long pos = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pos >= n) return;
+  const su2uint iRow = level_idx[pos];
+  rec[pos] = make_uint4(iRow, row_ptr[iRow], row_ptr[iRow + 1], 0u);
+}
+
 /*!
  * \brief Packed version of IluForwardKernel, (L+I).prod = vec for the rows of one level.
  * \note The loads that do not depend on each other are issued together: the factor blocks of a
@@ -610,7 +620,7 @@ __global__ void IluFactorColorPackedKernel(const su2uint* __restrict__ color_idx
  *       increasing k, then j = 0..nVar-1 across the group).
  */
 template <class ScalarType, int NVAR>
-__global__ void IluForwardPackedKernel(const su2uint* __restrict__ level_idx, unsigned long level_begin,
+__global__ void IluForwardPackedKernel(const uint4* __restrict__ rec, unsigned long level_begin,
                                        unsigned long level_size, DeviceLDU<ScalarType> M, ScalarType* const* io) {
   const PackedRowLane<NVAR> L;
   if (!L.active || L.row >= level_size) return;
@@ -619,10 +629,11 @@ __global__ void IluForwardPackedKernel(const su2uint* __restrict__ level_idx, un
   const ScalarType* __restrict__ vec = io[0];
   ScalarType* __restrict__ prod = io[1];
 
-  const unsigned long iRow = __ldg(level_idx + level_begin + L.row);
+  const uint4 rr = __ldg(rec + level_begin + L.row);
+  const unsigned long iRow = rr.x;
   const unsigned iVar = L.entry / NVAR, jVar = L.entry % NVAR;
-  const auto kb = __ldg(M.row_ptr_l + iRow);
-  const auto ke = __ldg(M.row_ptr_l + iRow + 1);
+  const auto kb = rr.y;
+  const auto ke = rr.z;
   const ScalarType rhs = vec[iRow * NVAR + iVar];
 
   ScalarType acc = 0;
@@ -658,7 +669,7 @@ __global__ void IluForwardPackedKernel(const su2uint* __restrict__ level_idx, un
  * \note Columns at or beyond nRows (halos) end the row's sum, as the break of the old kernel does.
  */
 template <class ScalarType, int NVAR>
-__global__ void IluBackwardPackedKernel(const su2uint* __restrict__ level_idx, unsigned long level_begin,
+__global__ void IluBackwardPackedKernel(const uint4* __restrict__ rec, unsigned long level_begin,
                                         unsigned long level_size, unsigned long nRows, DeviceLDU<ScalarType> M,
                                         ScalarType* const* io) {
   const PackedRowLane<NVAR> L;
@@ -667,10 +678,11 @@ __global__ void IluBackwardPackedKernel(const su2uint* __restrict__ level_idx, u
   constexpr unsigned long blockSize = NVAR * NVAR;
   ScalarType* __restrict__ prod = io[0];
 
-  const unsigned long iRow = __ldg(level_idx + level_begin + L.row);
+  const uint4 rr = __ldg(rec + level_begin + L.row);
+  const unsigned long iRow = rr.x;
   const unsigned iVar = L.entry / NVAR, jVar = L.entry % NVAR;
-  const auto kb = __ldg(M.row_ptr_u + iRow);
-  const auto ke = __ldg(M.row_ptr_u + iRow + 1);
+  const auto kb = rr.y;
+  const auto ke = rr.z;
   const ScalarType dblk = __ldg(M.d + iRow * blockSize + L.entry);
   const ScalarType rhs = prod[iRow * NVAR + iVar];
 
@@ -1054,6 +1066,19 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
     SU2_ZONE_SCOPED_N("ILU graph capture")
 
     const bool legacy = IluLegacyKernels();
+    if (!legacy && d_precond_rec_l == nullptr) {
+      const size_t n = precond_level_ptr.back();
+      d_precond_rec_l = GPUMemoryAllocation::gpu_alloc<su2uint>(4 * n * sizeof(su2uint));
+      d_precond_rec_u = GPUMemoryAllocation::gpu_alloc<su2uint>(4 * n * sizeof(su2uint));
+      const unsigned blocks = static_cast<unsigned>((n + 127) / 128);
+      if (n > 0) {
+        BuildLevelRecordsKernel<<<blocks, 128, 0, aux_stream>>>(d_precond_level_idx, n, M.row_ptr_l,
+                                                                 reinterpret_cast<uint4*>(d_precond_rec_l));
+        BuildLevelRecordsKernel<<<blocks, 128, 0, aux_stream>>>(d_precond_level_idx, n, M.row_ptr_u,
+                                                                 reinterpret_cast<uint4*>(d_precond_rec_u));
+      }
+      gpuErrChk(cudaStreamSynchronize(aux_stream));
+    }
     cudaGraph_t graph;
     gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
 
@@ -1071,7 +1096,8 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
             const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
             const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
             IluForwardPackedKernel<ScalarType, N><<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0,
-                                                    aux_stream>>>(d_precond_level_idx, begin, size, M, d_precond_ptrs);
+                                                    aux_stream>>>(reinterpret_cast<const uint4*>(d_precond_rec_l),
+                                                                  begin, size, M, d_precond_ptrs);
           })) {
         continue;
       }
@@ -1093,7 +1119,7 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
             const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
             IluBackwardPackedKernel<ScalarType, N>
                 <<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, aux_stream>>>(
-                    d_precond_level_idx, begin, size, nPointDomain, M, d_precond_ptrs + 1);
+                    reinterpret_cast<const uint4*>(d_precond_rec_u), begin, size, nPointDomain, M, d_precond_ptrs + 1);
           })) {
         continue;
       }

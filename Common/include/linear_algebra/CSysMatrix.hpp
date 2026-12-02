@@ -430,6 +430,12 @@ class CSysMatrix {
   vector<su2uint> precond_level_ptr;      /*!< \brief Start of each level in d_precond_level_idx, size nLevels+1. */
   su2uint* d_precond_level_idx = nullptr; /*!< \brief Row indices, grouped by level. */
 
+  /*!< \brief For every position of d_precond_level_idx, four su2uint {row, first, end, 0}: the row and its
+   * range in the L (resp. U) pattern. One 16 byte load then replaces the chain level index -> row pointer in
+   * the packed ILU triangular solves. Built on first use by ComputeILUPreconditionerGPU. */
+  mutable su2uint* d_precond_rec_l = nullptr;
+  mutable su2uint* d_precond_rec_u = nullptr;
+
   /*--- The per-color (factorization) and per-level (triangular solves) kernel launch sequences
    * are identical on every call: same grid/block sizes, same device pointers (all fixed members,
    * allocated once). Each is captured once into a CUDA graph and replayed to remove
