@@ -484,26 +484,27 @@ __device__ FORCEINLINE T GroupShfl(unsigned mask, T v, unsigned src) {
   }
 }
 
-/*! \brief Where a thread sits in the packed layout of a kernel with NVAR*NVAR lanes per row. */
+/*! \brief Where a thread sits in the packed layout of a kernel with NVAR*NVAR lanes per row, of which the
+ *         warp uses rowsPerWarp (at most 32 / (NVAR*NVAR), fewer for narrow launches, see PackedRowsPerWarp). */
 template <int NVAR>
 struct PackedRowLane {
   static constexpr unsigned G = NVAR * NVAR;
-  static constexpr unsigned rowsPerWarp = 32 / G;
+  static constexpr unsigned maxRowsPerWarp = 32 / G;
   bool active;       /*!< \brief false for the lanes of a warp that do not fit a whole row. */
   unsigned long row; /*!< \brief Index of the row within the launch (level or color). */
   unsigned base;     /*!< \brief First lane of this row's group within the warp. */
   unsigned mask;     /*!< \brief Lane mask of this row's group. */
   unsigned entry;    /*!< \brief Block entry owned by the lane, iVar * NVAR + jVar. */
 
-  __device__ FORCEINLINE PackedRowLane() {
+  __device__ FORCEINLINE PackedRowLane(unsigned rowsPerWarp) {
     const unsigned lane = threadIdx.x & 31u;
     const unsigned warp = threadIdx.x >> 5;
-    const unsigned slot = lane / G;
+    const unsigned slot = lane / G;  // < maxRowsPerWarp, only the first rowsPerWarp slots work
     base = slot * G;
     entry = lane - base;
     mask = (G == 32u) ? 0xffffffffu : (((1u << G) - 1u) << base);
     row = (static_cast<unsigned long>(blockIdx.x) * (blockDim.x >> 5) + warp) * rowsPerWarp + slot;
-    active = slot < rowsPerWarp;
+    active = slot < rowsPerWarp && slot < maxRowsPerWarp;
   }
 };
 
@@ -517,8 +518,8 @@ struct PackedRowLane {
 template <class ScalarType, int NVAR>
 __global__ void IluFactorColorPackedKernel(const su2uint* __restrict__ color_idx, unsigned long color_begin,
                                            unsigned long color_size, unsigned long nRows, DeviceLDU<ScalarType> A,
-                                           DeviceLDU<ScalarType> M) {
-  const PackedRowLane<NVAR> L;
+                                           DeviceLDU<ScalarType> M, unsigned rowsPerWarp) {
+  const PackedRowLane<NVAR> L(rowsPerWarp);
   if (!L.active || L.row >= color_size) return;
 
   constexpr unsigned long blockSize = NVAR * NVAR;
@@ -621,8 +622,9 @@ __global__ void BuildLevelRecordsKernel(const su2uint* __restrict__ level_idx, u
  */
 template <class ScalarType, int NVAR>
 __global__ void IluForwardPackedKernel(const uint4* __restrict__ rec, unsigned long level_begin,
-                                       unsigned long level_size, DeviceLDU<ScalarType> M, ScalarType* const* io) {
-  const PackedRowLane<NVAR> L;
+                                       unsigned long level_size, DeviceLDU<ScalarType> M, ScalarType* const* io,
+                                       unsigned rowsPerWarp) {
+  const PackedRowLane<NVAR> L(rowsPerWarp);
   if (!L.active || L.row >= level_size) return;
 
   constexpr unsigned long blockSize = NVAR * NVAR;
@@ -671,8 +673,8 @@ __global__ void IluForwardPackedKernel(const uint4* __restrict__ rec, unsigned l
 template <class ScalarType, int NVAR>
 __global__ void IluBackwardPackedKernel(const uint4* __restrict__ rec, unsigned long level_begin,
                                         unsigned long level_size, unsigned long nRows, DeviceLDU<ScalarType> M,
-                                        ScalarType* const* io) {
-  const PackedRowLane<NVAR> L;
+                                        ScalarType* const* io, unsigned rowsPerWarp) {
+  const PackedRowLane<NVAR> L(rowsPerWarp);
   if (!L.active || L.row >= level_size) return;
 
   constexpr unsigned long blockSize = NVAR * NVAR;
@@ -846,6 +848,23 @@ inline unsigned PackedWarpsPerBlock(unsigned long rows, unsigned rowsPerWarp) {
   return static_cast<unsigned>(std::min(4ul, std::max(1ul, (warps + perSM - 1) / perSM)));
 }
 
+/*!
+ * \brief Rows per warp of a packed launch over \p rows rows, at most \p maxRowsPerWarp. Rows packed into one
+ *        warp advance together (a warp waits for its slowest row and diverges where rows differ in length),
+ *        so a launch that does not have enough rows to give every SM warpsPerSM warps gets fewer rows per warp
+ *        instead, down to one row per warp (the old one-row-per-block behaviour).
+ */
+inline unsigned PackedRowsPerWarp(unsigned long rows, unsigned maxRowsPerWarp, unsigned warpsPerSM) {
+  static const int nSM = [] {
+    int dev = 0, n = 1;
+    if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    return std::max(n, 1);
+  }();
+  const unsigned long target = static_cast<unsigned long>(warpsPerSM) * static_cast<unsigned long>(nSM);
+  const unsigned long rpw = (rows + target - 1) / target;
+  return static_cast<unsigned>(std::min<unsigned long>(maxRowsPerWarp, std::max(1ul, rpw)));
+}
+
 /*! \brief Calls f(std::integral_constant<int, nVar>) for the nVar that have a packed ILU layout
  *         (nVar*nVar lanes fit a warp), returns false for the others. */
 template <class F>
@@ -965,12 +984,13 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
   auto launchFactor = [&](const su2uint* idx, unsigned long begin, unsigned long size) {
     if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
           constexpr int N = decltype(nv)::value;
-          constexpr unsigned rowsPerWarp = 32 / (N * N);
+          const unsigned rowsPerWarp = PackedRowsPerWarp(size, 32 / (N * N), 4);
           const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
           const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
           IluFactorColorPackedKernel<ScalarType, N>
               <<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, aux_stream>>>(idx, begin, size,
-                                                                                            nPointDomain, A, M);
+                                                                                            nPointDomain, A, M,
+                                                                                            rowsPerWarp);
         })) {
       return;
     }
@@ -1092,12 +1112,12 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
       if (size == 0) continue;
       if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
             constexpr int N = decltype(nv)::value;
-            constexpr unsigned rowsPerWarp = 32 / (N * N);
+            const unsigned rowsPerWarp = PackedRowsPerWarp(size, 32 / (N * N), 1);
             const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
             const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
             IluForwardPackedKernel<ScalarType, N><<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0,
                                                     aux_stream>>>(reinterpret_cast<const uint4*>(d_precond_rec_l),
-                                                                  begin, size, M, d_precond_ptrs);
+                                                                  begin, size, M, d_precond_ptrs, rowsPerWarp);
           })) {
         continue;
       }
@@ -1114,12 +1134,13 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
       if (size == 0) continue;
       if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
             constexpr int N = decltype(nv)::value;
-            constexpr unsigned rowsPerWarp = 32 / (N * N);
+            const unsigned rowsPerWarp = PackedRowsPerWarp(size, 32 / (N * N), 1);
             const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
             const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
             IluBackwardPackedKernel<ScalarType, N>
                 <<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, aux_stream>>>(
-                    reinterpret_cast<const uint4*>(d_precond_rec_u), begin, size, nPointDomain, M, d_precond_ptrs + 1);
+                    reinterpret_cast<const uint4*>(d_precond_rec_u), begin, size, nPointDomain, M, d_precond_ptrs + 1,
+                    rowsPerWarp);
           })) {
         continue;
       }
