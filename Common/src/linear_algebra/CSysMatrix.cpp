@@ -35,6 +35,9 @@
 #include "../../include/toolboxes/allocation_toolbox.hpp"
 
 #include <cmath>
+#include <cstdlib>
+#include <sstream>
+#include <string>
 #include <algorithm>
 #include <limits>
 #include <memory>
@@ -515,6 +518,48 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
        * levels span all points (halos too) but the device ILU arrays are domain-only, so halo rows
        * must be dropped, as for LU-SGS above. ---*/
       d_precond_level_idx = FlattenGroupToDevice(levels_ilu, precond_level_ptr, nPointDomain, nPointDomain);
+
+      /*--- Optional diagnostics (SU2_GPU_ILU_STATS=1), printed once per matrix by the master rank.
+       * Read-only: it only looks at the host-side level and color tables. ---*/
+      if (rank == MASTER_NODE && std::getenv("SU2_GPU_ILU_STATS") != nullptr) {
+        auto describe = [](const std::vector<su2uint>& ptr, const char* what) {
+          std::vector<unsigned long> w;
+          for (size_t i = 0; i + 1 < ptr.size(); ++i) w.push_back(ptr[i + 1] - ptr[i]);
+          if (w.empty()) return;
+          auto sorted = w;
+          std::sort(sorted.begin(), sorted.end());
+          std::ostringstream os;
+          os << "GPU ILU STATS " << what << ": count=" << w.size() << " min=" << sorted.front()
+             << " median=" << sorted[sorted.size() / 2] << " max=" << sorted.back();
+          /*--- Number of groups narrower than 80 SMs x {1,16,32,64} rows. ---*/
+          for (unsigned long t : {80ul, 1280ul, 2560ul, 5120ul}) {
+            os << " n(<" << t << ")=" << std::count_if(w.begin(), w.end(), [t](unsigned long x) { return x < t; });
+          }
+          /*--- log2 histogram: bin k holds widths in [2^k, 2^(k+1)). ---*/
+          std::vector<unsigned long> bins(32, 0);
+          for (auto x : w) {
+            unsigned k = 0;
+            while ((x >> (k + 1)) != 0) ++k;
+            ++bins[k];
+          }
+          os << " log2hist=";
+          for (unsigned k = 0; k < 32; ++k)
+            if (bins[k]) os << "[" << (1ul << k) << ":" << bins[k] << "]";
+          cout << os.str() << endl;
+          if (std::string(what) == "colors") {
+            std::ostringstream oc;
+            oc << "GPU ILU STATS color widths:";
+            for (auto x : w) oc << " " << x;
+            cout << oc.str() << endl;
+          }
+        };
+        cout << "GPU ILU STATS matrix: nVar=" << nVar << " nPointDomain=" << nPointDomain
+             << " nnzL/row=" << double(ilu.nnz_l) / nPointDomain << " nnzU/row=" << double(ilu.nnz_u) / nPointDomain
+             << " nnzL=" << ilu.nnz_l << " nnzU=" << ilu.nnz_u << " fill=" << ilu_fill_in
+             << " sweeps=" << ilu_gpu_sweeps << endl;
+        describe(precond_level_ptr, "levels");
+        describe(ilu_color_ptr, "colors");
+      }
     }
   }
 
