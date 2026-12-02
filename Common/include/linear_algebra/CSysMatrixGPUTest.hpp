@@ -61,4 +61,23 @@ IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPa
                                  const std::vector<T>& valL, const std::vector<T>& valU, const std::vector<T>& valD,
                                  const std::vector<T>& rhs, unsigned reps, unsigned warps);
 
+struct IluJacobiResult {
+  std::vector<double> exact;  /*!< \brief Output of the exact (level-scheduled) solve. */
+  std::vector<double> jacobi; /*!< \brief Output of the Jacobi-iterated solve (first run). */
+  unsigned nLevels = 0;       /*!< \brief Levels of the lower pattern: the sweeps are exact from this count on. */
+  unsigned nRuns = 0;         /*!< \brief Jacobi runs done. */
+  unsigned nMismatch = 0;     /*!< \brief Runs whose output differs in any bit from the first run. */
+};
+
+/*!
+ * \brief The same solve as RunIluTriSolve with \p sweeps Jacobi sweeps per direction (LINEAR_SOLVER_ILU_GPU_TRISOLVE=
+ *        JACOBI), run \p reps times in a replayed CUDA graph (output and work vectors poisoned before every run), and
+ *        once exactly for comparison.
+ * \note Returns an empty result (nRuns == 0) if nVar > 5 or sweeps is 0.
+ */
+template <class T>
+IluJacobiResult RunIluJacobi(unsigned nVar, unsigned long nRows, const IluPattern& pattern, const std::vector<T>& valL,
+                             const std::vector<T>& valU, const std::vector<T>& valD, const std::vector<T>& rhs,
+                             unsigned sweeps, unsigned reps);
+
 }  // namespace SU2_GPU_TEST

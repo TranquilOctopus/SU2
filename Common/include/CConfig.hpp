@@ -662,6 +662,9 @@ private:
     /*!< \brief Number of colored Gauss-Seidel sweeps used to build the GPU ILU factorization;
      * the triangular solves are level-scheduled and exact (no sweep count). */
     unsigned short GPUSweeps = 2;
+    /*!< \brief Triangular solves of the GPU ILU: exact (default) or Jacobi-iterated (GPUTrisolveSweeps sweeps). */
+    ILU_GPU_TRISOLVE GPUTrisolve = ILU_GPU_TRISOLVE::EXACT;
+    unsigned short GPUTrisolveSweeps = 3;
   } IluOptions;
   su2double SemiSpan;                   /*!< \brief Wing Semi span. */
   su2double MSW_Alpha;                  /*!< \brief Coefficient for blending states in the MSW scheme. */

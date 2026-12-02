@@ -740,6 +740,181 @@ TEST_CASE("Sync-free ILU triangular solve on a deep chain and on wide levels", "
   }
 }
 
+/*--- Jacobi-iterated ILU triangular solves (LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI). ---*/
+
+/*! @brief The same iteration on the host: forward y(k+1) = b - L y(k) from y(0) = b, then backward x(0) = D y,
+ * x(k+1) = D (y - U x(k)), \p sweeps sweeps each, D being the stored (inverted) diagonal blocks. */
+std::vector<double> HostJacobiSolve(unsigned nVar, const TriSolveProblem& p, unsigned sweeps) {
+  const unsigned long n = p.nRows, bs = nVar * nVar;
+  const auto& pat = p.pattern;
+  auto offDiagonal = [&](const std::vector<uint32_t>& ptr, const std::vector<uint32_t>& col,
+                         const std::vector<TestScalar>& val, const std::vector<double>& x, unsigned long i,
+                         unsigned a) {
+    double s = 0.0;
+    for (auto k = ptr[i]; k < ptr[i + 1]; ++k)
+      for (unsigned b = 0; b < nVar; ++b) s += SU2_TYPE::GetValue(val[k * bs + a * nVar + b]) * x[col[k] * nVar + b];
+    return s;
+  };
+  std::vector<double> y(p.rhs.begin(), p.rhs.end()), next(n * nVar);
+  for (unsigned s = 0; s < sweeps; ++s) {
+    for (unsigned long i = 0; i < n; ++i)
+      for (unsigned a = 0; a < nVar; ++a)
+        next[i * nVar + a] = SU2_TYPE::GetValue(p.rhs[i * nVar + a]) - offDiagonal(pat.ptrL, pat.colL, p.valL, y, i, a);
+    y = next;
+  }
+  auto applyD = [&](const std::vector<double>& v, unsigned long i, unsigned a) {
+    double s = 0.0;
+    for (unsigned b = 0; b < nVar; ++b) s += SU2_TYPE::GetValue(p.valD[i * bs + a * nVar + b]) * v[i * nVar + b];
+    return s;
+  };
+  std::vector<double> x(n * nVar), rhs(n * nVar);
+  for (unsigned long i = 0; i < n; ++i)
+    for (unsigned a = 0; a < nVar; ++a) x[i * nVar + a] = applyD(y, i, a);
+  for (unsigned s = 0; s < sweeps; ++s) {
+    for (unsigned long i = 0; i < n; ++i)
+      for (unsigned a = 0; a < nVar; ++a)
+        rhs[i * nVar + a] = y[i * nVar + a] - offDiagonal(pat.ptrU, pat.colU, p.valU, x, i, a);
+    for (unsigned long i = 0; i < n; ++i)
+      for (unsigned a = 0; a < nVar; ++a) next[i * nVar + a] = applyD(rhs, i, a);
+    x = next;
+  }
+  return x;
+}
+
+/*! @brief Largest absolute difference between two vectors, relative to the largest entry of the second. */
+double RelativeMaxDifference(const std::vector<double>& a, const std::vector<double>& ref) {
+  REQUIRE(a.size() == ref.size());
+  double scale = 0.0, diff = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    scale = std::max(scale, std::fabs(ref[i]));
+    diff = std::max(diff, std::fabs(a[i] - ref[i]));
+  }
+  return diff / std::max(scale, 1e-300);
+}
+
+TEST_CASE("Jacobi ILU triangular solve equals the host iteration, deterministically", "[LinearAlgebra][CUDA]") {
+  for (const unsigned nVar : {1u, 2u, 3u, 4u, 5u}) {
+    for (const unsigned sweeps : {1u, 2u, 3u, 5u}) {
+      const auto lower = RandomBanded(4000, 40, 4, 900 + nVar);
+      const auto p = MakeTriSolveProblem(nVar, lower, 950 + nVar + sweeps);
+      /*--- Many replays on the device, all bitwise equal to the first (no atomics, double buffered). ---*/
+      const auto res = SU2_GPU_TEST::RunIluJacobi<TestScalar>(nVar, p.nRows, p.pattern, p.valL, p.valU, p.valD, p.rhs,
+                                                              sweeps, 25);
+      INFO("nVar " << nVar << ", sweeps " << sweeps << ", levels " << res.nLevels);
+      REQUIRE(res.nRuns == 25);
+      CHECK(res.nMismatch == 0);
+      const auto host = HostJacobiSolve(nVar, p, sweeps);
+      CHECK(RelativeMaxDifference(res.jacobi, host) < 1e-13);
+      /*--- With few sweeps the result is not the exact solve (the test would be vacuous otherwise). ---*/
+      CHECK(RelativeMaxDifference(res.jacobi, res.exact) > 1e-8);
+      /*--- A second, independent run gives the same bits. ---*/
+      const auto again = SU2_GPU_TEST::RunIluJacobi<TestScalar>(nVar, p.nRows, p.pattern, p.valL, p.valU, p.valD,
+                                                                p.rhs, sweeps, 1);
+      CHECK(std::memcmp(res.jacobi.data(), again.jacobi.data(), res.jacobi.size() * sizeof(double)) == 0);
+    }
+  }
+}
+
+TEST_CASE("Jacobi ILU triangular solve converges to the exact solve as the sweeps grow", "[LinearAlgebra][CUDA]") {
+  for (const unsigned nVar : {1u, 4u, 5u}) {
+    const auto lower = RandomBanded(2500, 30, 3, 1100 + nVar);
+    auto p = MakeTriSolveProblem(nVar, lower, 1200 + nVar);
+    /*--- Well conditioned: small off-diagonal blocks, the inverted diagonal blocks close to the identity. ---*/
+    const unsigned long bs = nVar * nVar;
+    std::mt19937 gen(1300 + nVar);
+    std::uniform_real_distribution<double> noise(-0.1, 0.1);
+    for (auto& v : p.valL) v *= 0.2;
+    for (auto& v : p.valU) v *= 0.2;
+    for (unsigned long i = 0; i < p.nRows; ++i)
+      for (unsigned a = 0; a < nVar; ++a)
+        for (unsigned b = 0; b < nVar; ++b) p.valD[i * bs + a * nVar + b] = (a == b ? 1.0 : 0.0) + noise(gen);
+
+    double previous = 1e300, first = 0.0;
+    for (const unsigned sweeps : {1u, 2u, 4u, 8u, 16u, 32u, 64u}) {
+      const auto res = SU2_GPU_TEST::RunIluJacobi<TestScalar>(nVar, p.nRows, p.pattern, p.valL, p.valU, p.valD, p.rhs,
+                                                              sweeps, 1);
+      const double err = RelativeMaxDifference(res.jacobi, res.exact);
+      INFO("nVar " << nVar << ", sweeps " << sweeps << ", levels " << res.nLevels << ", error " << err);
+      CHECK(err <= previous + 1e-14);
+      if (sweeps == 1) first = err;
+      previous = err;
+    }
+    CHECK(first > 1e-3);
+    CHECK(previous < 1e-12);
+  }
+}
+
+TEST_CASE("Jacobi ILU preconditioner on the device converges to the CPU ILU(0)", "[LinearAlgebra][CUDA]") {
+  /*--- Every sweep count from the number of levels on is exact (the mesh has far fewer than 200 levels). ---*/
+  const std::string options = "LINEAR_SOLVER_ILU_GPU_SWEEPS= " + std::to_string(kIluSweeps) +
+                              "\nLINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI\nLINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS= 200";
+  CheckPreconditioner("LINEAR_SOLVER_PREC= ILU", options, 1, kIluTol);
+  CheckPreconditioner("LINEAR_SOLVER_PREC= ILU", options, 4, kIluTol);
+  CheckPreconditioner("LINEAR_SOLVER_PREC= ILU", options, 5, kIluTol);
+}
+
+TEST_CASE("FGMRES with the Jacobi ILU triangular solves converges", "[LinearAlgebra][CUDA]") {
+  const unsigned short nVar = 4;
+  Mesh mesh;
+  CGeometry* geo = mesh.geo();
+  auto cpuConfig = MakeConfig({"ENABLE_CUDA= NO", "LINEAR_SOLVER= FGMRES", "LINEAR_SOLVER_PREC= ILU"});
+  auto gpuConfig = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER= FGMRES", "LINEAR_SOLVER_PREC= ILU",
+                               "LINEAR_SOLVER_ERROR= 1E-10", "LINEAR_SOLVER_ITER= 500",
+                               "LINEAR_SOLVER_ILU_GPU_SWEEPS= 4", "LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI",
+                               "LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS= 2"});
+  auto matCpu = MakeMatrix(geo, cpuConfig.get(), nVar);
+  auto matGpu = MakeMatrix(geo, gpuConfig.get(), nVar);
+  FillDiagonallyDominant(*matCpu, geo, nVar, 5005);
+  FillDiagonallyDominant(*matGpu, geo, nVar, 5005);
+
+  const unsigned long nPoint = geo->GetnPoint();
+  const unsigned long nPointDomain = geo->GetnPointDomain();
+  const unsigned long nElm = nPoint * nVar;
+  TestVec xTrue(nPoint, nPointDomain, nVar, 0.0);
+  const auto hx = RandomHost(nElm, 6006);
+  for (unsigned long i = 0; i < nElm; ++i) xTrue[i] = hx[i];
+  TestVec rhs(nPoint, nPointDomain, nVar, 0.0), xGpu(nPoint, nPointDomain, nVar, 0.0);
+  matCpu->MatrixVectorProduct(xTrue, rhs, geo, cpuConfig.get());
+
+  CSysSolve<TestScalar> solverGpu;
+  const auto iterGpu = solverGpu.Solve(*matGpu, rhs, xGpu, geo, gpuConfig.get());
+  CHECK(iterGpu < 500);
+  double normTrue = 0.0, errGpu = 0.0;
+  for (unsigned long i = 0; i < nElm; ++i) normTrue = std::max(normTrue, std::fabs(hx[i]));
+  for (unsigned long i = 0; i < nElm; ++i)
+    errGpu = std::max(errGpu, std::fabs(SU2_TYPE::GetValue(xGpu[i]) - hx[i]));
+  INFO("iterations " << iterGpu);
+  CHECK(errGpu <= 1e-7 * normTrue);
+}
+
+/*--- Configuration errors of the Jacobi options. SU2_MPI::Error aborts, so these are hidden tests, each launched on
+ * its own (see the script of step 4.3): every one must end in the abort with the message named in its comment. ---*/
+
+TEST_CASE("Config error: LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS= 0", "[.config-error]") {
+  /*--- "LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS must be at least 1" ---*/
+  auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI",
+                            "LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS= 0"});
+  FAIL("A Jacobi sweep count of 0 was not rejected");
+}
+
+TEST_CASE("Config error: JACOBI triangular solves without ILU", "[.config-error]") {
+  /*--- "needs ENABLE_CUDA= YES and LINEAR_SOLVER_PREC= ILU" ---*/
+  auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= LU_SGS", "LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI"});
+  FAIL("JACOBI triangular solves with LU_SGS were not rejected");
+}
+
+TEST_CASE("Config error: JACOBI triangular solves without the GPU", "[.config-error]") {
+  /*--- "needs ENABLE_CUDA= YES and LINEAR_SOLVER_PREC= ILU" ---*/
+  auto config = MakeConfig({"ENABLE_CUDA= NO", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI"});
+  FAIL("JACOBI triangular solves without ENABLE_CUDA were not rejected");
+}
+
+TEST_CASE("Config error: Jacobi sweeps with the exact triangular solves", "[.config-error]") {
+  /*--- "only applies with LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI" ---*/
+  auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS= 4"});
+  FAIL("Jacobi sweeps with EXACT triangular solves were not rejected");
+}
+
 /*! @brief Timing of the sync-free against the level-scheduled solve on structured grids (hidden test, run it with
  * the name "[.bench]" and SU2_GPU_ILU_TEST_TIMING=1). Natural ordering, so the levels are the wavefronts. */
 TEST_CASE("Sync-free ILU triangular solve timing", "[.bench]") {

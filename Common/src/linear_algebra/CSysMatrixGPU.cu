@@ -966,6 +966,101 @@ __global__ void __launch_bounds__(128)
   }
 }
 
+/*--- Jacobi-iterated triangular solves (step 4.3, LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI). The exact solves are a
+ * chain of dependent rows; these replace them by a fixed number n of fully parallel sweeps, one launch each, over all
+ * rows at once (no level table, no waiting):
+ *   forward  (L+I) y = b:   y0 = b,        y(k+1) = b - L y(k)
+ *   backward  U x = y:      x0 = D^-1 y,   x(k+1) = D^-1 (y - Uoff x(k))
+ * with Uoff the strictly upper blocks and D^-1 the inverted diagonal blocks of U that the build stores in M.d (the
+ * exact backward kernel multiplies by the same blocks, out(iVar) = sum over j of D(iVar,j) * aux(j)). The iteration
+ * matrices are strictly triangular, so the sweeps are exact once n reaches the number of levels, and an approximation
+ * (a truncated Neumann series) before. A sweep reads the vector of the previous sweep and writes another one
+ * (double buffering), so the result does not depend on the order of the rows or on the scheduling: it is
+ * deterministic, and a fixed linear operator for a given n.
+ *
+ * Buffers: vec and prod are read through the device slots of the apply (io = {vec, prod}), the two work vectors A and B
+ * are fixed. The forward sweeps ping-pong between A and B, leaving y in A (n odd) or B (n even). The backward pass
+ * (n + 1 steps: the diagonal step, then n sweeps) ping-pongs between prod and the work vector that does not hold y, and
+ * ends in prod. Same lane layout and per-row summation order as the packed level kernels (neighbours in increasing k,
+ * then j = 0..nVar-1 across the group), the row order only differs. ---*/
+
+enum IluJacobiBuffer : int { kJacobiVec = 0, kJacobiProd = 1, kJacobiA = 2, kJacobiB = 3 };
+
+template <class ScalarType>
+__device__ FORCEINLINE ScalarType* JacobiBuffer(int sel, ScalarType* const* io, ScalarType* a, ScalarType* b) {
+  return sel == kJacobiVec ? io[0] : (sel == kJacobiProd ? io[1] : (sel == kJacobiA ? a : b));
+}
+
+/*!
+ * \brief One Jacobi sweep, out = rhs - Loff in (forward) or out = D^-1 (rhs - Uoff in) (backward); with \p diagOnly the
+ *        off-diagonal term is left out (out = rhs, resp. out = D^-1 rhs, the start of the backward pass).
+ * \note Grid: blockDim.x == 128, rows packed 32 / (nVar*nVar) per warp. The columns at or beyond nRows (halos) end the
+ *       row's sum in the backward sweep, as in the exact kernel. out must differ from rhs and in.
+ */
+template <class ScalarType, int NVAR, bool BACKWARD>
+__global__ void __launch_bounds__(128)
+IluJacobiSweepKernel(unsigned long nRows, DeviceLDU<ScalarType> M, ScalarType* const* io, ScalarType* bufA,
+                     ScalarType* bufB, int rhsSel, int inSel, int outSel, bool diagOnly) {
+  const PackedRowLane<NVAR> L(PackedRowLane<NVAR>::maxRowsPerWarp);
+  if (!L.active || L.row >= nRows) return;
+
+  constexpr unsigned long blockSize = NVAR * NVAR;
+  const ScalarType* __restrict__ rhsv = JacobiBuffer<ScalarType>(rhsSel, io, bufA, bufB);
+  const ScalarType* __restrict__ inv = JacobiBuffer<ScalarType>(inSel, io, bufA, bufB);
+  ScalarType* __restrict__ outv = JacobiBuffer<ScalarType>(outSel, io, bufA, bufB);
+  const auto* row_ptr = BACKWARD ? M.row_ptr_u : M.row_ptr_l;
+  const auto* col_ind = BACKWARD ? M.col_ind_u : M.col_ind_l;
+  const ScalarType* vals = BACKWARD ? M.u : M.l;
+
+  const unsigned long iRow = L.row;
+  const unsigned iVar = L.entry / NVAR, jVar = L.entry % NVAR;
+  const auto kb = __ldg(row_ptr + iRow);
+  const auto ke = diagOnly ? kb : __ldg(row_ptr + iRow + 1);
+  const ScalarType rhs = rhsv[iRow * NVAR + iVar];
+
+  ScalarType acc = 0;
+  bool alive = true;
+  for (auto k0 = kb; alive && k0 < ke; k0 += 4) {
+    su2uint col[4] = {0, 0, 0, 0};
+    ScalarType blk[4];
+    ScalarType xv[4];
+    bool ok[4];
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      ok[u] = k0 + u < ke;
+      if (ok[u]) {
+        col[u] = __ldg(col_ind + k0 + u);
+        blk[u] = __ldg(vals + (k0 + u) * blockSize + L.entry);
+        if (BACKWARD) ok[u] = col[u] < nRows;
+      }
+    }
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      if (ok[u]) xv[u] = inv[static_cast<unsigned long>(col[u]) * NVAR + jVar];
+    }
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      alive = alive && ok[u];
+      if (alive) acc += blk[u] * xv[u];
+    }
+  }
+
+  ScalarType sum = 0;
+  for (auto j = 0u; j < NVAR; ++j) sum += GroupShfl<NVAR>(L.mask, acc, L.base + iVar * NVAR + j);
+
+  if constexpr (!BACKWARD) {
+    if (jVar == 0) outv[iRow * NVAR + iVar] = rhs - sum;
+  } else {
+    const ScalarType dblk = __ldg(M.d + iRow * blockSize + L.entry);
+    const ScalarType aux = rhs - sum;
+    const ScalarType auxj = GroupShfl<NVAR>(L.mask, aux, L.base + jVar * NVAR);
+    const ScalarType part = MulNoFma(dblk, auxj);
+    ScalarType out = 0;
+    for (auto j = 0u; j < NVAR; ++j) out += GroupShfl<NVAR>(L.mask, part, L.base + iVar * NVAR + j);
+    if (jVar == 0) outv[iRow * NVAR + iVar] = out;
+  }
+}
+
 /*!
  * \brief Block-LDU SpMV kernel: y[iRow] = (L + D + U) * x per block-row. Several rows are
  *        batched into one CUDA block (blockDim.x / nVar of them, see MatrixVectorProductGPU)
@@ -1242,6 +1337,38 @@ void LaunchIluSyncFree(cudaStream_t stream, const uint4* rec_l, const uint4* rec
                                                                      tickets);
 }
 
+/*!
+ * \brief Launches the Jacobi-iterated forward and backward solve, \p sweeps sweeps of each (2*sweeps + 1 launches, see
+ *        IluJacobiSweepKernel for the buffer scheme). \p slots = {vec, prod}; \p bufA and \p bufB are two work vectors
+ *        of nRows * nVar values.
+ */
+template <class ScalarType, int N>
+void LaunchIluJacobi(cudaStream_t stream, DeviceLDU<ScalarType> M, ScalarType* const* slots, ScalarType* bufA,
+                     ScalarType* bufB, unsigned long nRows, unsigned sweeps) {
+  constexpr unsigned rowsPerWarp = 32 / (N * N), warpsPerBlock = 4;
+  const unsigned long warps = (nRows + rowsPerWarp - 1) / rowsPerWarp;
+  const unsigned blocks = static_cast<unsigned>((warps + warpsPerBlock - 1) / warpsPerBlock);
+  if (blocks == 0) return;
+
+  /*--- Forward: y(1) = b - L b in A, then A <-> B; y ends in A for odd, in B for even sweeps. ---*/
+  for (unsigned s = 1; s <= sweeps; ++s) {
+    const int in = s == 1 ? kJacobiVec : (s % 2 == 0 ? kJacobiA : kJacobiB);
+    const int out = s % 2 == 1 ? kJacobiA : kJacobiB;
+    IluJacobiSweepKernel<ScalarType, N, false><<<blocks, 32 * warpsPerBlock, 0, stream>>>(
+        nRows, M, slots, bufA, bufB, kJacobiVec, in, out, false);
+  }
+
+  /*--- Backward: x(0) = D^-1 y, then the sweeps; step t writes prod when sweeps - t is even, else the free work vector. ---*/
+  const int y = sweeps % 2 == 1 ? kJacobiA : kJacobiB;
+  const int w = sweeps % 2 == 1 ? kJacobiB : kJacobiA;
+  for (unsigned t = 0; t <= sweeps; ++t) {
+    const int out = (sweeps - t) % 2 == 0 ? kJacobiProd : w;
+    const int in = (sweeps - t) % 2 == 0 ? w : kJacobiProd;  // the destination of step t - 1 (unused at t = 0)
+    IluJacobiSweepKernel<ScalarType, N, true><<<blocks, 32 * warpsPerBlock, 0, stream>>>(
+        nRows, M, slots, bufA, bufB, y, in, out, t == 0);
+  }
+}
+
 }  // namespace
 
 template <class ScalarType>
@@ -1440,7 +1567,13 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
     SU2_ZONE_SCOPED_N("ILU graph capture")
 
     const bool legacy = IluLegacyKernels();
-    if (!legacy && d_precond_rec_l == nullptr) {
+    const bool jacobi = config->GetIluOptions().GPUTrisolve == ILU_GPU_TRISOLVE::JACOBI;
+    const unsigned jacobiSweeps = config->GetIluOptions().GPUTrisolveSweeps;
+    if (jacobi && (legacy || nVar > 5)) {
+      SU2_MPI::Error("LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI needs the packed ILU kernels (at most 5 variables per point,\n"
+                     "SU2_GPU_ILU_LEGACY unset).", CURRENT_FUNCTION);
+    }
+    if (!legacy && !jacobi && d_precond_rec_l == nullptr) {
       const size_t n = precond_level_ptr.back();
       d_precond_rec_l = GPUMemoryAllocation::gpu_alloc<su2uint>(4 * n * sizeof(su2uint));
       d_precond_rec_u = GPUMemoryAllocation::gpu_alloc<su2uint>(4 * n * sizeof(su2uint));
@@ -1454,7 +1587,11 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
       gpuErrChk(cudaStreamSynchronize(aux_stream));
     }
     /*--- Device buffers of the sync-free solve, allocated outside of the capture. ---*/
-    const bool syncFree = !legacy && !IluLevelsOnly() && nVar <= 5 && DeviceSupportsSyncFree();
+    const bool syncFree = !legacy && !jacobi && !IluLevelsOnly() && nVar <= 5 && DeviceSupportsSyncFree();
+    /*--- The Jacobi sweeps need the two work vectors, in one buffer (d_ilu_tmp is not used otherwise in this mode). ---*/
+    if (jacobi && d_ilu_tmp == nullptr) {
+      d_ilu_tmp = GPUMemoryAllocation::gpu_alloc<ScalarType>(2 * nPointDomain * nVar * sizeof(ScalarType));
+    }
     if (syncFree && d_ilu_tickets == nullptr) {
       const auto chunks = BuildSyncFreeChunks(precond_level_ptr, static_cast<unsigned>(32 / (nVar * nVar)));
       ilu_n_chunks = chunks.size();
@@ -1473,7 +1610,10 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
      * exact pass over the levels in each direction, see IluForwardPackedKernel). ---*/
     const bool packed = !legacy && DispatchPackedNVar(nVar, [&](auto nv) {
       constexpr int N = decltype(nv)::value;
-      if (syncFree) {
+      if (jacobi) {
+        LaunchIluJacobi<ScalarType, N>(aux_stream, M, d_precond_ptrs, d_ilu_tmp, d_ilu_tmp + nPointDomain * nVar,
+                                       nPointDomain, jacobiSweeps);
+      } else if (syncFree) {
         LaunchIluSyncFree<ScalarType, N>(aux_stream, reinterpret_cast<const uint4*>(d_precond_rec_l),
                                          reinterpret_cast<const uint4*>(d_precond_rec_u),
                                          reinterpret_cast<const uint2*>(d_ilu_chunks),
@@ -2359,6 +2499,127 @@ template IluTriSolveResult RunIluTriSolve<passivedouble>(unsigned, unsigned long
                                                          const std::vector<passivedouble>&,
                                                          const std::vector<passivedouble>&, unsigned, unsigned);
 #endif
+
+template <class T>
+IluJacobiResult RunIluJacobi(unsigned nVar, unsigned long nRows, const IluPattern& pattern, const std::vector<T>& valL,
+                             const std::vector<T>& valU, const std::vector<T>& valD, const std::vector<T>& rhs,
+                             unsigned sweeps, unsigned reps) {
+  IluJacobiResult res;
+  if (nVar < 1 || nVar > 5 || nRows == 0 || sweeps == 0) return res;
+
+  /*--- Levels of the L pattern for the exact reference (level scheduled solve). ---*/
+  std::vector<su2uint> level(nRows, 0), level_ptr, level_idx(nRows);
+  su2uint nLevels = 0;
+  for (unsigned long i = 0; i < nRows; ++i) {
+    su2uint lv = 0;
+    for (auto k = pattern.ptrL[i]; k < pattern.ptrL[i + 1]; ++k) lv = std::max<su2uint>(lv, level[pattern.colL[k]] + 1);
+    level[i] = lv;
+    nLevels = std::max<su2uint>(nLevels, lv + 1);
+  }
+  level_ptr.assign(nLevels + 1, 0);
+  for (unsigned long i = 0; i < nRows; ++i) ++level_ptr[level[i] + 1];
+  for (su2uint l = 0; l < nLevels; ++l) level_ptr[l + 1] += level_ptr[l];
+  {
+    std::vector<su2uint> fill(level_ptr.begin(), level_ptr.end() - 1);
+    for (unsigned long i = 0; i < nRows; ++i) level_idx[fill[level[i]]++] = static_cast<su2uint>(i);
+  }
+  res.nLevels = nLevels;
+
+  auto up = [](const auto& v) {
+    using E = typename std::decay_t<decltype(v)>::value_type;
+    E* d = nullptr;
+    gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d), std::max<size_t>(1, v.size()) * sizeof(E)));
+    gpuErrChk(cudaMemcpy(d, v.data(), v.size() * sizeof(E), cudaMemcpyHostToDevice));
+    return d;
+  };
+  su2uint* dPtrL = up(pattern.ptrL);
+  su2uint* dColL = up(pattern.colL);
+  su2uint* dPtrU = up(pattern.ptrU);
+  su2uint* dColU = up(pattern.colU);
+  T* dL = up(valL);
+  T* dU = up(valU);
+  T* dD = up(valD);
+  T* dVec = up(rhs);
+  su2uint* dLevelIdx = up(level_idx);
+  const size_t nVal = nRows * nVar;
+  T *dProd = nullptr, *dWork = nullptr;
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dProd), nVal * sizeof(T)));
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dWork), 2 * nVal * sizeof(T)));
+  uint4 *dRecL = nullptr, *dRecU = nullptr;
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dRecL), nRows * sizeof(uint4)));
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dRecU), nRows * sizeof(uint4)));
+  T** dSlots = nullptr;
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dSlots), 2 * sizeof(T*)));
+  T* hSlots[2] = {dVec, dProd};
+  gpuErrChk(cudaMemcpy(dSlots, hSlots, sizeof(hSlots), cudaMemcpyHostToDevice));
+
+  cudaStream_t stream;
+  gpuErrChk(cudaStreamCreate(&stream));
+  const unsigned blocks = static_cast<unsigned>((nRows + 127) / 128);
+  BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrL, dRecL);
+  BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrU, dRecU);
+
+  const DeviceLDU<T> M{dD, dL, dU, dPtrL, dColL, dPtrU, dColU};
+  auto fetch = [&](std::vector<T>& out) {
+    out.resize(nVal);
+    gpuErrChk(cudaMemcpy(out.data(), dProd, nVal * sizeof(T), cudaMemcpyDeviceToHost));
+  };
+
+  /*--- Exact solve, level scheduled. ---*/
+  DispatchPackedNVar(nVar, [&](auto nv) {
+    constexpr int N = decltype(nv)::value;
+    LaunchIluLevelsPacked<T, N>(stream, level_ptr, dRecL, dRecU, M, dSlots, nRows);
+  });
+  gpuErrChk(cudaStreamSynchronize(stream));
+  gpuErrChk(cudaGetLastError());
+  std::vector<T> exact, first, got;
+  fetch(exact);
+
+  /*--- Jacobi solve in a graph, replayed, with prod and the work vectors poisoned before every replay. ---*/
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  DispatchPackedNVar(nVar, [&](auto nv) {
+    constexpr int N = decltype(nv)::value;
+    LaunchIluJacobi<T, N>(stream, M, dSlots, dWork, dWork + nVal, nRows, sweeps);
+  });
+  gpuErrChk(cudaStreamEndCapture(stream, &graph));
+  gpuErrChk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  gpuErrChk(cudaGraphDestroy(graph));
+
+  for (unsigned r = 0; r < std::max(reps, 1u); ++r) {
+    gpuErrChk(cudaMemsetAsync(dProd, 0xff, nVal * sizeof(T), stream));
+    gpuErrChk(cudaMemsetAsync(dWork, 0xff, 2 * nVal * sizeof(T), stream));
+    gpuErrChk(cudaGraphLaunch(exec, stream));
+    gpuErrChk(cudaStreamSynchronize(stream));
+    gpuErrChk(cudaGetLastError());
+    fetch(got);
+    ++res.nRuns;
+    if (r == 0) {
+      first = got;
+    } else if (std::memcmp(first.data(), got.data(), nVal * sizeof(T)) != 0) {
+      ++res.nMismatch;
+    }
+  }
+
+  res.exact.assign(exact.begin(), exact.end());
+  res.jacobi.assign(first.begin(), first.end());
+  cudaGraphExecDestroy(exec);
+  cudaStreamDestroy(stream);
+  for (void* p : {static_cast<void*>(dPtrL), static_cast<void*>(dColL), static_cast<void*>(dPtrU),
+                  static_cast<void*>(dColU), static_cast<void*>(dL), static_cast<void*>(dU), static_cast<void*>(dD),
+                  static_cast<void*>(dVec), static_cast<void*>(dLevelIdx), static_cast<void*>(dProd),
+                  static_cast<void*>(dWork), static_cast<void*>(dRecL), static_cast<void*>(dRecU),
+                  static_cast<void*>(dSlots)})
+    cudaFree(p);
+  return res;
+}
+
+template IluJacobiResult RunIluJacobi<su2mixedfloat>(unsigned, unsigned long, const IluPattern&,
+                                                     const std::vector<su2mixedfloat>&,
+                                                     const std::vector<su2mixedfloat>&,
+                                                     const std::vector<su2mixedfloat>&,
+                                                     const std::vector<su2mixedfloat>&, unsigned, unsigned);
 
 }  // namespace SU2_GPU_TEST
 

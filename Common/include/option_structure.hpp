@@ -2758,6 +2758,18 @@ static const MapType<std::string, ENUM_LINEAR_SOLVER_PREC> Linear_Solver_Prec_Ma
 };
 
 /*!
+ * \brief Triangular solves of the GPU ILU preconditioner (LINEAR_SOLVER_ILU_GPU_TRISOLVE).
+ */
+enum class ILU_GPU_TRISOLVE {
+  EXACT,  /*!< \brief Exact forward and backward substitution (sync-free kernel, or level scheduled). */
+  JACOBI, /*!< \brief A fixed number of fully parallel Jacobi sweeps per substitution (approximate). */
+};
+static const MapType<std::string, ILU_GPU_TRISOLVE> ILU_GPU_Trisolve_Map = {
+  MakePair("EXACT", ILU_GPU_TRISOLVE::EXACT)
+  MakePair("JACOBI", ILU_GPU_TRISOLVE::JACOBI)
+};
+
+/*!
  * \brief Types of analytic definitions for various geometries
  */
 enum ENUM_GEO_ANALYTIC {
