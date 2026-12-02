@@ -33,9 +33,11 @@
 #include <cstring>
 #include <mutex>
 #include <type_traits>
+#include <vector>
 
 #include "../../include/linear_algebra/CMatrixInverse.hpp"
 #include "../../include/linear_algebra/CSysMatrix.inl"
+#include "../../include/linear_algebra/CSysMatrixGPUTest.hpp"
 #include "../../include/linear_algebra/GPUComms.cuh"
 
 namespace {
@@ -728,6 +730,245 @@ __global__ void IluBackwardPackedKernel(const uint4* __restrict__ rec, unsigned 
   if (jVar == 0) prod[iRow * NVAR + iVar] = out;
 }
 
+/*--- Sync-free triangular solves (step 4.2). Same arithmetic as IluForwardPackedKernel and
+ * IluBackwardPackedKernel, but one launch per direction instead of one per level. A warp claims chunks
+ * of the level-ordered row table through a global ticket counter (a chunk holds up to 32 / (nVar*nVar)
+ * rows of a single level, so rows of one chunk never depend on each other), spins on the done flags
+ * of the neighbours of each row, computes the row exactly as the level kernels do, publishes the result
+ * and sets the flag of the row.
+ *
+ * Deadlock freedom: chunks are claimed in level order (forward: increasing level, backward: decreasing
+ * level), and a row only depends on rows of earlier levels (the pattern of U is the transpose of that of
+ * L, see CSysMatrix::levels_ilu), i.e. on chunks claimed before its own. A claimed chunk belongs to a
+ * warp that is resident and runs until it finishes the chunk, so the chunk a warp waits for is always
+ * held by a running warp (or done). A warp never waits for work it has not claimed.
+ *
+ * Flags and epochs: the flag of a row (one 32 bit word) holds the value of the solve that finished the
+ * row. Every apply uses two new values, F = epoch - 1 for the forward and B = epoch for the backward
+ * solve, where epoch is sync[0], which IluSyncAdvanceKernel (the first node of the graph) raises by 2 and
+ * which also zeroes the two ticket counters. The flags are therefore never reset between applies (stale
+ * values differ from the current one) and the graph is replayed unchanged.
+ *
+ * Memory ordering: the producer stores the result, executes __threadfence(), the lanes of the row meet
+ * in __syncwarp and one lane stores the flag with release semantics. The consumer loads the flag with
+ * acquire semantics, then reads the neighbour values with ld.global.cg (L2, never a stale L1 line). The
+ * flag loads and the value loads are volatile asm, so the compiler keeps them in order. ---*/
+
+/*! \brief Load of a 32 bit flag with acquire semantics at device scope. */
+__device__ FORCEINLINE unsigned LoadAcquireGpu(const unsigned* p) {
+  unsigned v;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+/*! \brief Store of a 32 bit flag with release semantics at device scope. */
+__device__ FORCEINLINE void StoreReleaseGpu(unsigned* p, unsigned v) {
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+/*! \brief Load that bypasses the L1 cache (reads the coherent L2), ordered with the other volatile asm. */
+__device__ FORCEINLINE double LoadCg(const double* p) {
+  double v;
+  asm volatile("ld.global.cg.f64 %0, [%1];" : "=d"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ FORCEINLINE float LoadCg(const float* p) {
+  float v;
+  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+  return v;
+}
+
+/*! \brief Raises the epoch by 2 and restarts the ticket counters, sync = {epoch, forward ticket, backward ticket, -}. */
+__global__ void IluSyncAdvanceKernel(unsigned* sync) {
+  sync[0] += 2u;
+  sync[1] = 0u;
+  sync[2] = 0u;
+}
+
+/*! \brief Spins until the flag of every used neighbour is set to \p value. The flags are polled together so
+ *         the latencies overlap. */
+template <int N>
+__device__ FORCEINLINE void WaitFlags(const unsigned* flags, const su2uint (&col)[N], const bool (&use)[N],
+                                      unsigned value) {
+  bool pending;
+  do {
+    pending = false;
+#pragma unroll
+    for (int u = 0; u < N; ++u) {
+      if (use[u]) pending |= (LoadAcquireGpu(flags + col[u]) != value);
+    }
+  } while (pending);
+}
+
+/*!
+ * \brief Sync-free version of IluForwardPackedKernel: (L+I).prod = vec for all rows, one launch.
+ * \note Grid: any number of blocks of 128 threads (persistent warps), see SyncFreeBlocks.
+ */
+template <class ScalarType, int NVAR>
+__global__ void __launch_bounds__(128)
+    IluForwardSyncFreeKernel(const uint4* __restrict__ rec, const uint2* __restrict__ chunks, unsigned nChunks,
+                             DeviceLDU<ScalarType> M, ScalarType* const* io, unsigned* sync) {
+  constexpr unsigned G = NVAR * NVAR;
+  constexpr unsigned maxRowsPerWarp = 32 / G;
+  constexpr unsigned long blockSize = G;
+
+  const unsigned lane = threadIdx.x & 31u;
+  const unsigned slot = lane / G;
+  const unsigned base = slot * G;
+  const unsigned entry = lane - base;
+  const unsigned mask = (G == 32u) ? 0xffffffffu : (((1u << G) - 1u) << base);
+  const unsigned iVar = entry / NVAR, jVar = entry % NVAR;
+
+  unsigned* const flags = sync + 4;
+  const unsigned myValue = sync[0] - 1u;
+  const ScalarType* __restrict__ vec = io[0];
+  ScalarType* __restrict__ prod = io[1];
+
+  for (;;) {
+    unsigned ticket = 0;
+    if (lane == 0) ticket = atomicAdd(sync + 1, 1u);
+    ticket = __shfl_sync(0xffffffffu, ticket, 0);
+    if (ticket >= nChunks) return;
+
+    const uint2 ch = __ldg(chunks + ticket);
+    if (slot < ch.y && slot < maxRowsPerWarp) {
+      const uint4 rr = __ldg(rec + ch.x + slot);
+      const unsigned long iRow = rr.x;
+      const auto kb = rr.y;
+      const auto ke = rr.z;
+      const ScalarType rhs = vec[iRow * NVAR + iVar];
+
+      ScalarType acc = 0;
+      for (auto k0 = kb; k0 < ke; k0 += 4) {
+        su2uint col[4] = {0, 0, 0, 0};
+        ScalarType blk[4];
+        ScalarType xv[4];
+        bool use[4];
+#pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+          use[u] = k0 + u < ke;
+          if (use[u]) {
+            col[u] = __ldg(M.col_ind_l + k0 + u);
+            blk[u] = __ldg(M.l + (k0 + u) * blockSize + entry);
+          }
+        }
+        WaitFlags<4>(flags, col, use, myValue);
+#pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+          if (use[u]) xv[u] = LoadCg(prod + static_cast<unsigned long>(col[u]) * NVAR + jVar);
+        }
+#pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+          if (use[u]) acc += blk[u] * xv[u];
+        }
+      }
+
+      ScalarType sum = 0;
+      for (auto j = 0u; j < NVAR; ++j) sum += GroupShfl<NVAR>(mask, acc, base + iVar * NVAR + j);
+
+      if (jVar == 0) {
+        prod[iRow * NVAR + iVar] = rhs - sum;
+        __threadfence();
+      }
+      __syncwarp(mask);
+      if (entry == 0) StoreReleaseGpu(flags + iRow, myValue);
+    }
+  }
+}
+
+/*!
+ * \brief Sync-free version of IluBackwardPackedKernel: U.prod = prod for all rows, one launch. Chunks are
+ *        claimed from the last level to the first.
+ */
+template <class ScalarType, int NVAR>
+__global__ void __launch_bounds__(128)
+    IluBackwardSyncFreeKernel(const uint4* __restrict__ rec, const uint2* __restrict__ chunks, unsigned nChunks,
+                              unsigned long nRows, DeviceLDU<ScalarType> M, ScalarType* const* io, unsigned* sync) {
+  constexpr unsigned G = NVAR * NVAR;
+  constexpr unsigned maxRowsPerWarp = 32 / G;
+  constexpr unsigned long blockSize = G;
+
+  const unsigned lane = threadIdx.x & 31u;
+  const unsigned slot = lane / G;
+  const unsigned base = slot * G;
+  const unsigned entry = lane - base;
+  const unsigned mask = (G == 32u) ? 0xffffffffu : (((1u << G) - 1u) << base);
+  const unsigned iVar = entry / NVAR, jVar = entry % NVAR;
+
+  unsigned* const flags = sync + 4;
+  const unsigned myValue = sync[0];
+  ScalarType* __restrict__ prod = io[0];
+
+  for (;;) {
+    unsigned ticket = 0;
+    if (lane == 0) ticket = atomicAdd(sync + 2, 1u);
+    ticket = __shfl_sync(0xffffffffu, ticket, 0);
+    if (ticket >= nChunks) return;
+
+    const uint2 ch = __ldg(chunks + (nChunks - 1u - ticket));
+    if (slot < ch.y && slot < maxRowsPerWarp) {
+      const uint4 rr = __ldg(rec + ch.x + slot);
+      const unsigned long iRow = rr.x;
+      const auto kb = rr.y;
+      const auto ke = rr.z;
+      const ScalarType dblk = __ldg(M.d + iRow * blockSize + entry);
+      const ScalarType rhs = prod[iRow * NVAR + iVar];
+
+      ScalarType acc = 0;
+      bool alive = true;
+      for (auto k0 = kb; alive && k0 < ke; k0 += 4) {
+        su2uint col[4] = {0, 0, 0, 0};
+        ScalarType blk[4];
+        ScalarType xv[4];
+        bool ok[4];
+        bool use[4];
+#pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+          ok[u] = k0 + u < ke;
+          if (ok[u]) {
+            col[u] = __ldg(M.col_ind_u + k0 + u);
+            blk[u] = __ldg(M.u + (k0 + u) * blockSize + entry);
+            ok[u] = col[u] < nRows;
+          }
+        }
+        /*--- use[u]: this neighbour counts in the sum (everything from the first halo column on is skipped). ---*/
+        bool a = true;
+#pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+          a = a && ok[u];
+          use[u] = a;
+        }
+        WaitFlags<4>(flags, col, use, myValue);
+#pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+          if (use[u]) xv[u] = LoadCg(prod + static_cast<unsigned long>(col[u]) * NVAR + jVar);
+        }
+#pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+          if (use[u]) acc += blk[u] * xv[u];
+        }
+        alive = a;
+      }
+
+      ScalarType sum = 0;
+      for (auto j = 0u; j < NVAR; ++j) sum += GroupShfl<NVAR>(mask, acc, base + iVar * NVAR + j);
+
+      const ScalarType aux = rhs - sum;
+      const ScalarType auxj = GroupShfl<NVAR>(mask, aux, base + jVar * NVAR);
+      const ScalarType part = MulNoFma(dblk, auxj);
+      ScalarType out = 0;
+      for (auto j = 0u; j < NVAR; ++j) out += GroupShfl<NVAR>(mask, part, base + iVar * NVAR + j);
+
+      if (jVar == 0) {
+        prod[iRow * NVAR + iVar] = out;
+        __threadfence();
+      }
+      __syncwarp(mask);
+      if (entry == 0) StoreReleaseGpu(flags + iRow, myValue);
+    }
+  }
+}
+
 /*!
  * \brief Block-LDU SpMV kernel: y[iRow] = (L + D + U) * x per block-row. Several rows are
  *        batched into one CUDA block (blockDim.x / nVar of them, see MatrixVectorProductGPU)
@@ -886,6 +1127,107 @@ template <class T>
 inline void AllocatePointerSlots(T**& d_slots, T**& h_slots, int n) {
   if (d_slots == nullptr) gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d_slots), n * sizeof(T*)));
   if (h_slots == nullptr) gpuErrChk(cudaMallocHost(reinterpret_cast<void**>(&h_slots), n * sizeof(T*)));
+}
+
+/*! \brief SU2_GPU_ILU_LEVELS=1 selects the level-scheduled triangular solves (one launch per level) instead of
+ *         the sync-free ones. */
+inline bool IluLevelsOnly() {
+  const char* e = std::getenv("SU2_GPU_ILU_LEVELS");
+  return e != nullptr && e[0] == '1';
+}
+
+/*! \brief Threads per block of the sync-free kernels. */
+constexpr unsigned kSyncFreeThreads = 128;
+
+/*! \brief The sync-free kernels need independent thread scheduling and the acquire/release loads (cc >= 7.0). */
+inline bool DeviceSupportsSyncFree() {
+  static const bool ok = [] {
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return major >= 7;
+  }();
+  return ok;
+}
+
+/*!
+ * \brief Chunks of the level-ordered row table for the sync-free kernels: {first position, rows}, at most
+ *        \p maxRows rows each, never spanning two levels.
+ */
+inline std::vector<uint2> BuildSyncFreeChunks(const std::vector<su2uint>& level_ptr, unsigned maxRows) {
+  std::vector<uint2> chunks;
+  for (size_t level = 0; level + 1 < level_ptr.size(); ++level) {
+    for (auto pos = level_ptr[level]; pos < level_ptr[level + 1]; pos += maxRows) {
+      chunks.push_back(make_uint2(pos, std::min<unsigned>(maxRows, level_ptr[level + 1] - pos)));
+    }
+  }
+  return chunks;
+}
+
+/*!
+ * \brief Blocks of a persistent sync-free launch: enough warps to fill the GPU, but not more than there are
+ *        chunks. SU2_GPU_ILU_SF_WARPS=n overrides the number of warps (for tuning).
+ */
+template <class K>
+inline unsigned SyncFreeBlocks(K kernel, unsigned long nChunks) {
+  int dev = 0, nSM = 1, perSM = 1;
+  gpuErrChk(cudaGetDevice(&dev));
+  gpuErrChk(cudaDeviceGetAttribute(&nSM, cudaDevAttrMultiProcessorCount, dev));
+  gpuErrChk(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSM, kernel, kSyncFreeThreads, 0));
+  const unsigned long maxBlocks = static_cast<unsigned long>(std::max(nSM, 1)) * std::max(perSM, 1);
+  const unsigned wpb = kSyncFreeThreads / 32;
+  unsigned long warps = maxBlocks * wpb;
+  if (const char* e = std::getenv("SU2_GPU_ILU_SF_WARPS")) warps = std::max(1l, std::atol(e));
+  warps = std::min<unsigned long>(warps, nChunks);
+  return static_cast<unsigned>(std::min<unsigned long>(maxBlocks, std::max<unsigned long>(1, (warps + wpb - 1) / wpb)));
+}
+
+/*!
+ * \brief Launches the packed level-scheduled forward and backward solve (one launch per level, increasing and
+ *        decreasing), the reference of the sync-free solve. \p slots = {vec, prod}, see ComputeILUPreconditionerGPU.
+ */
+template <class ScalarType, int N>
+void LaunchIluLevelsPacked(cudaStream_t stream, const std::vector<su2uint>& level_ptr, const uint4* rec_l,
+                           const uint4* rec_u, DeviceLDU<ScalarType> M, ScalarType* const* slots,
+                           unsigned long nRows) {
+  const auto nLevels = level_ptr.size() - 1;
+  for (auto level = 0ul; level < nLevels; ++level) {
+    const auto begin = level_ptr[level];
+    const auto size = level_ptr[level + 1] - begin;
+    if (size == 0) continue;
+    const unsigned rowsPerWarp = PackedRowsPerWarp(size, 32 / (N * N), 1);
+    const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
+    const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
+    IluForwardPackedKernel<ScalarType, N><<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, stream>>>(
+        rec_l, begin, size, M, slots, rowsPerWarp);
+  }
+  for (auto level = nLevels; level > 0;) {
+    --level;
+    const auto begin = level_ptr[level];
+    const auto size = level_ptr[level + 1] - begin;
+    if (size == 0) continue;
+    const unsigned rowsPerWarp = PackedRowsPerWarp(size, 32 / (N * N), 1);
+    const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
+    const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
+    IluBackwardPackedKernel<ScalarType, N><<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, stream>>>(
+        rec_u, begin, size, nRows, M, slots + 1, rowsPerWarp);
+  }
+}
+
+/*!
+ * \brief Launches the sync-free forward and backward solve: advance of the epoch, then one persistent launch per
+ *        direction. \p sync is the device array {epoch, tickets, -, -, flags of the nRows rows}.
+ */
+template <class ScalarType, int N>
+void LaunchIluSyncFree(cudaStream_t stream, const uint4* rec_l, const uint4* rec_u, const uint2* chunks,
+                       unsigned nChunks, DeviceLDU<ScalarType> M, ScalarType* const* slots, unsigned long nRows,
+                       unsigned* sync) {
+  IluSyncAdvanceKernel<<<1, 1, 0, stream>>>(sync);
+  const auto fwd = IluForwardSyncFreeKernel<ScalarType, N>;
+  const auto bwd = IluBackwardSyncFreeKernel<ScalarType, N>;
+  fwd<<<SyncFreeBlocks(fwd, nChunks), kSyncFreeThreads, 0, stream>>>(rec_l, chunks, nChunks, M, slots, sync);
+  bwd<<<SyncFreeBlocks(bwd, nChunks), kSyncFreeThreads, 0, stream>>>(rec_u, chunks, nChunks, nRows, M, slots + 1,
+                                                                     sync);
 }
 
 }  // namespace
@@ -1099,53 +1441,55 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
       }
       gpuErrChk(cudaStreamSynchronize(aux_stream));
     }
+    /*--- Device buffers of the sync-free solve, allocated outside of the capture. ---*/
+    const bool syncFree = !legacy && !IluLevelsOnly() && nVar <= 5 && DeviceSupportsSyncFree();
+    if (syncFree && d_ilu_sync == nullptr) {
+      const auto chunks = BuildSyncFreeChunks(precond_level_ptr, static_cast<unsigned>(32 / (nVar * nVar)));
+      ilu_n_chunks = chunks.size();
+      d_ilu_chunks = GPUMemoryAllocation::gpu_alloc_cpy<su2uint>(reinterpret_cast<const su2uint*>(chunks.data()),
+                                                                 chunks.size() * sizeof(uint2));
+      d_ilu_sync = GPUMemoryAllocation::gpu_alloc<unsigned, true>((4 + nPointDomain) * sizeof(unsigned));
+    }
     cudaGraph_t graph;
     gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
 
-    /*--- Forward substitution: one exact pass over the levels in increasing order,
-     * (L+I).prod = vec, see IluForwardKernel. The packed kernels (several rows per block, see
-     * IluForwardPackedKernel) do the same arithmetic, the old ones are used for nVar > 5 and with
-     * SU2_GPU_ILU_LEGACY=1. ---*/
-    for (auto level = 0ul; level < nLevels; ++level) {
-      const auto begin = precond_level_ptr[level];
-      const auto size = precond_level_ptr[level + 1] - begin;
-      if (size == 0) continue;
-      if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
-            constexpr int N = decltype(nv)::value;
-            const unsigned rowsPerWarp = PackedRowsPerWarp(size, 32 / (N * N), 1);
-            const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
-            const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
-            IluForwardPackedKernel<ScalarType, N><<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0,
-                                                    aux_stream>>>(reinterpret_cast<const uint4*>(d_precond_rec_l),
-                                                                  begin, size, M, d_precond_ptrs, rowsPerWarp);
-          })) {
-        continue;
+    /*--- Triangular solves, (L+I).prod = vec then U.prod = prod. The packed kernels do the same
+     * arithmetic as the old ones (IluForwardKernel / IluBackwardKernel), which are used for nVar > 5 and
+     * with SU2_GPU_ILU_LEGACY=1. Of the packed ones the default is the sync-free pair (one launch per
+     * direction, see IluForwardSyncFreeKernel), SU2_GPU_ILU_LEVELS=1 selects the level-scheduled pair (one
+     * exact pass over the levels in each direction, see IluForwardPackedKernel). ---*/
+    const bool packed = !legacy && DispatchPackedNVar(nVar, [&](auto nv) {
+      constexpr int N = decltype(nv)::value;
+      if (syncFree) {
+        LaunchIluSyncFree<ScalarType, N>(aux_stream, reinterpret_cast<const uint4*>(d_precond_rec_l),
+                                         reinterpret_cast<const uint4*>(d_precond_rec_u),
+                                         reinterpret_cast<const uint2*>(d_ilu_chunks),
+                                         static_cast<unsigned>(ilu_n_chunks), M, d_precond_ptrs, nPointDomain,
+                                         d_ilu_sync);
+      } else {
+        LaunchIluLevelsPacked<ScalarType, N>(aux_stream, precond_level_ptr,
+                                             reinterpret_cast<const uint4*>(d_precond_rec_l),
+                                             reinterpret_cast<const uint4*>(d_precond_rec_u), M, d_precond_ptrs,
+                                             nPointDomain);
       }
-      IluForwardKernel<ScalarType>
-          <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, d_precond_ptrs);
-    }
+    });
 
-    /*--- Backward substitution: one exact pass over the levels in decreasing order,
-     * U.prod = prod, see IluBackwardKernel. ---*/
-    for (auto level = nLevels; level > 0;) {
-      --level;
-      const auto begin = precond_level_ptr[level];
-      const auto size = precond_level_ptr[level + 1] - begin;
-      if (size == 0) continue;
-      if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
-            constexpr int N = decltype(nv)::value;
-            const unsigned rowsPerWarp = PackedRowsPerWarp(size, 32 / (N * N), 1);
-            const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
-            const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
-            IluBackwardPackedKernel<ScalarType, N>
-                <<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, aux_stream>>>(
-                    reinterpret_cast<const uint4*>(d_precond_rec_u), begin, size, nPointDomain, M, d_precond_ptrs + 1,
-                    rowsPerWarp);
-          })) {
-        continue;
+    if (!packed) {
+      for (auto level = 0ul; level < nLevels; ++level) {
+        const auto begin = precond_level_ptr[level];
+        const auto size = precond_level_ptr[level + 1] - begin;
+        if (size == 0) continue;
+        IluForwardKernel<ScalarType>
+            <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, d_precond_ptrs);
       }
-      IluBackwardKernel<ScalarType>
-          <<<size, threads, sharedBackward, aux_stream>>>(d_precond_level_idx, begin, size, nPointDomain, nVar, M, d_precond_ptrs + 1);
+      for (auto level = nLevels; level > 0;) {
+        --level;
+        const auto begin = precond_level_ptr[level];
+        const auto size = precond_level_ptr[level + 1] - begin;
+        if (size == 0) continue;
+        IluBackwardKernel<ScalarType><<<size, threads, sharedBackward, aux_stream>>>(
+            d_precond_level_idx, begin, size, nPointDomain, nVar, M, d_precond_ptrs + 1);
+      }
     }
 
     gpuErrChk(cudaStreamEndCapture(aux_stream, &graph));
@@ -1158,6 +1502,11 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
   h_precond_ptrs[0] = const_cast<ScalarType*>(d_vec);
   h_precond_ptrs[1] = d_prod;
   gpuErrChk(cudaMemcpyAsync(d_precond_ptrs, h_precond_ptrs, 2 * sizeof(ScalarType*), cudaMemcpyHostToDevice, aux_stream));
+  /*--- The epoch of the sync-free solve rises by 2 per apply and would wrap after 2^31 applies. Long before
+   * that the flags and counters are zeroed again (stale flags then never match an epoch). ---*/
+  if (d_ilu_sync != nullptr && ++ilu_apply_count % (1ull << 29) == 0) {
+    gpuErrChk(cudaMemsetAsync(d_ilu_sync, 0, (4 + nPointDomain) * sizeof(unsigned), aux_stream));
+  }
   gpuErrChk(cudaGraphLaunch(precond_fwd_graph_exec, aux_stream));
   gpuErrChk(cudaStreamSynchronize(aux_stream));
   gpuErrChk(cudaGetLastError());
@@ -1832,6 +2181,144 @@ void CSysMatrix<ScalarType>::JoinBoundaryWithDevice() {
   gpuErrChk(cudaDeviceSynchronize());
   device_assembled = true;
 }
+
+namespace SU2_GPU_TEST {
+
+template <class T>
+IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPattern& pattern,
+                                 const std::vector<T>& valL, const std::vector<T>& valU, const std::vector<T>& valD,
+                                 const std::vector<T>& rhs, unsigned reps, unsigned warps) {
+  IluTriSolveResult res;
+  if (nVar < 1 || nVar > 5 || nRows == 0 || !DeviceSupportsSyncFree()) return res;
+  const unsigned long bs = nVar * nVar;
+
+  /*--- Levels of the L pattern, rows in increasing order within a level. ---*/
+  std::vector<su2uint> level(nRows, 0), level_ptr(1, 0), level_idx;
+  su2uint nLevels = 0;
+  for (unsigned long i = 0; i < nRows; ++i) {
+    su2uint lv = 0;
+    for (auto k = pattern.ptrL[i]; k < pattern.ptrL[i + 1]; ++k) lv = std::max<su2uint>(lv, level[pattern.colL[k]] + 1);
+    level[i] = lv;
+    nLevels = std::max<su2uint>(nLevels, lv + 1);
+  }
+  level_ptr.assign(nLevels + 1, 0);
+  for (unsigned long i = 0; i < nRows; ++i) ++level_ptr[level[i] + 1];
+  for (su2uint l = 0; l < nLevels; ++l) level_ptr[l + 1] += level_ptr[l];
+  level_idx.resize(nRows);
+  {
+    std::vector<su2uint> fill(level_ptr.begin(), level_ptr.end() - 1);
+    for (unsigned long i = 0; i < nRows; ++i) level_idx[fill[level[i]]++] = static_cast<su2uint>(i);
+  }
+  const unsigned maxRows = 32 / (nVar * nVar);
+  const auto chunks = BuildSyncFreeChunks(level_ptr, maxRows);
+  res.nLevels = nLevels;
+  res.nChunks = static_cast<unsigned>(chunks.size());
+
+  auto up = [](const auto& v) {
+    using E = typename std::decay_t<decltype(v)>::value_type;
+    E* d = nullptr;
+    gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d), std::max<size_t>(1, v.size()) * sizeof(E)));
+    gpuErrChk(cudaMemcpy(d, v.data(), v.size() * sizeof(E), cudaMemcpyHostToDevice));
+    return d;
+  };
+  su2uint* dPtrL = up(pattern.ptrL);
+  su2uint* dColL = up(pattern.colL);
+  su2uint* dPtrU = up(pattern.ptrU);
+  su2uint* dColU = up(pattern.colU);
+  T* dL = up(valL);
+  T* dU = up(valU);
+  T* dD = up(valD);
+  T* dVec = up(rhs);
+  su2uint* dLevelIdx = up(level_idx);
+  uint2* dChunks = up(chunks);
+  T* dProd = nullptr;
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dProd), nRows * nVar * sizeof(T)));
+  unsigned* dSync = nullptr;
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dSync), (4 + nRows) * sizeof(unsigned)));
+  gpuErrChk(cudaMemset(dSync, 0, (4 + nRows) * sizeof(unsigned)));
+  uint4 *dRecL = nullptr, *dRecU = nullptr;
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dRecL), nRows * sizeof(uint4)));
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dRecU), nRows * sizeof(uint4)));
+  T** dSlots = nullptr;
+  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dSlots), 2 * sizeof(T*)));
+  T* hSlots[2] = {dVec, dProd};
+  gpuErrChk(cudaMemcpy(dSlots, hSlots, sizeof(hSlots), cudaMemcpyHostToDevice));
+
+  cudaStream_t stream;
+  gpuErrChk(cudaStreamCreate(&stream));
+  const unsigned blocks = static_cast<unsigned>((nRows + 127) / 128);
+  BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrL, dRecL);
+  BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrU, dRecU);
+
+  const DeviceLDU<T> M{dD, dL, dU, dPtrL, dColL, dPtrU, dColU};
+  const std::vector<su2uint>& lp = level_ptr;
+
+  auto fetch = [&](std::vector<T>& out) {
+    out.resize(nRows * nVar);
+    gpuErrChk(cudaMemcpy(out.data(), dProd, out.size() * sizeof(T), cudaMemcpyDeviceToHost));
+  };
+
+  /*--- Reference: level-scheduled solve. ---*/
+  DispatchPackedNVar(nVar, [&](auto nv) {
+    constexpr int N = decltype(nv)::value;
+    LaunchIluLevelsPacked<T, N>(stream, lp, dRecL, dRecU, M, dSlots, nRows);
+  });
+  gpuErrChk(cudaStreamSynchronize(stream));
+  gpuErrChk(cudaGetLastError());
+  std::vector<T> ref, got;
+  fetch(ref);
+
+  /*--- Sync-free solve in a graph, replayed. The output is filled with NaN bytes before every replay, so a row
+   * that reads a neighbour before it is done produces NaN. ---*/
+  if (warps > 0) setenv("SU2_GPU_ILU_SF_WARPS", std::to_string(warps).c_str(), 1);
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  DispatchPackedNVar(nVar, [&](auto nv) {
+    constexpr int N = decltype(nv)::value;
+    LaunchIluSyncFree<T, N>(stream, dRecL, dRecU, dChunks, res.nChunks, M, dSlots, nRows, dSync);
+  });
+  gpuErrChk(cudaStreamEndCapture(stream, &graph));
+  gpuErrChk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  gpuErrChk(cudaGraphDestroy(graph));
+  if (warps > 0) unsetenv("SU2_GPU_ILU_SF_WARPS");
+
+  for (unsigned r = 0; r < reps; ++r) {
+    gpuErrChk(cudaMemsetAsync(dProd, 0xff, nRows * nVar * sizeof(T), stream));
+    gpuErrChk(cudaGraphLaunch(exec, stream));
+    gpuErrChk(cudaStreamSynchronize(stream));
+    gpuErrChk(cudaGetLastError());
+    fetch(got);
+    ++res.nRuns;
+    if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(T)) != 0) ++res.nMismatch;
+  }
+
+  res.reference.assign(ref.begin(), ref.end());
+  cudaGraphExecDestroy(exec);
+  cudaStreamDestroy(stream);
+  for (void* p : {static_cast<void*>(dPtrL), static_cast<void*>(dColL), static_cast<void*>(dPtrU),
+                  static_cast<void*>(dColU), static_cast<void*>(dL), static_cast<void*>(dU), static_cast<void*>(dD),
+                  static_cast<void*>(dVec), static_cast<void*>(dLevelIdx), static_cast<void*>(dChunks),
+                  static_cast<void*>(dProd), static_cast<void*>(dSync), static_cast<void*>(dRecL),
+                  static_cast<void*>(dRecU), static_cast<void*>(dSlots)})
+    cudaFree(p);
+  return res;
+}
+
+template IluTriSolveResult RunIluTriSolve<su2mixedfloat>(unsigned, unsigned long, const IluPattern&,
+                                                         const std::vector<su2mixedfloat>&,
+                                                         const std::vector<su2mixedfloat>&,
+                                                         const std::vector<su2mixedfloat>&,
+                                                         const std::vector<su2mixedfloat>&, unsigned, unsigned);
+#if defined(USE_MIXED_PRECISION) && !defined(USE_SINGLE_PRECISION)
+template IluTriSolveResult RunIluTriSolve<passivedouble>(unsigned, unsigned long, const IluPattern&,
+                                                         const std::vector<passivedouble>&,
+                                                         const std::vector<passivedouble>&,
+                                                         const std::vector<passivedouble>&,
+                                                         const std::vector<passivedouble>&, unsigned, unsigned);
+#endif
+
+}  // namespace SU2_GPU_TEST
 
 #define INSTANTIATE_MATRIX(TYPE)                                                            \
 template void CSysMatrix<TYPE>::SetBoundaryJoin(const std::vector<unsigned long>&,          \

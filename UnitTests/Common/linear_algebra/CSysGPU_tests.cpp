@@ -31,6 +31,7 @@
 #include "../../../Common/include/linear_algebra/CSysMatrix.hpp"
 #include "../../../Common/include/linear_algebra/CSysSolve.hpp"
 #include "../../../Common/include/linear_algebra/CPreconditioner.hpp"
+#include "../../../Common/include/linear_algebra/CSysMatrixGPUTest.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -613,6 +614,129 @@ TEST_CASE("Packed ILU kernels are bitwise identical to the one-block-per-row ker
       for (const double v : got) norm += std::fabs(v);
       CHECK(norm > 0.0);
     }
+  }
+}
+
+/*--- Sync-free triangular solve. The test problems are block patterns given by the lower neighbours of every row
+ * (the upper pattern is the transpose, as in the ILU of a symmetric pattern) with random block values. ---*/
+
+struct TriSolveProblem {
+  SU2_GPU_TEST::IluPattern pattern;
+  std::vector<TestScalar> valL, valU, valD, rhs;
+  unsigned long nRows = 0;
+};
+
+/*! @brief lower[i] lists the columns j < i of row i in increasing order. The values are small (the solve is
+ * contractive, the results stay in range even over 100k dependent rows), D plays the role of the inverted
+ * diagonal blocks. */
+TriSolveProblem MakeTriSolveProblem(unsigned nVar, const std::vector<std::vector<uint32_t>>& lower, unsigned seed) {
+  TriSolveProblem p;
+  const unsigned long n = lower.size();
+  const unsigned long bs = nVar * nVar;
+  p.nRows = n;
+  auto& pat = p.pattern;
+  pat.ptrL.assign(1, 0);
+  std::vector<std::vector<uint32_t>> upper(n);
+  for (unsigned long i = 0; i < n; ++i) {
+    for (const auto j : lower[i]) {
+      pat.colL.push_back(j);
+      upper[j].push_back(static_cast<uint32_t>(i));
+    }
+    pat.ptrL.push_back(static_cast<uint32_t>(pat.colL.size()));
+  }
+  pat.ptrU.assign(1, 0);
+  for (unsigned long i = 0; i < n; ++i) {
+    for (const auto j : upper[i]) pat.colU.push_back(j);
+    pat.ptrU.push_back(static_cast<uint32_t>(pat.colU.size()));
+  }
+
+  std::mt19937 gen(seed);
+  std::uniform_real_distribution<double> small(-0.15, 0.15), diag(-1.0, 1.0);
+  p.valL.resize(pat.colL.size() * bs);
+  p.valU.resize(pat.colU.size() * bs);
+  p.valD.resize(n * bs);
+  p.rhs.resize(n * nVar);
+  for (auto& v : p.valL) v = small(gen);
+  for (auto& v : p.valU) v = small(gen);
+  for (auto& v : p.valD) v = diag(gen);
+  for (auto& v : p.rhs) v = diag(gen);
+  return p;
+}
+
+/*! @brief Solves with the level-scheduled and the sync-free kernels, checks bitwise equality over many replays. */
+void CheckSyncFreeSolve(unsigned nVar, const std::vector<std::vector<uint32_t>>& lower, unsigned seed, unsigned reps,
+                        unsigned warps) {
+  const auto p = MakeTriSolveProblem(nVar, lower, seed);
+  const auto res = SU2_GPU_TEST::RunIluTriSolve<TestScalar>(nVar, p.nRows, p.pattern, p.valL, p.valU, p.valD, p.rhs,
+                                                            reps, warps);
+  INFO("nVar " << nVar << ", rows " << p.nRows << ", levels " << res.nLevels << ", chunks " << res.nChunks
+                << ", warps " << warps << ", seed " << seed);
+  REQUIRE(res.nRuns == reps);
+  CHECK(res.nMismatch == 0);
+  double norm = 0.0;
+  bool finite = true;
+  for (const double v : res.reference) {
+    norm += std::fabs(v);
+    finite = finite && std::isfinite(v);
+  }
+  CHECK(finite);
+  CHECK(norm > 0.0);
+}
+
+/*! @brief Every row depends on up to maxNeighbours random rows among the previous window rows. */
+std::vector<std::vector<uint32_t>> RandomBanded(unsigned long n, unsigned window, unsigned maxNeighbours,
+                                                unsigned seed) {
+  std::mt19937 gen(seed);
+  std::vector<std::vector<uint32_t>> lower(n);
+  for (unsigned long i = 1; i < n; ++i) {
+    const unsigned long lo = i > window ? i - window : 0;
+    const unsigned k = std::min<unsigned long>(gen() % (maxNeighbours + 1), i - lo);
+    for (unsigned a = 0; a < k; ++a) lower[i].push_back(static_cast<uint32_t>(lo + gen() % (i - lo)));
+    std::sort(lower[i].begin(), lower[i].end());
+    lower[i].erase(std::unique(lower[i].begin(), lower[i].end()), lower[i].end());
+  }
+  return lower;
+}
+
+TEST_CASE("Sync-free ILU triangular solve is bitwise identical to the level-scheduled one", "[LinearAlgebra][CUDA]") {
+  for (const unsigned nVar : {1u, 2u, 3u, 4u, 5u}) {
+    /*--- Many levels: random neighbours within a window of 40 rows. ---*/
+    CheckSyncFreeSolve(nVar, RandomBanded(6000, 40, 4, 11 + nVar), 100 + nVar, 60, 0);
+    /*--- Neighbours anywhere before the row (fewer, irregular levels). ---*/
+    CheckSyncFreeSolve(nVar, RandomBanded(30000, 30000, 6, 21 + nVar), 200 + nVar, 40, 0);
+    /*--- Also with very few warps: one warp, then three, must neither deadlock nor change a bit. ---*/
+    CheckSyncFreeSolve(nVar, RandomBanded(3000, 25, 3, 31 + nVar), 300 + nVar, 8, 1);
+    CheckSyncFreeSolve(nVar, RandomBanded(3000, 25, 3, 41 + nVar), 400 + nVar, 8, 3);
+  }
+}
+
+TEST_CASE("Sync-free ILU triangular solve on a deep chain and on wide levels", "[LinearAlgebra][CUDA]") {
+  for (const unsigned nVar : {1u, 2u, 3u, 4u, 5u}) {
+    /*--- Bidiagonal matrix, 100k levels of one row: the longest possible dependency chain. ---*/
+    {
+      std::vector<std::vector<uint32_t>> lower(100000);
+      for (uint32_t i = 1; i < lower.size(); ++i) lower[i].push_back(i - 1);
+      CheckSyncFreeSolve(nVar, lower, 500 + nVar, 20, 0);
+      CheckSyncFreeSolve(nVar, lower, 510 + nVar, 3, 1);
+    }
+    /*--- 30 levels of 4000 rows, every row depends on up to 4 random rows of the previous level. ---*/
+    {
+      constexpr unsigned nLevels = 30, width = 4000;
+      std::mt19937 gen(600 + nVar);
+      std::vector<std::vector<uint32_t>> lower(static_cast<size_t>(nLevels) * width);
+      for (unsigned l = 1; l < nLevels; ++l) {
+        for (unsigned w = 0; w < width; ++w) {
+          auto& row = lower[static_cast<size_t>(l) * width + w];
+          const unsigned k = 1 + gen() % 4;
+          for (unsigned a = 0; a < k; ++a) row.push_back((l - 1) * width + gen() % width);
+          std::sort(row.begin(), row.end());
+          row.erase(std::unique(row.begin(), row.end()), row.end());
+        }
+      }
+      CheckSyncFreeSolve(nVar, lower, 700 + nVar, 40, 0);
+    }
+    /*--- Rows with no neighbours at all (one huge level), and a diagonal-heavy mix. ---*/
+    CheckSyncFreeSolve(nVar, std::vector<std::vector<uint32_t>>(5000), 800 + nVar, 10, 0);
   }
 }
 
