@@ -29,6 +29,7 @@
 #include "../../include/basic_types/codi_host_only.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
@@ -456,6 +457,263 @@ __global__ void IluBackwardKernel(const su2uint* __restrict__ level_idx, unsigne
   if (jVar == 0) prod[iRow * nVar + iVar] = out;
 }
 
+/*--- Packed ILU kernels. Same arithmetic as IluFactorColorKernel / IluForwardKernel /
+ * IluBackwardKernel above (same operations per matrix entry, same summation order per row, same
+ * fused multiply-adds), but a row is worked on by a group of nVar*nVar lanes of one warp instead of
+ * a whole CUDA block, so one warp holds 32 / (nVar*nVar) rows (32 for nVar=1, 8 for 2, 3 for 3, 2
+ * for 4, 1 for 5) and a block holds several warps. The cross-lane exchanges that used shared
+ * memory and __syncthreads go through __shfl_sync restricted to the lanes of the row's group, in
+ * the same order as the old reductions, so no result changes. Each lane only ever reads and writes
+ * its own entry of a block in global memory. nVar > 5 (more than 32 lanes per row) keeps the
+ * old kernels. The old kernels also stay for SU2_GPU_ILU_LEGACY=1 and as the reference of the
+ * unit tests. ---*/
+
+/*! \brief Product that the compiler may not fuse with a following add, to keep an intermediate
+ *         that the old kernels stored to memory before summing it rounded. */
+__device__ FORCEINLINE double MulNoFma(double a, double b) { return __dmul_rn(a, b); }
+__device__ FORCEINLINE float MulNoFma(float a, float b) { return __fmul_rn(a, b); }
+
+/*! \brief Value of the lane \p src (absolute lane in the warp) among the lanes of \p mask. A group
+ *         of one lane (nVar = 1) needs no exchange. */
+template <int NVAR, class T>
+__device__ FORCEINLINE T GroupShfl(unsigned mask, T v, unsigned src) {
+  if constexpr (NVAR == 1) {
+    return v;
+  } else {
+    return __shfl_sync(mask, v, src);
+  }
+}
+
+/*! \brief Where a thread sits in the packed layout of a kernel with NVAR*NVAR lanes per row. */
+template <int NVAR>
+struct PackedRowLane {
+  static constexpr unsigned G = NVAR * NVAR;
+  static constexpr unsigned rowsPerWarp = 32 / G;
+  bool active;       /*!< \brief false for the lanes of a warp that do not fit a whole row. */
+  unsigned long row; /*!< \brief Index of the row within the launch (level or color). */
+  unsigned base;     /*!< \brief First lane of this row's group within the warp. */
+  unsigned mask;     /*!< \brief Lane mask of this row's group. */
+  unsigned entry;    /*!< \brief Block entry owned by the lane, iVar * NVAR + jVar. */
+
+  __device__ FORCEINLINE PackedRowLane() {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned slot = lane / G;
+    base = slot * G;
+    entry = lane - base;
+    mask = (G == 32u) ? 0xffffffffu : (((1u << G) - 1u) << base);
+    row = (static_cast<unsigned long>(blockIdx.x) * (blockDim.x >> 5) + warp) * rowsPerWarp + slot;
+    active = slot < rowsPerWarp;
+  }
+};
+
+/*!
+ * \brief Packed version of IluFactorColorKernel, see the comments there for the algorithm.
+ * \note Grid: blockDim.x a multiple of 32, ceil(color_size / rowsPerWarp / warpsPerBlock) blocks.
+ *       No shared memory. The 2 * nVar*nVar scalars of shared memory of the old kernel (Lij and
+ *       the inversion buffer) live in registers, a lane holds its own entry and reads the entries
+ *       of the other lanes of its row through shuffles.
+ */
+template <class ScalarType, int NVAR>
+__global__ void IluFactorColorPackedKernel(const su2uint* __restrict__ color_idx, unsigned long color_begin,
+                                           unsigned long color_size, unsigned long nRows, DeviceLDU<ScalarType> A,
+                                           DeviceLDU<ScalarType> M) {
+  const PackedRowLane<NVAR> L;
+  if (!L.active || L.row >= color_size) return;
+
+  constexpr unsigned long blockSize = NVAR * NVAR;
+  const unsigned long iRow = __ldg(color_idx + color_begin + L.row);
+  const unsigned long tid = L.entry;
+  const unsigned iVar = L.entry / NVAR, jVar = L.entry % NVAR;
+
+  /*--- Reset this row to the raw matrix entries, see IluFactorColorKernel. ---*/
+  M.d[iRow * blockSize + tid] = A.d[iRow * blockSize + tid];
+  auto scatter = [&](const su2uint* a_row_ptr, const su2uint* a_col_ind, const ScalarType* a_vals,
+                     const su2uint* m_row_ptr, const su2uint* m_col_ind, ScalarType* m_vals) {
+    auto ka = __ldg(a_row_ptr + iRow);
+    const auto ka_end = __ldg(a_row_ptr + iRow + 1);
+    for (auto k = __ldg(m_row_ptr + iRow); k < __ldg(m_row_ptr + iRow + 1); ++k) {
+      const auto jPoint = __ldg(m_col_ind + k);
+      while (ka < ka_end && __ldg(a_col_ind + ka) < jPoint) ++ka;
+      if (ka < ka_end && __ldg(a_col_ind + ka) == jPoint) {
+        m_vals[k * blockSize + tid] = __ldg(a_vals + ka * blockSize + tid);
+      } else {
+        m_vals[k * blockSize + tid] = ScalarType(0);
+      }
+    }
+  };
+  scatter(A.row_ptr_l, A.col_ind_l, A.l, M.row_ptr_l, M.col_ind_l, M.l);
+  scatter(A.row_ptr_u, A.col_ind_u, A.u, M.row_ptr_u, M.col_ind_u, M.u);
+
+  /*--- For this row (unknown), loop over its lower diagonal entries. ---*/
+  for (auto kl = __ldg(M.row_ptr_l + iRow); kl < __ldg(M.row_ptr_l + iRow + 1); ++kl) {
+    const unsigned long jPoint = __ldg(M.col_ind_l + kl);
+
+    /*--- Lij = Block_ij * inv(Ujj): lane (iVar,jVar) sums over k Block_ij(iVar,k) * invUjj(k,jVar). ---*/
+    const ScalarType bij = M.l[kl * blockSize + tid];
+    const ScalarType djj = M.d[jPoint * blockSize + tid];
+    ScalarType Lij = 0;
+    for (auto k = 0u; k < NVAR; ++k) {
+      Lij += GroupShfl<NVAR>(L.mask, bij, L.base + iVar * NVAR + k) *
+             GroupShfl<NVAR>(L.mask, djj, L.base + k * NVAR + jVar);
+    }
+
+    /*--- Lij holds Aij*inv(Ujj). Jump to the upper part of the jPoint row. ---*/
+    for (auto ku = __ldg(M.row_ptr_u + jPoint); ku < __ldg(M.row_ptr_u + jPoint + 1); ++ku) {
+      const unsigned long kPoint = __ldg(M.col_ind_u + ku);
+      if (kPoint >= nRows) break;
+
+      /*--- If Aik exists, update it: Aik -= Lij * Ujk ---*/
+      auto* Block_ik = GetBlockILU(M, NVAR, iRow, kPoint);
+      if (Block_ik == nullptr) continue;
+
+      const ScalarType ujk = M.u[ku * blockSize + tid];
+      ScalarType prod = 0;
+      for (auto k = 0u; k < NVAR; ++k) {
+        prod += GroupShfl<NVAR>(L.mask, Lij, L.base + iVar * NVAR + k) *
+                GroupShfl<NVAR>(L.mask, ujk, L.base + k * NVAR + jVar);
+      }
+      Block_ik[tid] -= prod;
+    }
+
+    /*--- Store Lij in the lower triangular part. ---*/
+    M.l[kl * blockSize + tid] = Lij;
+  }
+
+  /*--- Invert the diagonal entry, Uii, for the rows that depend on it (ParallelMatrixInverse in
+   * registers: a = block, inv = identity, then Gauss-Jordan with the same operations and order). ---*/
+  ScalarType a = M.d[iRow * blockSize + tid];
+  ScalarType inv = ScalarType(iVar == jVar);
+  for (auto k = 0u; k < NVAR; ++k) {
+    if (iVar == k && jVar == k) SU2_LinAlg::RegularizePivot(a);
+    const ScalarType pivot = GroupShfl<NVAR>(L.mask, a, L.base + k * NVAR + k);
+    if (iVar == k) {
+      a /= pivot;
+      inv /= pivot;
+    }
+    const ScalarType factor = GroupShfl<NVAR>(L.mask, a, L.base + iVar * NVAR + k);
+    const ScalarType akj = GroupShfl<NVAR>(L.mask, a, L.base + k * NVAR + jVar);
+    const ScalarType ikj = GroupShfl<NVAR>(L.mask, inv, L.base + k * NVAR + jVar);
+    if (iVar != k) {
+      a -= factor * akj;
+      inv -= factor * ikj;
+    }
+  }
+  M.d[iRow * blockSize + tid] = inv;
+}
+
+/*!
+ * \brief Packed version of IluForwardKernel, (L+I).prod = vec for the rows of one level.
+ * \note The loads that do not depend on each other are issued together: the factor blocks of a
+ *       chunk of neighbors are read while the column indices are, not after them, and the right
+ *       hand side is read at the start. The sums keep the order of the old kernel (neighbors in
+ *       increasing k, then j = 0..nVar-1 across the group).
+ */
+template <class ScalarType, int NVAR>
+__global__ void IluForwardPackedKernel(const su2uint* __restrict__ level_idx, unsigned long level_begin,
+                                       unsigned long level_size, DeviceLDU<ScalarType> M, ScalarType* const* io) {
+  const PackedRowLane<NVAR> L;
+  if (!L.active || L.row >= level_size) return;
+
+  constexpr unsigned long blockSize = NVAR * NVAR;
+  const ScalarType* __restrict__ vec = io[0];
+  ScalarType* __restrict__ prod = io[1];
+
+  const unsigned long iRow = __ldg(level_idx + level_begin + L.row);
+  const unsigned iVar = L.entry / NVAR, jVar = L.entry % NVAR;
+  const auto kb = __ldg(M.row_ptr_l + iRow);
+  const auto ke = __ldg(M.row_ptr_l + iRow + 1);
+  const ScalarType rhs = vec[iRow * NVAR + iVar];
+
+  ScalarType acc = 0;
+  for (auto k0 = kb; k0 < ke; k0 += 4) {
+    su2uint col[4] = {0, 0, 0, 0};
+    ScalarType blk[4];
+    ScalarType xv[4];
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      if (k0 + u < ke) {
+        col[u] = __ldg(M.col_ind_l + k0 + u);
+        blk[u] = __ldg(M.l + (k0 + u) * blockSize + L.entry);
+      }
+    }
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      if (k0 + u < ke) xv[u] = prod[static_cast<unsigned long>(col[u]) * NVAR + jVar];
+    }
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      if (k0 + u < ke) acc += blk[u] * xv[u];
+    }
+  }
+
+  ScalarType sum = 0;
+  for (auto j = 0u; j < NVAR; ++j) sum += GroupShfl<NVAR>(L.mask, acc, L.base + iVar * NVAR + j);
+
+  if (jVar == 0) prod[iRow * NVAR + iVar] = rhs - sum;
+}
+
+/*!
+ * \brief Packed version of IluBackwardKernel, U.prod = prod for the rows of one level.
+ * \note Columns at or beyond nRows (halos) end the row's sum, as the break of the old kernel does.
+ */
+template <class ScalarType, int NVAR>
+__global__ void IluBackwardPackedKernel(const su2uint* __restrict__ level_idx, unsigned long level_begin,
+                                        unsigned long level_size, unsigned long nRows, DeviceLDU<ScalarType> M,
+                                        ScalarType* const* io) {
+  const PackedRowLane<NVAR> L;
+  if (!L.active || L.row >= level_size) return;
+
+  constexpr unsigned long blockSize = NVAR * NVAR;
+  ScalarType* __restrict__ prod = io[0];
+
+  const unsigned long iRow = __ldg(level_idx + level_begin + L.row);
+  const unsigned iVar = L.entry / NVAR, jVar = L.entry % NVAR;
+  const auto kb = __ldg(M.row_ptr_u + iRow);
+  const auto ke = __ldg(M.row_ptr_u + iRow + 1);
+  const ScalarType dblk = __ldg(M.d + iRow * blockSize + L.entry);
+  const ScalarType rhs = prod[iRow * NVAR + iVar];
+
+  ScalarType acc = 0;
+  bool alive = true;
+  for (auto k0 = kb; alive && k0 < ke; k0 += 4) {
+    su2uint col[4] = {0, 0, 0, 0};
+    ScalarType blk[4];
+    ScalarType xv[4];
+    bool ok[4];
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      ok[u] = k0 + u < ke;
+      if (ok[u]) {
+        col[u] = __ldg(M.col_ind_u + k0 + u);
+        blk[u] = __ldg(M.u + (k0 + u) * blockSize + L.entry);
+        ok[u] = col[u] < nRows;
+      }
+    }
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      if (ok[u]) xv[u] = prod[static_cast<unsigned long>(col[u]) * NVAR + jVar];
+    }
+#pragma unroll
+    for (unsigned u = 0; u < 4; ++u) {
+      alive = alive && ok[u];
+      if (alive) acc += blk[u] * xv[u];
+    }
+  }
+
+  ScalarType sum = 0;
+  for (auto j = 0u; j < NVAR; ++j) sum += GroupShfl<NVAR>(L.mask, acc, L.base + iVar * NVAR + j);
+
+  /*--- aux(iVar) = prod(iRow,iVar) - sum, then out(iVar) = sum over j of D(iVar,j) * aux(j). ---*/
+  const ScalarType aux = rhs - sum;
+  const ScalarType auxj = GroupShfl<NVAR>(L.mask, aux, L.base + jVar * NVAR);
+  const ScalarType part = MulNoFma(dblk, auxj);
+  ScalarType out = 0;
+  for (auto j = 0u; j < NVAR; ++j) out += GroupShfl<NVAR>(L.mask, part, L.base + iVar * NVAR + j);
+
+  if (jVar == 0) prod[iRow * NVAR + iVar] = out;
+}
+
 /*!
  * \brief Block-LDU SpMV kernel: y[iRow] = (L + D + U) * x per block-row. Several rows are
  *        batched into one CUDA block (blockDim.x / nVar of them, see MatrixVectorProductGPU)
@@ -551,6 +809,43 @@ __global__ void QuantizedBlockLDU_SpMV_kernel(
     sum += addBlock(q_scale_u + k * nVar, q_blocks_u + k * nVar * nVar, x + col * nVar);
   }
   y[iRow * nVar + iVar] = sum;
+}
+
+/*! \brief SU2_GPU_ILU_LEGACY=1 selects the one-block-per-row ILU kernels (reference for the unit tests). */
+inline bool IluLegacyKernels() {
+  const char* e = std::getenv("SU2_GPU_ILU_LEGACY");
+  return e != nullptr && e[0] == '1';
+}
+
+/*!
+ * \brief Warps per block of a packed ILU launch over \p rows rows. About two warps per SM or more
+ *        are wanted so that narrow levels still spread over the whole GPU (a level is latency bound,
+ *        its duration is the dependent-load chain of one row), wide ones use up to 4 warps per block
+ *        to limit the number of blocks to dispatch.
+ */
+inline unsigned PackedWarpsPerBlock(unsigned long rows, unsigned rowsPerWarp) {
+  static const int nSM = [] {
+    int dev = 0, n = 1;
+    if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    return std::max(n, 1);
+  }();
+  const unsigned long warps = (rows + rowsPerWarp - 1) / rowsPerWarp;
+  const unsigned long perSM = 2ul * static_cast<unsigned long>(nSM);
+  return static_cast<unsigned>(std::min(4ul, std::max(1ul, (warps + perSM - 1) / perSM)));
+}
+
+/*! \brief Calls f(std::integral_constant<int, nVar>) for the nVar that have a packed ILU layout
+ *         (nVar*nVar lanes fit a warp), returns false for the others. */
+template <class F>
+inline bool DispatchPackedNVar(unsigned long nVar, F&& f) {
+  switch (nVar) {
+    case 1: f(std::integral_constant<int, 1>{}); return true;
+    case 2: f(std::integral_constant<int, 2>{}); return true;
+    case 3: f(std::integral_constant<int, 3>{}); return true;
+    case 4: f(std::integral_constant<int, 4>{}); return true;
+    case 5: f(std::integral_constant<int, 5>{}); return true;
+    default: return false;
+  }
 }
 
 /*!
@@ -651,6 +946,26 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
    * change execution order relative to the rest of the (single-stream) solver. ---*/
   if (aux_stream == nullptr) gpuErrChk(cudaStreamCreate(&aux_stream));
 
+  /*--- Launch the factorization of rows[begin, begin+size) of an index table: the packed kernel (a
+   * group of nVar*nVar lanes per row, several rows per block) where nVar allows it, otherwise or with
+   * SU2_GPU_ILU_LEGACY=1 the old one-block-per-row kernel. Both do the same arithmetic. ---*/
+  const bool legacy = IluLegacyKernels();
+  auto launchFactor = [&](const su2uint* idx, unsigned long begin, unsigned long size) {
+    if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
+          constexpr int N = decltype(nv)::value;
+          constexpr unsigned rowsPerWarp = 32 / (N * N);
+          const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
+          const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
+          IluFactorColorPackedKernel<ScalarType, N>
+              <<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, aux_stream>>>(idx, begin, size,
+                                                                                            nPointDomain, A, M);
+        })) {
+      return;
+    }
+    IluFactorColorKernel<ScalarType>
+        <<<size, blockSize, shared, aux_stream>>>(idx, begin, size, nPointDomain, nVar, A, M);
+  };
+
   /*--- Once the matrix is transposed the factors cannot be refined, see ilu_can_refine, so
    * launch by levels instead of colors to eliminate the dependence on previous factors. ---*/
   if (!ilu_can_refine) {
@@ -658,8 +973,7 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
       const auto begin = precond_level_ptr[level];
       const auto size = precond_level_ptr[level + 1] - begin;
       if (size == 0) continue;
-      IluFactorColorKernel<ScalarType>
-          <<<size, blockSize, shared, aux_stream>>>(d_precond_level_idx, begin, size, nPointDomain, nVar, A, M);
+      launchFactor(d_precond_level_idx, begin, size);
     }
     gpuErrChk(cudaStreamSynchronize(aux_stream));
     gpuErrChk(cudaGetLastError());
@@ -685,8 +999,7 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
         const auto begin = ilu_color_ptr[color];
         const auto size = ilu_color_ptr[color + 1] - begin;
         if (size == 0) continue;
-        IluFactorColorKernel<ScalarType>
-            <<<size, blockSize, shared, aux_stream>>>(d_ilu_color_idx, begin, size, nPointDomain, nVar, A, M);
+        launchFactor(d_ilu_color_idx, begin, size);
       }
     }
 
@@ -740,15 +1053,28 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
   if (precond_fwd_graph_exec == nullptr) {
     SU2_ZONE_SCOPED_N("ILU graph capture")
 
+    const bool legacy = IluLegacyKernels();
     cudaGraph_t graph;
     gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
 
     /*--- Forward substitution: one exact pass over the levels in increasing order,
-     * (L+I).prod = vec, see IluForwardKernel. ---*/
+     * (L+I).prod = vec, see IluForwardKernel. The packed kernels (several rows per block, see
+     * IluForwardPackedKernel) do the same arithmetic, the old ones are used for nVar > 5 and with
+     * SU2_GPU_ILU_LEGACY=1. ---*/
     for (auto level = 0ul; level < nLevels; ++level) {
       const auto begin = precond_level_ptr[level];
       const auto size = precond_level_ptr[level + 1] - begin;
       if (size == 0) continue;
+      if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
+            constexpr int N = decltype(nv)::value;
+            constexpr unsigned rowsPerWarp = 32 / (N * N);
+            const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
+            const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
+            IluForwardPackedKernel<ScalarType, N><<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0,
+                                                    aux_stream>>>(d_precond_level_idx, begin, size, M, d_precond_ptrs);
+          })) {
+        continue;
+      }
       IluForwardKernel<ScalarType>
           <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, d_precond_ptrs);
     }
@@ -760,6 +1086,17 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
       const auto begin = precond_level_ptr[level];
       const auto size = precond_level_ptr[level + 1] - begin;
       if (size == 0) continue;
+      if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
+            constexpr int N = decltype(nv)::value;
+            constexpr unsigned rowsPerWarp = 32 / (N * N);
+            const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
+            const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
+            IluBackwardPackedKernel<ScalarType, N>
+                <<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, aux_stream>>>(
+                    d_precond_level_idx, begin, size, nPointDomain, M, d_precond_ptrs + 1);
+          })) {
+        continue;
+      }
       IluBackwardKernel<ScalarType>
           <<<size, threads, sharedBackward, aux_stream>>>(d_precond_level_idx, begin, size, nPointDomain, nVar, M, d_precond_ptrs + 1);
     }

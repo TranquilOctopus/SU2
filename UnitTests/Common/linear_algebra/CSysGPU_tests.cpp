@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -552,6 +553,67 @@ TEST_CASE("FGMRES solve on the device matches the CPU", "[LinearAlgebra][CUDA]")
   /*--- The two solutions are not bitwise equal (different reduction orders), they must agree to the
    * accuracy of the solve. ---*/
   CheckClose(xCpu, xGpu, nPointDomain * nVar, 1e-7);
+}
+
+/*! @brief Builds the GPU ILU of a random diagonally dominant matrix twice (the second build refines the first
+ * with a different matrix, as in the solver) and applies it to a random vector after each build. Returns both
+ * outputs. With legacy = true the old one-block-per-row kernels are used (SU2_GPU_ILU_LEGACY=1 while the
+ * graphs are captured), otherwise the packed ones. */
+static std::vector<double> RunGpuIlu(bool legacy, unsigned short nVar, unsigned long sweeps) {
+  if (legacy) setenv("SU2_GPU_ILU_LEGACY", "1", 1);
+  std::vector<double> out;
+  {
+    Mesh mesh;
+    CGeometry* geo = mesh.geo();
+    const std::string option = "LINEAR_SOLVER_ILU_GPU_SWEEPS= " + std::to_string(sweeps);
+    auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= ILU", option});
+    auto mat = MakeMatrix(geo, config.get(), nVar);
+    const unsigned long nPoint = geo->GetnPoint();
+    const unsigned long nPointDomain = geo->GetnPointDomain();
+    const unsigned long nElm = nPoint * nVar;
+    const auto kind = static_cast<ENUM_LINEAR_SOLVER_PREC>(config->GetKind_Linear_Solver_Prec());
+    auto prec = std::unique_ptr<CPreconditioner<TestScalar>>(
+        CPreconditioner<TestScalar>::Create(kind, *mat, geo, config.get()));
+
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      FillDiagonallyDominant(*mat, geo, nVar, 7007 + 13 * pass);
+      mat->HtDTransfer();
+      prec->Build();
+
+      TestVec x(nPoint, nPointDomain, nVar, 0.0), y(nPoint, nPointDomain, nVar, 0.0);
+      const auto hx = RandomHost(nElm, 8008 + pass);
+      for (unsigned long i = 0; i < nElm; ++i) x[i] = hx[i];
+      x.HtDTransfer();
+      {
+        DeviceExpressions on(true);
+        (*prec)(x, y);
+      }
+      y.DtHTransfer();
+      for (unsigned long i = 0; i < nPointDomain * nVar; ++i) out.push_back(SU2_TYPE::GetValue(y[i]));
+    }
+  }
+  if (legacy) unsetenv("SU2_GPU_ILU_LEGACY");
+  return out;
+}
+
+TEST_CASE("Packed ILU kernels are bitwise identical to the one-block-per-row kernels", "[LinearAlgebra][CUDA]") {
+  /*--- nVar 1, 4 and 5 are the sizes of the solver; 2 and 3 exercise the other packed layouts (8 and 3 rows per
+   * warp). Few sweeps leave the factors far from the exact ILU(0), which is where a different operation order
+   * would show; the exact result is covered by the test against the CPU above. ---*/
+  for (const unsigned short nVar : {1, 2, 3, 4, 5}) {
+    for (const unsigned long sweeps : {1ul, 2ul, 4ul}) {
+      INFO("nVar " << nVar << ", sweeps " << sweeps);
+      const auto ref = RunGpuIlu(true, nVar, sweeps);
+      const auto got = RunGpuIlu(false, nVar, sweeps);
+      REQUIRE(ref.size() == got.size());
+      REQUIRE(!ref.empty());
+      CHECK(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(double)) == 0);
+      /*--- The test is only meaningful if the result is not trivial. ---*/
+      double norm = 0.0;
+      for (const double v : got) norm += std::fabs(v);
+      CHECK(norm > 0.0);
+    }
+  }
 }
 
 TEST_CASE("A matrix assembled on the device is completed with the host contributions", "[LinearAlgebra][CUDA]") {
