@@ -180,7 +180,8 @@ CSysMatrix<ScalarType>::~CSysMatrix() {
     GPUMemoryAllocation::gpu_free(d_precond_rec_l);
     GPUMemoryAllocation::gpu_free(d_precond_rec_u);
     GPUMemoryAllocation::gpu_free(d_ilu_chunks);
-    GPUMemoryAllocation::gpu_free(d_ilu_sync);
+    GPUMemoryAllocation::gpu_free(d_ilu_tickets);
+    GPUMemoryAllocation::gpu_free(d_ilu_tmp);
 #ifdef SU2_ENABLE_CUDA_KERNELS
     if constexpr (su2_gpu_capable_v<ScalarType>) {
       if (join != nullptr) ReleaseDeviceJoin();

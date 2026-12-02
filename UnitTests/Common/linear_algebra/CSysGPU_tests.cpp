@@ -740,6 +740,34 @@ TEST_CASE("Sync-free ILU triangular solve on a deep chain and on wide levels", "
   }
 }
 
+/*! @brief Timing of the sync-free against the level-scheduled solve on structured grids (hidden test, run it with
+ * the name "[.bench]" and SU2_GPU_ILU_TEST_TIMING=1). Natural ordering, so the levels are the wavefronts. */
+TEST_CASE("Sync-free ILU triangular solve timing", "[.bench]") {
+  struct Grid {
+    unsigned nx, ny, nz;
+  };
+  for (const Grid g : {Grid{400, 576, 1}, Grid{46, 46, 46}}) {
+    std::vector<std::vector<uint32_t>> lower(static_cast<size_t>(g.nx) * g.ny * g.nz);
+    auto id = [&](unsigned i, unsigned j, unsigned k) { return (static_cast<size_t>(k) * g.ny + j) * g.nx + i; };
+    for (unsigned k = 0; k < g.nz; ++k)
+      for (unsigned j = 0; j < g.ny; ++j)
+        for (unsigned i = 0; i < g.nx; ++i) {
+          auto& row = lower[id(i, j, k)];
+          if (k > 0) row.push_back(static_cast<uint32_t>(id(i, j, k - 1)));
+          if (j > 0) row.push_back(static_cast<uint32_t>(id(i, j - 1, k)));
+          if (i > 0) row.push_back(static_cast<uint32_t>(id(i - 1, j, k)));
+        }
+    for (const unsigned nVar : {1u, 4u, 5u}) {
+      const auto p = MakeTriSolveProblem(nVar, lower, 900 + nVar);
+      const auto res =
+          SU2_GPU_TEST::RunIluTriSolve<TestScalar>(nVar, p.nRows, p.pattern, p.valL, p.valU, p.valD, p.rhs, 5, 0);
+      std::cout << "grid " << g.nx << "x" << g.ny << "x" << g.nz << " nVar " << nVar << ": levels " << res.nLevels
+                << ", chunks " << res.nChunks << ", levels " << res.msLevels << " ms, sync-free " << res.msSyncFree
+                << " ms, mismatches " << res.nMismatch << std::endl;
+    }
+  }
+}
+
 TEST_CASE("A matrix assembled on the device is completed with the host contributions", "[LinearAlgebra][CUDA]") {
   constexpr unsigned short nVar = 5;
   constexpr size_t blk = nVar * nVar;

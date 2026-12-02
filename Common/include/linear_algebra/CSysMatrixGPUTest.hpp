@@ -45,6 +45,8 @@ struct IluTriSolveResult {
   unsigned nChunks = 0;
   unsigned nRuns = 0;     /*!< \brief Sync-free runs done. */
   unsigned nMismatch = 0; /*!< \brief Runs whose output differs in any bit from the level-scheduled one. */
+  double msLevels = 0;    /*!< \brief Time of one level-scheduled apply, only with SU2_GPU_ILU_TEST_TIMING=1. */
+  double msSyncFree = 0;  /*!< \brief Time of one sync-free apply, idem. */
 };
 
 /*!

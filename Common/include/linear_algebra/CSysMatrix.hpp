@@ -437,12 +437,12 @@ class CSysMatrix {
   mutable su2uint* d_precond_rec_u = nullptr;
 
   /*!< \brief Sync-free ILU triangular solves (see IluForwardSyncFreeKernel): the chunks {first position, rows}
-   * of the level-ordered row table that a warp claims, and the device array {epoch, forward ticket, backward
-   * ticket, -, done flag of every row}, with the number of applies done (to zero the flags before the epoch wraps). */
+   * of the level-ordered row table that a warp claims, the two ticket counters, and the intermediate vector
+   * (result of the forward solve). */
   mutable su2uint* d_ilu_chunks = nullptr;
-  mutable unsigned* d_ilu_sync = nullptr;
+  mutable unsigned* d_ilu_tickets = nullptr;
+  mutable ScalarType* d_ilu_tmp = nullptr;
   mutable unsigned long ilu_n_chunks = 0;
-  mutable unsigned long long ilu_apply_count = 0;
 
   /*--- The per-color (factorization) and per-level (triangular solves) kernel launch sequences
    * are identical on every call: same grid/block sizes, same device pointers (all fixed members,
