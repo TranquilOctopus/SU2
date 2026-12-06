@@ -62,9 +62,13 @@ struct Status {
 bool Enabled();
 void SetEnabled(bool on);
 
-/*! \brief Whether the next iteration is launched before the result of the current one is known (SU2_GPU_FGMRES_SPECULATE). */
-bool Speculate();
-void SetSpeculate(bool on);
+/*!
+ * \brief Whether the next iteration is launched before the result of the current one is known
+ *        (SU2_GPU_FGMRES_SPECULATE): 0 never, 1 unless the residual is expected to be close to the tolerance (default),
+ *        2 always (the iteration launched ahead of a converging solve is discarded, used by the tests).
+ */
+int Speculate();
+void SetSpeculate(int mode);
 
 /*! \brief The state of the solver identified by key (created at the first call). */
 FgmresGPUState& GetState(const void* key);

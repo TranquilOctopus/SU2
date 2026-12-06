@@ -662,7 +662,7 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
 
       auto& state = *deviceState;
       FgmresGPU::Begin(state, beta);
-      const bool speculate = FgmresGPU::Speculate();
+      const int speculate = FgmresGPU::Speculate();
       size_t launched = 0, speculative = 0;
       ScalarType betaPrev = beta;
 
@@ -686,9 +686,9 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
 
         /*--- Launch ahead unless the extrapolated residual of this iteration is within a factor of 4 of the
          * tolerance (or below it). This only decides what is wasted, never what is computed. ---*/
-        if (speculate && i + 1 < m && launched <= i + 1) {
+        if (speculate > 0 && i + 1 < m && launched <= i + 1) {
           const ScalarType estimate = beta * (beta / betaPrev);
-          if (!(estimate < 4 * tol * norm0)) {
+          if (speculate == 2 || !(estimate < 4 * tol * norm0)) {
             launch(i + 1);
             ++speculative;
           }

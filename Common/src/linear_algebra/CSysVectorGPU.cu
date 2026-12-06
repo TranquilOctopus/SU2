@@ -735,7 +735,10 @@ bool EnvFlag(const char* name, bool defaultValue) {
 
 bool enabled = EnvFlag("SU2_GPU_FGMRES_DEVICE", true);
 bool useGraph = EnvFlag("SU2_GPU_FGMRES_GRAPH", true);
-bool speculate = EnvFlag("SU2_GPU_FGMRES_SPECULATE", true);
+int speculate = [] {
+  const char* e = std::getenv("SU2_GPU_FGMRES_SPECULATE");
+  return (e == nullptr || e[0] < '0' || e[0] > '2') ? 1 : e[0] - '0';
+}();
 
 struct StatsCounters {
   unsigned long solves = 0, iterations = 0, speculative = 0, wasted = 0;
@@ -780,8 +783,8 @@ void EnqueueIteration(FgmresGPUState& s, size_t i, FusedLinCombArgs<double> a, d
 
 bool Enabled() { return enabled; }
 void SetEnabled(bool on) { enabled = on; }
-bool Speculate() { return speculate; }
-void SetSpeculate(bool on) { speculate = on; }
+int Speculate() { return speculate; }
+void SetSpeculate(int mode) { speculate = mode; }
 
 FgmresGPUState& GetState(const void* key) {
   static std::unordered_map<const void*, std::unique_ptr<FgmresGPUState>> states;

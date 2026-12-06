@@ -1468,7 +1468,7 @@ TEST_CASE("FGMRES with the device control is bitwise identical to the host contr
         unsigned long iterations;
         double residual;
       };
-      auto run = [&](bool device, bool speculate) {
+      auto run = [&](bool device, int speculate) {
         FgmresGPU::SetEnabled(device);
         FgmresGPU::SetSpeculate(speculate);
         TestVec x(nPoint, nPointDomain, nVar, 0.0);
@@ -1478,12 +1478,12 @@ TEST_CASE("FGMRES with the device control is bitwise identical to the host contr
         r.residual = SU2_TYPE::GetValue(solver.GetResidual());
         for (unsigned long i = 0; i < nElm; ++i) r.x.push_back(SU2_TYPE::GetValue(x[i]));
         FgmresGPU::SetEnabled(true);
-        FgmresGPU::SetSpeculate(true);
+        FgmresGPU::SetSpeculate(1);
         return r;
       };
 
-      const auto ref = run(false, false);
-      for (const bool speculate : {true, false}) {
+      const auto ref = run(false, 0);
+      for (const int speculate : {2, 1, 0}) {
         const auto r = run(true, speculate);
         CHECK(r.iterations == ref.iterations);
         CHECK(SameBits(r.residual, ref.residual));
@@ -1492,7 +1492,7 @@ TEST_CASE("FGMRES with the device control is bitwise identical to the host contr
         CHECK(bad == 0);
       }
       /*--- Run to run. ---*/
-      const auto r2 = run(true, true), r3 = run(true, true);
+      const auto r2 = run(true, 2), r3 = run(true, 1);
       unsigned long bad = 0;
       for (size_t i = 0; i < r2.x.size(); ++i) bad += !SameBits(r2.x[i], r3.x[i]);
       CHECK(bad == 0);
