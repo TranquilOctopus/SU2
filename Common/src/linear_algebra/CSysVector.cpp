@@ -164,6 +164,74 @@ const su2matrix<ScalarType>& CSysVector<ScalarType>::multiDot(const std::vector<
 }
 
 template <class ScalarType>
+void CSysVector<ScalarType>::FusedLinComb(const std::vector<CSysVector<ScalarType>>& V, const size_t n,
+                                          const ScalarType* w, CSysVector<ScalarType>& v) {
+  SU2_ZONE_SCOPED
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  if constexpr (su2_gpu_capable_v<ScalarType>) {
+    BEGIN_SU2_DEVICE_REGION
+    fusedLinCombGPU(V, n, w, v, 0, nullptr);
+    END_SU2_DEVICE_REGION
+    return;
+  }
+#endif
+  SU2_MPI::Error("The fused linear combinations are device operations, they need a CUDA build and a plain scalar type.",
+                 CURRENT_FUNCTION);
+}
+
+template <class ScalarType>
+ScalarType CSysVector<ScalarType>::FusedLinCombSquaredNorm(const std::vector<CSysVector<ScalarType>>& V,
+                                                           const size_t n, const ScalarType* w,
+                                                           CSysVector<ScalarType>& v) {
+  SU2_ZONE_SCOPED
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  if constexpr (su2_gpu_capable_v<ScalarType>) {
+    BEGIN_SU2_DEVICE_REGION {
+      /*--- As dot(): the local value is reduced over the ranks once for the team, the result is published
+       * through the scratch slot of the vector. ---*/
+      ScalarType local = 0, global = 0;
+      fusedLinCombGPU(V, n, w, v, 1, &local);
+      const auto mpi_type = (sizeof(ScalarType) < sizeof(double)) ? MPI_FLOAT : MPI_DOUBLE;
+      SelectMPIWrapper<ScalarType>::W::Allreduce(&local, &global, 1, mpi_type, MPI_SUM, SU2_MPI::GetComm());
+      v.dot_scratch[0] = global;
+    }
+    END_SU2_DEVICE_REGION
+    return v.dot_scratch[0];
+  }
+#endif
+  SU2_MPI::Error("The fused linear combinations are device operations, they need a CUDA build and a plain scalar type.",
+                 CURRENT_FUNCTION);
+  return 0;
+}
+
+template <class ScalarType>
+const su2matrix<ScalarType>& CSysVector<ScalarType>::FusedLinCombMultiDot(const std::vector<CSysVector<ScalarType>>& V,
+                                                                          const size_t n, const ScalarType* w,
+                                                                          CSysVector<ScalarType>& v) {
+  SU2_ZONE_SCOPED
+  static su2matrix<ScalarType> shared;
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  if constexpr (su2_gpu_capable_v<ScalarType>) {
+    BEGIN_SU2_DEVICE_REGION {
+      su2matrix<ScalarType> local;
+      local.resize(1, n);
+      fusedLinCombGPU(V, n, w, v, 2, local.data());
+      /*--- As multiDot(): a single reduction of the matrix over the ranks. ---*/
+      shared.resize(1, n);
+      const auto mpi_type = (sizeof(ScalarType) < sizeof(double)) ? MPI_FLOAT : MPI_DOUBLE;
+      SelectMPIWrapper<ScalarType>::W::Allreduce(local.data(), shared.data(), n, mpi_type, MPI_SUM,
+                                                 SU2_MPI::GetComm());
+    }
+    END_SU2_DEVICE_REGION
+    return shared;
+  }
+#endif
+  SU2_MPI::Error("The fused linear combinations are device operations, they need a CUDA build and a plain scalar type.",
+                 CURRENT_FUNCTION);
+  return shared;
+}
+
+template <class ScalarType>
 CSysVector<ScalarType>::~CSysVector() {
   if constexpr (!std::is_trivial_v<ScalarType>) {
     for (auto i = 0ul; i < nElm; i++) vec_val[i].~ScalarType();

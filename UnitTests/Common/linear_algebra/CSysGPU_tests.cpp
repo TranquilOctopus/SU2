@@ -34,10 +34,12 @@
 #include "../../../Common/include/linear_algebra/CSysMatrixGPUTest.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <iomanip>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -1046,6 +1048,206 @@ TEST_CASE("A matrix assembled on the device is completed with the host contribut
   CHECK(mat->GetTransferStats().upOffDiagonal > bytesBefore.upOffDiagonal);
   const auto zeroL = fromDevice(dev.l, dev.nnzL * blk);
   CHECK(*std::max_element(zeroL.begin(), zeroL.end()) == 0.0);
+}
+
+namespace {
+
+/*! @brief v += V[0] * w[0] + ... four terms at a time, as the unrolled linear combination of CSysSolve evaluates it
+ * with device expressions (one kernel per group of four terms). This is what the fused kernels replace. */
+void UnfusedLinComb(const std::vector<TestVec>& V, size_t n, const std::vector<TestScalar>& w, TestVec& v) {
+  for (size_t i = 0; i < n; i += 4) {
+    switch (n - i) {
+      case 1:
+        v += V[i] * w[i];
+        break;
+      case 2:
+        v += V[i] * w[i] + V[i + 1] * w[i + 1];
+        break;
+      case 3:
+        v += V[i] * w[i] + V[i + 1] * w[i + 1] + V[i + 2] * w[i + 2];
+        break;
+      default:
+        v += V[i] * w[i] + V[i + 1] * w[i + 1] + V[i + 2] * w[i + 2] + V[i + 3] * w[i + 3];
+    }
+  }
+}
+
+/*! @brief Number of entries of two vectors (all of them, ghost cells included) that differ in a single bit. */
+unsigned long CountDifferingBits(const TestVec& a, const TestVec& b) {
+  unsigned long bad = 0;
+  for (unsigned long i = 0; i < a.GetNBlk() * a.GetNVar(); ++i) {
+    const double x = SU2_TYPE::GetValue(a[i]), y = SU2_TYPE::GetValue(b[i]);
+    if (std::memcmp(&x, &y, sizeof(double)) != 0) {
+      if (bad < 4) UNSCOPED_INFO("entry " << i << ": " << std::setprecision(17) << x << " against " << y);
+      ++bad;
+    }
+  }
+  return bad;
+}
+
+bool SameBits(double x, double y) { return std::memcmp(&x, &y, sizeof(double)) == 0; }
+
+}  // namespace
+
+TEST_CASE("Fused linear combination kernels are bitwise identical to the unfused sequence", "[LinearAlgebra][CUDA]") {
+  /*--- The shapes: a small vector (a single block), one with ghost cells that does not fill a block, and one large
+   * enough for the full grid of the reductions (1024 blocks, several elements per thread). For every number of basis
+   * vectors that matters (all remainders of the groups of four, one and several groups, every accumulator bucket of
+   * the kernel, and the limit) the three fused kernels (update, update and squared norm, update and dot products,
+   * and the dot products alone) are compared bit for bit, vector (halo included) and reductions, with the unfused
+   * sequence: vector expressions, dot() and multiDot(). ---*/
+  struct Size {
+    unsigned long nDomain, nGhost;
+  };
+  const Size sizes[] = {{777, 5}, {100003, 517}, {1000003, 1234}};
+  std::vector<size_t> counts;
+  for (size_t n = 1; n <= TestVec::FUSED_MAX_VECTORS; ++n) counts.push_back(n);
+
+  for (const auto& sz : sizes) {
+    const unsigned long nElm = sz.nDomain + sz.nGhost;
+    std::vector<TestVec> V;
+    for (unsigned seed = 0; seed < TestVec::FUSED_MAX_VECTORS; ++seed) {
+      const auto h = RandomHost(nElm, 9000 + seed);
+      V.emplace_back(nElm, sz.nDomain, 1, h.data());
+      V.back().HtDTransfer();
+    }
+    const auto hv = RandomHost(nElm, 9500);
+
+    for (const auto n : counts) {
+      INFO("size " << sz.nDomain << " + " << sz.nGhost << " ghost, n = " << n);
+      auto hw = RandomHost(n, 9600 + n);
+      std::vector<TestScalar> w(hw.begin(), hw.end());
+      w[0] = 0;  // a zero weight is a legitimate value
+
+      /*--- Unfused reference. multiDot() takes the vector to update as entry 0 of its first list and the basis as
+       * its second list, like CSysSolve does with a single list. ---*/
+      std::vector<TestVec> uvec;
+      uvec.emplace_back(nElm, sz.nDomain, 1, hv.data());
+      uvec[0].HtDTransfer();
+      TestVec& vu = uvec[0];
+      const TestVec v0(nElm, sz.nDomain, 1, hv.data());  // the vector before the update, on the host
+      double sqRef = 0.0;
+      su2matrix<TestScalar> dotRef, dotRef0;
+      {
+        DeviceExpressions on(true);
+        dotRef0 = TestVec::multiDot(uvec, 0, 1, V, n);
+        UnfusedLinComb(V, n, w, vu);
+        sqRef = SU2_TYPE::GetValue(vu.squaredNorm());
+        dotRef = TestVec::multiDot(uvec, 0, 1, V, n);
+      }
+      vu.DtHTransfer();
+
+      /*--- Fused: update only. ---*/
+      {
+        TestVec vf(nElm, sz.nDomain, 1, hv.data());
+        vf.HtDTransfer();
+        DeviceExpressions on(true);
+        TestVec::FusedLinComb(V, n, w.data(), vf);
+        vf.DtHTransfer();
+        CHECK(CountDifferingBits(vu, vf) == 0);
+      }
+      /*--- Fused: update and squared norm. ---*/
+      {
+        TestVec vf(nElm, sz.nDomain, 1, hv.data());
+        vf.HtDTransfer();
+        DeviceExpressions on(true);
+        const double sq = SU2_TYPE::GetValue(TestVec::FusedLinCombSquaredNorm(V, n, w.data(), vf));
+        vf.DtHTransfer();
+        CHECK(CountDifferingBits(vu, vf) == 0);
+        CHECK(SameBits(sq, sqRef));
+      }
+      /*--- Fused: update and dot products. ---*/
+      {
+        TestVec vf(nElm, sz.nDomain, 1, hv.data());
+        vf.HtDTransfer();
+        DeviceExpressions on(true);
+        const su2matrix<TestScalar> d = TestVec::FusedLinCombMultiDot(V, n, w.data(), vf);
+        vf.DtHTransfer();
+        CHECK(CountDifferingBits(vu, vf) == 0);
+        REQUIRE(d.rows() == 1);
+        REQUIRE(d.cols() == n);
+        REQUIRE(dotRef.rows() == 1);
+        REQUIRE(dotRef.cols() == n);
+        unsigned long bad = 0;
+        for (size_t k = 0; k < n; ++k) bad += !SameBits(SU2_TYPE::GetValue(d(0, k)), SU2_TYPE::GetValue(dotRef(0, k)));
+        CHECK(bad == 0);
+      }
+      /*--- Fused: dot products alone, the vector is not touched. ---*/
+      {
+        TestVec vf(nElm, sz.nDomain, 1, hv.data());
+        vf.HtDTransfer();
+        DeviceExpressions on(true);
+        const su2matrix<TestScalar> d = TestVec::FusedLinCombMultiDot(V, n, nullptr, vf);
+        vf.DtHTransfer();
+        CHECK(CountDifferingBits(v0, vf) == 0);
+        REQUIRE(d.cols() == n);
+        unsigned long bad = 0;
+        for (size_t k = 0; k < n; ++k) bad += !SameBits(SU2_TYPE::GetValue(d(0, k)), SU2_TYPE::GetValue(dotRef0(0, k)));
+        CHECK(bad == 0);
+      }
+    }
+  }
+}
+
+/*! @brief Timing of one Gram-Schmidt step of FGMRES, unfused (vector expressions, dot, multiDot) against the fused
+ * kernels, at the size and the number of basis vectors of the 919k and 230k cases (hidden test, run it with the
+ * name "[.bench]"). Prints the median of 15 repetitions in ms. */
+TEST_CASE("Fused FGMRES orthogonalization timing", "[.bench]") {
+  struct Shape {
+    unsigned long nPoint, nVar;
+  };
+  for (const Shape sh : {Shape{919424, 4}, Shape{919424, 1}, Shape{230336, 4}, Shape{230336, 1}}) {
+    const unsigned long nElm = sh.nPoint * sh.nVar;
+    std::vector<TestVec> w;
+    for (unsigned seed = 0; seed < 21; ++seed) {
+      const auto h = RandomHost(nElm, 100 + seed);
+      w.emplace_back(nElm, nElm, 1, h.data());
+      w.back().HtDTransfer();
+    }
+    for (const size_t n : {1, 3, 6, 11, 16, 20}) {
+      /*--- w[n] is the vector being orthogonalized, w[0..n-1] the basis (as in ModGramSchmidt at i = n - 1). ---*/
+      std::vector<double> tUnfused, tFused;
+      for (int rep = 0; rep < 15; ++rep) {
+        DeviceExpressions on(true);
+        const auto h0 = RandomHost(n, 7 + rep);
+        std::vector<TestScalar> wt(h0.begin(), h0.end());
+        auto t0 = std::chrono::steady_clock::now();
+        {
+          const auto h = TestVec::multiDot(w, n, 1, w, n);
+          for (size_t k = 0; k < n; ++k) wt[k] = -h(0, k);
+          UnfusedLinComb(w, n, wt, w[n]);
+          if (n >= 6) {
+            const auto dh = TestVec::multiDot(w, n, 1, w, n);
+            for (size_t k = 0; k < n; ++k) wt[k] = -dh(0, k);
+            UnfusedLinComb(w, n, wt, w[n]);
+          }
+          const TestScalar nrm = w[n].norm();
+          w[n] /= nrm;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        tUnfused.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+
+        t0 = std::chrono::steady_clock::now();
+        {
+          const auto& h = TestVec::FusedLinCombMultiDot(w, n, nullptr, w[n]);
+          for (size_t k = 0; k < n; ++k) wt[k] = -h(0, k);
+          TestScalar norm2;
+          if (n >= 6) {
+            const auto& dh = TestVec::FusedLinCombMultiDot(w, n, wt.data(), w[n]);
+            for (size_t k = 0; k < n; ++k) wt[k] = -dh(0, k);
+          }
+          norm2 = TestVec::FusedLinCombSquaredNorm(w, n, wt.data(), w[n]);
+          w[n] /= sqrt(norm2);
+        }
+        t1 = std::chrono::steady_clock::now();
+        tFused.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+      }
+      std::sort(tUnfused.begin(), tUnfused.end());
+      std::sort(tFused.begin(), tFused.end());
+      std::cout << "nPoint " << sh.nPoint << " nVar " << sh.nVar << " n " << n << ": unfused " << tUnfused[7]
+                << " ms, fused " << tFused[7] << " ms" << std::endl;
+    }
+  }
 }
 
 #endif  // SU2_ENABLE_CUDA_KERNELS

@@ -295,6 +295,14 @@ class CSysVector : public VecExpr::CVecExpr<CSysVector<ScalarType>, ScalarType> 
   static su2matrix<ScalarType> multiDotGPU(const std::vector<CSysVector<ScalarType>>& V, size_t i0, size_t n,
                                            const std::vector<CSysVector<ScalarType>>& W, size_t m);
 
+  /*!
+   * \brief GPU helper of the fused linear combination, see FusedLinComb.
+   * \param[in] mode - 0: update only, 1: also the local sum of squares of the updated vector in out[0], 2: also the
+   * local dot products of V[k] with the updated vector in out[k], k < n.
+   */
+  static void fusedLinCombGPU(const std::vector<CSysVector<ScalarType>>& V, size_t n, const ScalarType* w,
+                              CSysVector<ScalarType>& v, int mode, ScalarType* out);
+
  public:
   static constexpr bool StoreAsRef = true; /*! \brief Required by CVecExpr. */
 
@@ -596,6 +604,41 @@ class CSysVector : public VecExpr::CVecExpr<CSysVector<ScalarType>, ScalarType> 
    */
   static const su2matrix<ScalarType>& multiDot(const std::vector<CSysVector>& V, size_t i0, size_t n,
                                                const std::vector<CSysVector>& W, size_t m);
+
+  /*!
+   * \brief Largest number of vectors n of the fused linear combinations below (device only).
+   */
+  static constexpr size_t FUSED_MAX_VECTORS = 64;
+
+  /*!
+   * \brief Device only. v += V[0] * w[0] + ... + V[n-1] * w[n-1] in one pass over the vectors.
+   *
+ote Every element sees the same operations in the same order as the unrolled linear combination of
+   * CSysSolve (v += four terms at a time, then the next four, ...), so the result is bit for bit the one
+   * of that sequence of vector expressions, with one read and one write of v instead of one per four terms.
+   * Updates all elements including the halo. The weights are host values. Needs n <= FUSED_MAX_VECTORS.
+   * \param[in] V - Vectors (device copies are used).
+   * \param[in] n - Number of vectors.
+   * \param[in] w - Weights, n values on the host.
+   * \param[in,out] v - Vector to update.
+   */
+  static void FusedLinComb(const std::vector<CSysVector>& V, size_t n, const ScalarType* w, CSysVector& v);
+
+  /*!
+   * \brief Device only. As FusedLinComb, and returns the squared norm of the updated vector with the same
+   * summation order as squaredNorm() (the fixed order reduction of dotGPU), so it equals an update followed
+   * by v.squaredNorm() bit for bit.
+   */
+  static ScalarType FusedLinCombSquaredNorm(const std::vector<CSysVector>& V, size_t n, const ScalarType* w,
+                                            CSysVector& v);
+
+  /*!
+   * \brief Device only. As FusedLinComb, and returns the 1 by n matrix of the dot products <V[k], v> with the
+   * updated vector, with the same summation order as multiDot(), so it equals an update followed by
+   * multiDot(V, ..) (the entries of the fixed order reduction of multiDotGPU) bit for bit.
+   */
+  static const su2matrix<ScalarType>& FusedLinCombMultiDot(const std::vector<CSysVector>& V, size_t n,
+                                                           const ScalarType* w, CSysVector& v);
 
   /*!
    * \brief Squared L2 norm of the vector (via dot with self).

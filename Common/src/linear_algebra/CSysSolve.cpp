@@ -38,6 +38,7 @@ SU2_IGNORE_WARNING("-Wmaybe-uninitialized")
 #include "Eigen/Eigenvalues"
 SU2_RESTORE_WARNING
 
+#include <array>
 #include <complex>
 #include <iostream>
 #include <limits>
@@ -204,6 +205,51 @@ bool CSysSolve<ScalarType>::ModGramSchmidt(bool shared_hsbg, int i, su2matrix<Sc
       Hsbg(row, col) = value;
     }
   };
+
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  if constexpr (su2_gpu_capable_v<ScalarType>) {
+    constexpr size_t kMaxFused = CSysVector<ScalarType>::FUSED_MAX_VECTORS;
+    if (VecExpr::UseDeviceExpressions() && i + 1 <= kMaxFused) {
+      /*--- On the device the same operations in fewer passes over the vectors. Every element, and every
+       * reduction (same grid, same order of the sums), gets bit for bit the value of the sequence below:
+       * the dot products h of the basis with w[i+1] in one pass, the update of w[i+1] with the first four
+       * terms, the next four, ... fused with the second set of dot products (or, with a single
+       * orthogonalization, with the norm), and the second update fused with the norm. ---*/
+      using Vec = CSysVector<ScalarType>;
+      const size_t n = i + 1;
+      std::array<ScalarType, kMaxFused> h, dh, wt;
+
+      const auto& h_dev = Vec::FusedLinCombMultiDot(w, n, nullptr, w[i + 1]);
+      for (size_t k = 0; k < n; ++k) {
+        h[k] = h_dev(0, k);
+        wt[k] = -h[k];
+      }
+
+      ScalarType norm2;
+      if (i < 5) {
+        norm2 = Vec::FusedLinCombSquaredNorm(w, n, wt.data(), w[i + 1]);
+        for (size_t k = 0; k < n; ++k) SetHsbg(k, i, h[k]);
+      } else {
+        const auto& dh_dev = Vec::FusedLinCombMultiDot(w, n, wt.data(), w[i + 1]);
+        for (size_t k = 0; k < n; ++k) {
+          dh[k] = dh_dev(0, k);
+          wt[k] = -dh[k];
+        }
+        norm2 = Vec::FusedLinCombSquaredNorm(w, n, wt.data(), w[i + 1]);
+        for (size_t k = 0; k < n; ++k) SetHsbg(k, i, h[k] + dh[k]);
+      }
+
+      const ScalarType nrm = sqrt(norm2);
+      if (nrm <= 0.0 || nrm != nrm) {
+        SetHsbg(i + 1, i, ScalarType(0));
+        return false;
+      }
+      SetHsbg(i + 1, i, nrm);
+      w[i + 1] /= nrm;
+      return true;
+    }
+  }
+#endif
 
   /*--- Classical Gram Schmidt twice is faster and at least as accurate
    * as Modified Gram Schmidt. ---*/
@@ -593,7 +639,18 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
 
   const auto& basis = flexible ? Z : V;
 
-  LinearCombination(nestedParallel, i, basis, y, x, true);
+  bool updated = false;
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  if constexpr (su2_gpu_capable_v<ScalarType>) {
+    /*--- One pass over x and the basis on the device, the same operations in the same order as the
+     * linear combination below. ---*/
+    if (VecExpr::UseDeviceExpressions() && i <= CSysVector<ScalarType>::FUSED_MAX_VECTORS) {
+      CSysVector<ScalarType>::FusedLinComb(basis, i, y.data(), x);
+      updated = true;
+    }
+  }
+#endif
+  if (!updated) LinearCombination(nestedParallel, i, basis, y, x, true);
 
   /*---  Recalculate final (neg.) residual (this should be optional) ---*/
 

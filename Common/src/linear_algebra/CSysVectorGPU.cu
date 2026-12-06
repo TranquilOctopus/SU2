@@ -246,6 +246,194 @@ __global__ void __launch_bounds__(MULTIDOT_THREADS)
   }
 }
 
+
+/*!
+ * \brief Largest number of basis vectors of the fused linear combination kernels. Equal to
+ *        CSysVector::FUSED_MAX_VECTORS (checked by the host function), it sizes the by-value launch parameters
+ *        (a pointer and a weight per vector, 1 KiB) and the accumulator arrays.
+ */
+constexpr unsigned int FUSED_MAX = 64;
+
+/*! \brief The basis vectors (device pointers) and weights of a fused linear combination, a launch parameter. */
+template <class ScalarType>
+struct FusedLinCombArgs {
+  const ScalarType* ptr[FUSED_MAX];
+  ScalarType w[FUSED_MAX];
+};
+
+/*--- Correctly rounded single operations that the compiler may not contract or reassociate, in both precisions. ---*/
+__device__ __forceinline__ double MulRN(double a, double b) { return __dmul_rn(a, b); }
+__device__ __forceinline__ float MulRN(float a, float b) { return __fmul_rn(a, b); }
+__device__ __forceinline__ double AddRN(double a, double b) { return __dadd_rn(a, b); }
+__device__ __forceinline__ float AddRN(float a, float b) { return __fadd_rn(a, b); }
+__device__ __forceinline__ double FmaRN(double a, double b, double c) { return __fma_rn(a, b, c); }
+__device__ __forceinline__ float FmaRN(float a, float b, float c) { return __fmaf_rn(a, b, c); }
+
+/*!
+ * \brief The linear combination update of one element, in exactly the order and with exactly the roundings of the
+ *        unrolled linear combination of CSysSolve (LinearCombinationImpl, "v += " four terms at a time, then the
+ *        remainder of one to three terms) as the device vector expression kernels compile it: for a group
+ *        t = p1 * w1 (rounded), t = fma(p0, w0, t), t = fma(p2, w2, t), t = fma(p3, w3, t), and v = v + t, while a
+ *        single term is v = fma(p0, w0, v). That is the contraction nvcc applies to those expression kernels
+ *        (data[i] += x0 * w0 + x1 * w1 + ...); the operations are spelled out here with intrinsics so that the
+ *        fused kernel does not depend on how the compiler contracts a loop over a switch, which differs
+ *        (a lone final term was compiled as a multiply and an add). The unit test compares the result bit for
+ *        bit with the vector expressions for every group size, the intermediate values just stay in a register
+ *        instead of going through memory.
+ * \param[in] nu - Number of terms to apply, from 0.
+ */
+template <class ScalarType>
+__device__ __forceinline__ ScalarType FusedLinCombElement(const FusedLinCombArgs<ScalarType>& a, unsigned int nu,
+                                                          ScalarType v, unsigned long k) {
+  for (unsigned int c = 0; c < nu; c += 4) {
+    const unsigned int rem = nu - c;
+    if (rem == 1) {
+      v = FmaRN(a.ptr[c][k], a.w[c], v);
+    } else {
+      ScalarType t = MulRN(a.ptr[c + 1][k], a.w[c + 1]);
+      t = FmaRN(a.ptr[c][k], a.w[c], t);
+      if (rem >= 3) t = FmaRN(a.ptr[c + 2][k], a.w[c + 2], t);
+      if (rem >= 4) t = FmaRN(a.ptr[c + 3][k], a.w[c + 3], t);
+      v = AddRN(v, t);
+    }
+  }
+  return v;
+}
+
+/*!
+ * \brief v += V[0] * w[0] + ... (see FusedLinCombElement), over all nSize elements.
+ */
+template <class ScalarType>
+__global__ void FusedLinCombKernel(FusedLinCombArgs<ScalarType> args, unsigned int nu, ScalarType* v,
+                                   unsigned long nSize) {
+  const unsigned long k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= nSize) return;
+  v[k] = FusedLinCombElement(args, nu, v[k], k);
+}
+
+/*!
+ * \brief The update of FusedLinCombKernel and the sum of squares of the updated vector in one pass. The reduction is
+ *        DotKernel's with x = y = the updated vector: the same grid (a function of the domain size), the same
+ *        per-thread order of the elements (grid-stride, increasing k, halo elements only updated), the same shuffle
+ *        tree, warp order, block order and retirement protocol, so result[0] is bit for bit what DotKernel gives
+ *        for the stored updated vector.
+ */
+template <class ScalarType>
+__global__ void __launch_bounds__(DOT_THREADS_PER_BLOCK)
+    FusedLinCombNormKernel(FusedLinCombArgs<ScalarType> args, unsigned int nu, ScalarType* v, unsigned long nSize,
+                           unsigned long nDomain, ScalarType* __restrict__ partial,
+                           unsigned int* __restrict__ counter, ScalarType* __restrict__ result) {
+  __shared__ ScalarType warpSums[DOT_WARPS_PER_BLOCK];
+  const unsigned int lane = threadIdx.x % 32u;
+  const unsigned int warpId = threadIdx.x / 32u;
+
+  ScalarType sum = 0;
+  const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
+  for (auto k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; k < nSize; k += stride) {
+    const ScalarType val = FusedLinCombElement(args, nu, v[k], k);
+    v[k] = val;
+    if (k < nDomain) sum = FmaRN(val, val, sum);
+  }
+
+  /*--- The rest is DotKernel. ---*/
+  for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+
+  if (lane == 0) warpSums[warpId] = sum;
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    ScalarType blockSum = 0;
+    for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) blockSum += warpSums[w];
+    partial[blockIdx.x] = blockSum;
+  }
+
+  if (!LastBlockToFinish(counter)) return;
+
+  sum = 0;
+  for (unsigned int b = threadIdx.x; b < gridDim.x; b += blockDim.x) sum += __ldcg(&partial[b]);
+  for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+  if (lane == 0) warpSums[warpId] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    ScalarType total = 0;
+    for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) total += warpSums[w];
+    result[0] = total;
+  }
+}
+
+/*!
+ * \brief The update of FusedLinCombKernel (nu terms, nu may be 0 for no update) and the dot products of nd vectors
+ *        V[a] with the updated vector in one pass, all accumulators of a thread in registers (NA >= nd of them).
+ *        Every entry is MultiDotKernel's entry for that pair: the sum of a thread runs over the same elements in
+ *        the same increasing order starting at zero (acc += V[a][k] * v[k], a product commutes), the threads of a
+ *        warp are combined by the same shuffle tree, the warps in order, and the blocks by the last block in the
+ *        same order (lane l adds rows l, l + 32, ..., then the shuffle tree). The grid is the same function of the
+ *        domain size. Hence D[a] is bit for bit what MultiDotKernel gives for the stored updated vector, whatever
+ *        its tiling. The difference is only that the vectors are read once, in one launch.
+ */
+template <class ScalarType, unsigned int NA>
+__global__ void __launch_bounds__(MULTIDOT_THREADS)
+    FusedLinCombMultiDotKernel(FusedLinCombArgs<ScalarType> args, unsigned int nu, unsigned int nd, ScalarType* v,
+                               unsigned long nSize, unsigned long nDomain, ScalarType* __restrict__ partial,
+                               unsigned int* __restrict__ counter, ScalarType* __restrict__ D) {
+  constexpr unsigned int kWarps = MULTIDOT_THREADS / 32u;
+  __shared__ ScalarType warpPartials[kWarps][NA];
+
+  const unsigned int lane = threadIdx.x % 32u;
+  const unsigned int warpId = threadIdx.x / 32u;
+  const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
+
+  ScalarType acc[NA];
+#pragma unroll
+  for (unsigned int a = 0; a < NA; ++a) acc[a] = ScalarType(0);
+
+  for (auto k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; k < nSize; k += stride) {
+    ScalarType val = v[k];
+    if (nu > 0) {
+      val = FusedLinCombElement(args, nu, val, k);
+      v[k] = val;
+    }
+    if (k < nDomain) {
+#pragma unroll
+      for (unsigned int a = 0; a < NA; ++a) {
+        if (a < nd) acc[a] = FmaRN(args.ptr[a][k], val, acc[a]);
+      }
+    }
+  }
+
+  /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's sum. ---*/
+#pragma unroll
+  for (unsigned int a = 0; a < NA; ++a) {
+    ScalarType x = acc[a];
+    for (int offset = 16; offset > 0; offset >>= 1) x += __shfl_down_sync(0xFFFFFFFFu, x, offset);
+    acc[a] = x;
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (unsigned int a = 0; a < NA; ++a) warpPartials[warpId][a] = acc[a];
+  }
+  __syncthreads();
+
+  /*--- Block-level combine: the warps are added in order into this block's row of the partial sums. ---*/
+  if (threadIdx.x < nd) {
+    ScalarType sum = 0;
+    for (unsigned int w = 0; w < kWarps; ++w) sum += warpPartials[w][threadIdx.x];
+    partial[static_cast<unsigned long>(blockIdx.x) * nd + threadIdx.x] = sum;
+  }
+
+  if (!LastBlockToFinish(counter)) return;
+
+  /*--- Last block: one warp per entry, lane l adds the rows l, l + 32, ... in order, then the shuffle tree. ---*/
+  for (unsigned int t = warpId; t < nd; t += kWarps) {
+    ScalarType sum = 0;
+    for (unsigned int blk = lane; blk < gridDim.x; blk += 32u) {
+      sum += __ldcg(&partial[static_cast<unsigned long>(blk) * nd + t]);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+    if (lane == 0) D[t] = sum;
+  }
+}
+
 }  // namespace
 
 namespace VecExpr {
@@ -486,6 +674,91 @@ su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSys
   return local;
 }
 
+/*!
+ * \brief The fused linear combination with an optional reduction, see CSysVector::FusedLinComb and the kernels above.
+ * \note Mode 0 is a single launch like a vector expression (no synchronization). The reductions copy their local
+ *       result to the host and synchronize, like dotGPU and multiDotGPU, the caller does the MPI reduction.
+ *       The reductions use the same grid as DotKernel and MultiDotKernel (a function of the domain size only).
+ */
+template <class ScalarType>
+void CSysVector<ScalarType>::fusedLinCombGPU(const std::vector<CSysVector<ScalarType>>& V, const size_t n,
+                                             const ScalarType* w, CSysVector<ScalarType>& v, const int mode,
+                                             ScalarType* out) {
+  SU2_ZONE_SCOPED
+  static_assert(FUSED_MAX_VECTORS == FUSED_MAX, "Keep the two limits in step.");
+  if (n > FUSED_MAX_VECTORS) {
+    SU2_MPI::Error("CSysVector::fusedLinCombGPU: more vectors than FUSED_MAX_VECTORS.", CURRENT_FUNCTION);
+  }
+
+  FusedLinCombArgs<ScalarType> args{};
+  for (size_t k = 0; k < n; ++k) {
+    args.ptr[k] = V[k].GetDevicePointer();
+    args.w[k] = (w != nullptr) ? w[k] : ScalarType(0);
+  }
+  const unsigned int nu = (w != nullptr) ? static_cast<unsigned int>(n) : 0u;
+
+  if (mode == 0) {
+    if (v.nElm == 0 || nu == 0) return;
+    constexpr unsigned int blockSize = 256;
+    const auto grid = static_cast<unsigned int>((v.nElm + blockSize - 1) / blockSize);
+    FusedLinCombKernel<ScalarType><<<grid, blockSize>>>(args, nu, v.GetDevicePointer(), v.nElm);
+    gpuErrChk(cudaPeekAtLastError());
+    return;
+  }
+
+  /*--- Persistent workspace of the reductions, allocated once (the counter wraps to zero by itself, see
+   * LastBlockToFinish). ---*/
+  struct Workspace {
+    ScalarType* d_out = nullptr;
+    ScalarType* d_partial = nullptr;  /*!< One row of n partial sums per block. */
+    unsigned int* d_counter = nullptr;
+
+    Workspace() {
+      gpuErrChk(cudaMalloc(&d_out, FUSED_MAX * sizeof(ScalarType)));
+      gpuErrChk(cudaMalloc(&d_partial, DOT_MAX_BLOCKS * FUSED_MAX * sizeof(ScalarType)));
+      gpuErrChk(cudaMalloc(&d_counter, sizeof(unsigned int)));
+      gpuErrChk(cudaMemset(d_counter, 0, sizeof(unsigned int)));
+    }
+    ~Workspace() {
+      cudaFree(d_out);
+      cudaFree(d_partial);
+      cudaFree(d_counter);
+    }
+  };
+  static Workspace ws;
+
+  const auto blocks = static_cast<unsigned int>(std::max<unsigned long>(
+      1, std::min<unsigned long>((v.nElmDomain + DOT_THREADS_PER_BLOCK - 1) / DOT_THREADS_PER_BLOCK, DOT_MAX_BLOCKS)));
+  size_t nOut = 0;
+
+  if (mode == 1) {
+    FusedLinCombNormKernel<ScalarType><<<blocks, DOT_THREADS_PER_BLOCK>>>(
+        args, nu, v.GetDevicePointer(), v.nElm, v.nElmDomain, ws.d_partial, ws.d_counter, ws.d_out);
+    nOut = 1;
+  } else {
+    const auto nd = static_cast<unsigned int>(n);
+    static_assert(MULTIDOT_THREADS == DOT_THREADS_PER_BLOCK, "The reductions share the grid.");
+#define SU2_FUSED_MULTIDOT(NA)                                                                                  \
+  FusedLinCombMultiDotKernel<ScalarType, NA><<<blocks, MULTIDOT_THREADS>>>(                                    \
+      args, nu, nd, v.GetDevicePointer(), v.nElm, v.nElmDomain, ws.d_partial, ws.d_counter, ws.d_out)
+    if (n <= 8) {
+      SU2_FUSED_MULTIDOT(8);
+    } else if (n <= 16) {
+      SU2_FUSED_MULTIDOT(16);
+    } else if (n <= 32) {
+      SU2_FUSED_MULTIDOT(32);
+    } else {
+      SU2_FUSED_MULTIDOT(64);
+    }
+#undef SU2_FUSED_MULTIDOT
+    nOut = n;
+  }
+
+  gpuErrChk(cudaMemcpyAsync(out, ws.d_out, nOut * sizeof(ScalarType), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaStreamSynchronize(nullptr));
+  gpuErrChk(cudaGetLastError());
+}
+
 /*--- Every expression the solvers assign to a CSysVector needs its assignment kernel
  * instantiated here; the host compiler cannot emit one. A shape that is missing shows up
  * as an undefined reference to VecExpr::AssignDeviceExpression at link time, and is fixed
@@ -582,6 +855,9 @@ DEVICE_EXPRESSION_SHAPES(passivedouble);
 template void CSysVector<su2mixedfloat>::HtDTransfer(bool trigger) const;
 template void CSysVector<su2mixedfloat>::DtHTransfer(bool trigger) const;
 template su2mixedfloat CSysVector<su2mixedfloat>::dotGPU(const CSysVector<su2mixedfloat>& other) const;
+template void CSysVector<su2mixedfloat>::fusedLinCombGPU(const std::vector<CSysVector<su2mixedfloat>>& V,
+                                                           size_t n, const su2mixedfloat* w,
+                                                           CSysVector<su2mixedfloat>& v, int mode, su2mixedfloat* out);
 template su2matrix<su2mixedfloat> CSysVector<su2mixedfloat>::multiDotGPU(
     const std::vector<CSysVector<su2mixedfloat>>& V, size_t i0, size_t n,
     const std::vector<CSysVector<su2mixedfloat>>& W, size_t m);
@@ -590,6 +866,9 @@ template su2matrix<su2mixedfloat> CSysVector<su2mixedfloat>::multiDotGPU(
 template void CSysVector<passivedouble>::HtDTransfer(bool trigger) const;
 template void CSysVector<passivedouble>::DtHTransfer(bool trigger) const;
 template passivedouble CSysVector<passivedouble>::dotGPU(const CSysVector<passivedouble>& other) const;
+template void CSysVector<passivedouble>::fusedLinCombGPU(const std::vector<CSysVector<passivedouble>>& V,
+                                                           size_t n, const passivedouble* w,
+                                                           CSysVector<passivedouble>& v, int mode, passivedouble* out);
 template su2matrix<passivedouble> CSysVector<passivedouble>::multiDotGPU(
     const std::vector<CSysVector<passivedouble>>& V, size_t i0, size_t n,
     const std::vector<CSysVector<passivedouble>>& W, size_t m);
