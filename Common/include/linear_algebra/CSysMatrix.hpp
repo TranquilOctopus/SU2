@@ -112,6 +112,12 @@ struct CSysMatrixComms {
 
 #ifdef SU2_ENABLE_CUDA_KERNELS
   /*!
+   * \brief Whether the device halo exchange does anything for this geometry (it needs the device work on the
+   *        vector to be complete on the host side), false without point-to-point communications.
+   */
+  static bool ExchangesGPU(const CGeometry* geometry);
+
+  /*!
    * \brief Device version of Initiate(): packs the halo data from the DEVICE storage of x (the host copy is not
    *        touched) and launches the MPI communication, either staged through the host buffers of the geometry or,
    *        if compiled with HAVE_CUDA_AWARE_MPI, directly from device memory.

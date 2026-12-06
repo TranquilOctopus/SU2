@@ -1387,9 +1387,8 @@ void CSysMatrix<ScalarType>::ComputeJacobiPreconditionerGPU(const CSysVector<Sca
   const auto blocks = static_cast<unsigned>((nPointDomain + rowsPerBlock - 1) / rowsPerBlock);
   ApplyJacobiPreconditionerKernel<<<blocks, threadsPerBlock>>>(d_invM, vec.GetDevicePointer(), prod.GetDevicePointer(),
                                                                nPointDomain, nVar);
-  /*--- Sync so the zone above actually times the kernel, not just the (async) launch call. ---*/
-  gpuErrChk(cudaStreamSynchronize(nullptr));
   gpuErrChk(cudaGetLastError());
+  if (CSysMatrixComms::ExchangesGPU(geometry)) gpuErrChk(cudaStreamSynchronize(nullptr));
 
   /*--- MPI Parallelization, device-side halo exchange (no-op without neighbours). ---*/
   CSysMatrixComms::InitiateGPU(prod, geometry, config);
@@ -1651,14 +1650,17 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
     gpuErrChk(cudaGraphDestroy(graph));
   }
 
-  /*--- Point the graph at the current vectors, ordered before it on the same stream. The host
-   * staging copy is not touched again before the stream is synchronized below. ---*/
-  h_precond_ptrs[0] = const_cast<ScalarType*>(d_vec);
-  h_precond_ptrs[1] = d_prod;
-  gpuErrChk(cudaMemcpyAsync(d_precond_ptrs, h_precond_ptrs, 2 * sizeof(ScalarType*), cudaMemcpyHostToDevice, aux_stream));
+  /*--- Point the graph at the current vectors, ordered before it on the same stream. The source of the copy is
+   * pageable host memory (a local), which the driver stages before the call returns, so nothing of the host is
+   * referenced after it and the stream does not have to be synchronized. aux_stream is a blocking stream: work
+   * issued to the default stream after this launch waits for it, and the other way round. ---*/
+  ScalarType* ptrs[2] = {const_cast<ScalarType*>(d_vec), d_prod};
+  gpuErrChk(cudaMemcpyAsync(d_precond_ptrs, ptrs, sizeof(ptrs), cudaMemcpyHostToDevice, aux_stream));
   gpuErrChk(cudaGraphLaunch(precond_fwd_graph_exec, aux_stream));
-  gpuErrChk(cudaStreamSynchronize(aux_stream));
   gpuErrChk(cudaGetLastError());
+  /*--- Nobody on the host consumes the result: later device work is ordered after it. Only the exchange of the
+   * halo below (with neighbours) needs it to be complete on the host side. ---*/
+  if (CSysMatrixComms::ExchangesGPU(geometry)) gpuErrChk(cudaStreamSynchronize(aux_stream));
 
   /*--- MPI Parallelization, the work on aux_stream is complete (synchronized above). ---*/
   CSysMatrixComms::InitiateGPU(prod, geometry, config);
@@ -1831,12 +1833,11 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSForwardGPU(const CSysVector<ScalarType
     gpuErrChk(cudaGraphDestroy(graph));
   }
 
-  h_precond_ptrs[0] = const_cast<ScalarType*>(d_vec);
-  h_precond_ptrs[1] = d_prod;
-  gpuErrChk(cudaMemcpyAsync(d_precond_ptrs, h_precond_ptrs, 2 * sizeof(ScalarType*), cudaMemcpyHostToDevice, aux_stream));
+  ScalarType* ptrs[2] = {const_cast<ScalarType*>(d_vec), d_prod};
+  gpuErrChk(cudaMemcpyAsync(d_precond_ptrs, ptrs, sizeof(ptrs), cudaMemcpyHostToDevice, aux_stream));
   gpuErrChk(cudaGraphLaunch(precond_fwd_graph_exec, aux_stream));
-  gpuErrChk(cudaStreamSynchronize(aux_stream));
   gpuErrChk(cudaGetLastError());
+  if (CSysMatrixComms::ExchangesGPU(geometry)) gpuErrChk(cudaStreamSynchronize(aux_stream));
 
   /*--- MPI Parallelization, as in the host version the halo exchange follows the forward sweep. ---*/
   CSysMatrixComms::InitiateGPU(prod, geometry, config);
@@ -1901,11 +1902,11 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSBackwardGPU(CSysVector<ScalarType>& pr
     gpuErrChk(cudaGraphDestroy(graph));
   }
 
-  h_precond_ptrs[2] = d_prod;
-  gpuErrChk(cudaMemcpyAsync(d_precond_ptrs + 2, h_precond_ptrs + 2, sizeof(ScalarType*), cudaMemcpyHostToDevice, aux_stream));
+  ScalarType* ptr = d_prod;
+  gpuErrChk(cudaMemcpyAsync(d_precond_ptrs + 2, &ptr, sizeof(ptr), cudaMemcpyHostToDevice, aux_stream));
   gpuErrChk(cudaGraphLaunch(precond_bwd_graph_exec, aux_stream));
-  gpuErrChk(cudaStreamSynchronize(aux_stream));
   gpuErrChk(cudaGetLastError());
+  if (CSysMatrixComms::ExchangesGPU(geometry)) gpuErrChk(cudaStreamSynchronize(aux_stream));
 
   /*--- MPI Parallelization, as in the host version the halo exchange follows the backward sweep. ---*/
   CSysMatrixComms::InitiateGPU(prod, geometry, config);
@@ -1977,9 +1978,10 @@ void CSysMatrix<ScalarType>::MatrixVectorProductGPU(const CSysVector<ScalarType>
         nPointDomain, nVar, gpu.row_ptr_l, gpu.col_ind_l, gpu.l, gpu.d,
         gpu.row_ptr_u, gpu.col_ind_u, gpu.u, d_vec, d_prod);
   }
-  /*--- Sync so the zone above actually times the kernel, not just the (async) launch call. ---*/
-  gpuErrChk(cudaStreamSynchronize(nullptr));
   gpuErrChk(cudaGetLastError());
+  /*--- No synchronization: the result is only consumed by later device work on the same stream. The halo exchange
+   * below (with neighbours) is the exception. ---*/
+  if (CSysMatrixComms::ExchangesGPU(geometry)) gpuErrChk(cudaStreamSynchronize(nullptr));
 
   /*--- MPI Parallelization, device-side halo exchange (no-op without neighbours). ---*/
   CSysMatrixComms::InitiateGPU(prod, geometry, config);

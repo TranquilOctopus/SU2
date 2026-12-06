@@ -2023,6 +2023,8 @@ DeviceHaloState<T>& GetDeviceHaloState(const CGeometry* geometry) {
 
 }  // namespace
 
+bool CSysMatrixComms::ExchangesGPU(const CGeometry* geometry) { return geometry->nP2PSend != 0; }
+
 template <class T>
 void CSysMatrixComms::InitiateGPU(const CSysVector<T>& x, CGeometry* geometry, const CConfig* config,
                                   MPI_QUANTITIES commType) {
