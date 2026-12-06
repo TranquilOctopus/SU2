@@ -32,6 +32,7 @@
 #include "../../../Common/include/linear_algebra/CSysSolve.hpp"
 #include "../../../Common/include/linear_algebra/CPreconditioner.hpp"
 #include "../../../Common/include/linear_algebra/CSysMatrixGPUTest.hpp"
+#include "../../../Common/include/linear_algebra/CSysFgmresGPU.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -44,6 +45,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #ifdef SU2_ENABLE_CUDA_KERNELS
@@ -1247,6 +1249,256 @@ TEST_CASE("Fused FGMRES orthogonalization timing", "[.bench]") {
       std::cout << "nPoint " << sh.nPoint << " nVar " << sh.nVar << " n " << n << ": unfused " << tUnfused[7]
                 << " ms, fused " << tFused[7] << " ms" << std::endl;
     }
+  }
+}
+
+
+/*!
+ * @brief Access to the host functions of the FGMRES control that the device control must reproduce bit for bit.
+ * The class is a friend of CSysSolve.
+ */
+struct CSysSolveGPUTestAccess {
+  static void Apply(const CSysSolve<double>& s, double sn, double cs, double& h1, double& h2) {
+    s.ApplyGivens(sn, cs, h1, h2);
+  }
+  static void Generate(const CSysSolve<double>& s, double& dx, double& dy, double& sn, double& cs) {
+    s.GenerateGivens(dx, dy, sn, cs);
+  }
+  static void Reduced(const CSysSolve<double>& s, int n, const su2matrix<double>& H, const su2vector<double>& rhs,
+                      su2vector<double>& x) {
+    s.SolveReduced(n, H, rhs, x);
+  }
+};
+
+namespace {
+
+/*! @brief Same value: the same bits, or both NaN (the sign and payload of a NaN are not defined by the arithmetic,
+ * and nothing prints or compares them). */
+bool SameValue(double x, double y) {
+  return (std::isnan(x) && std::isnan(y)) || std::memcmp(&x, &y, sizeof(double)) == 0;
+}
+
+/*! @brief One input of the device control: the dot products of the two orthogonalizations (the second one is only
+ * used from iteration 5) and the squared norm of the orthogonalized vector. */
+struct ControlInput {
+  std::vector<double> h, dh;
+  double norm2;
+};
+
+}  // namespace
+
+TEST_CASE("FGMRES device control arithmetic is bitwise identical to the host", "[LinearAlgebra][CUDA]") {
+  /*--- The device control (Hessenberg column, norm and its test, Givens rotations, residual estimate) and the back
+   * substitution against the host functions of CSysSolve and the host operations of ModGramSchmidt and
+   * FGMRES_LinSolver, on random and adversarial inputs: tiny, huge and denormal values, zeros, a norm that is
+   * zero, negative or NaN (the breakdown of the orthogonalization), a norm that is tiny against the dots (a
+   * near breakdown), the cases |dy| > |dx|, |dy| < |dx|, |dy| = |dx| and dx = 0 of the rotation. Every trial is a
+   * sequence of iterations like a solve, as the rotations of the earlier columns act on the new one. ---*/
+  if constexpr (std::is_same_v<TestScalar, double>) {
+    CSysSolve<double> host;
+    FgmresGPUState& state = FgmresGPU::GetState(&host);
+    std::mt19937_64 gen(20260707);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_int_distribution<int> pick(0, 11);
+
+    auto scaleOf = [&](int kind) {
+      switch (kind) {
+        case 0: return 1.0;
+        case 1: return 1e-150;
+        case 2: return 1e150;
+        case 3: return 1e-300;
+        case 4: return 1e300;
+        case 5: return 1e-310;  // denormal
+        default: return std::pow(10.0, 40.0 * uniform(gen) - 20.0);
+      }
+    };
+
+    unsigned long nIteration = 0, nBreak = 0, bad = 0;
+    for (int trial = 0; trial < 400; ++trial) {
+      const size_t nMax = 1 + static_cast<size_t>(uniform(gen) * 40.0);  // iterations of this trial, up to 40
+      const int sk = pick(gen);
+      const double beta0 = std::pow(10.0, 8.0 * uniform(gen) - 4.0) * (trial % 7 == 0 ? 1e-200 : 1.0);
+
+      /*--- Host state, as FGMRES_LinSolver: g = (beta, 0, ...), H zero. ---*/
+      su2vector<double> g(nMax + 1), sn(nMax + 1), cs(nMax + 1), y(nMax);
+      g = 0.0;
+      sn = 0.0;
+      cs = 0.0;
+      y = 0.0;
+      su2matrix<double> H(nMax + 1, nMax);
+      H = 0.0;
+      g[0] = beta0;
+      FgmresGPU::Begin(state, beta0);
+
+      size_t done = 0;
+      for (size_t i = 0; i < nMax; ++i) {
+        ControlInput in;
+        in.h.resize(i + 1);
+        in.dh.resize(i + 1);
+        const double sc = scaleOf(sk);
+        for (size_t k = 0; k <= i; ++k) {
+          in.h[k] = normal(gen) * sc;
+          in.dh[k] = normal(gen) * sc * ((trial % 3 == 0) ? 1e-8 : 1.0);
+          const int special = pick(gen);
+          if (special == 0) in.h[k] = 0.0;
+          if (special == 1) in.h[k] = -0.0;
+          if (special == 2) in.dh[k] = 0.0;
+        }
+        /*--- The squared norm: comparable with the dots, tiny against them (near breakdown), huge, or one of
+         * the special values. Cases of the rotation: the diagonal entry (h[i] + dh[i]) against sqrt(norm2). ---*/
+        const double diag = (i < 5) ? in.h[i] : in.h[i] + in.dh[i];
+        const double rootNorm = std::fabs(normal(gen)) * sc;
+        int normCase = (trial + static_cast<int>(i)) % 9;
+        if ((normCase == 5 || normCase == 6 || normCase == 7) && trial % 4 != 0) normCase = 8;  // few breakdowns
+        switch (normCase) {
+          case 0: in.norm2 = rootNorm * rootNorm; break;
+          case 1: in.norm2 = 1e-34 * diag * diag; break;                  // near breakdown
+          case 2: in.norm2 = diag * diag; break;                          // |dy| = |dx| (up to rounding)
+          case 3: in.norm2 = 1e-300 * uniform(gen); break;
+          case 4: in.norm2 = 1e300 * uniform(gen); break;
+          case 5: in.norm2 = (i % 2) ? 0.0 : -0.0; break;                 // breakdown
+          case 6: in.norm2 = -uniform(gen); break;                        // breakdown, sqrt is NaN
+          case 7: in.norm2 = (i % 3 == 0) ? std::nan("") : uniform(gen); break;
+          default: in.norm2 = 4.0 * diag * diag * uniform(gen) + 1e-20; break;
+        }
+        if (trial % 11 == 0 && i == 2) in.h[2] = in.dh[2] = 0.0, in.h[i] = 0.0;  // dx = 0 with dy != 0 when i = 2
+
+        /*--- Host, the operations of ModGramSchmidt and FGMRES_LinSolver. ---*/
+        for (size_t k = 0; k <= i; ++k) H(k, i) = (i < 5) ? in.h[k] : in.h[k] + in.dh[k];
+        const double nrm = sqrt(in.norm2);
+        const bool ok = !(nrm <= 0.0 || nrm != nrm);
+        double betaHost = 0.0;
+        if (!ok) {
+          H(i + 1, i) = 0.0;
+        } else {
+          H(i + 1, i) = nrm;
+          for (size_t k = 0; k < i; ++k) CSysSolveGPUTestAccess::Apply(host, sn[k], cs[k], H(k, i), H(k + 1, i));
+          CSysSolveGPUTestAccess::Generate(host, H(i, i), H(i + 1, i), sn[i], cs[i]);
+          CSysSolveGPUTestAccess::Apply(host, sn[i], cs[i], g[i], g[i + 1]);
+          betaHost = fabs(g[i + 1]);
+        }
+
+        /*--- Device. ---*/
+        FgmresGPU::Testing::ControlResult dev;
+        FgmresGPU::Testing::RunControl(state, i, in.h.data(), in.dh.data(), in.norm2, dev);
+
+        ++nIteration;
+        INFO("trial " << trial << " iteration " << i << " ok " << ok << " norm2 " << std::setprecision(17) << in.norm2);
+        bool same = (dev.ok == ok);
+        if (!ok) ++nBreak;
+        for (size_t k = 0; k <= i + 1; ++k) same = same && SameValue(dev.column[k], H(k, i));
+        if (ok) {
+          same = same && SameValue(dev.beta, betaHost) && SameValue(dev.sn, sn[i]) && SameValue(dev.cs, cs[i]) &&
+                 SameValue(dev.norm, nrm) && dev.scale;
+          for (size_t k = 0; k <= i + 1; ++k) same = same && SameValue(dev.g[k], g[k]);
+        } else {
+          same = same && !dev.scale;
+        }
+        if (!same) {
+          ++bad;
+          CHECK(same);
+        }
+        done = i + 1;
+        if (!ok) {
+          done = i;  // the host loop breaks, i columns are used
+          break;
+        }
+      }
+
+      /*--- Back substitution of the columns that were completed. ---*/
+      su2vector<double> yHost(nMax);
+      yHost = 0.0;
+      CSysSolveGPUTestAccess::Reduced(host, static_cast<int>(done), H, g, yHost);
+      std::vector<double> yDev(done + 1);
+      if (done > 0) FgmresGPU::Testing::RunSolve(state, done, yDev.data());
+      bool sameY = true;
+      for (size_t k = 0; k < done; ++k) sameY = sameY && SameValue(yDev[k], yHost[k]);
+      if (!sameY) ++bad;
+      CHECK(sameY);
+    }
+    INFO(nIteration << " iterations, " << nBreak << " breakdowns");
+    CHECK(bad == 0);
+    CHECK(nIteration > 2000);
+    CHECK(nBreak > 50);
+  } else {
+    SUCCEED("The device control is double only.");
+  }
+}
+
+TEST_CASE("FGMRES with the device control is bitwise identical to the host control", "[LinearAlgebra][CUDA]") {
+  /*--- The same solve of a diagonally dominant system on the device with the control on the host (the fused kernels
+   * of B.1) and on the device, with the next iteration launched ahead or not: solution (halo included), number of
+   * iterations and residual must be bit for bit the same. The iteration limits make the solves end by the limit, by
+   * the tolerance (the iteration launched ahead is then discarded) and with a basis of 64, the limit of the
+   * device control (65 uses the host control in both runs). ---*/
+  if constexpr (std::is_same_v<TestScalar, double>) {
+    const unsigned short nVar = 4;
+    Mesh mesh;
+    CGeometry* geo = mesh.geo();
+
+    struct Setup {
+      const char* prec;
+      unsigned long iterations;
+      const char* error;
+    };
+    const Setup setups[] = {{"ILU", 3, "1E-10"},   {"ILU", 6, "1E-10"},   {"ILU", 40, "1E-10"}, {"ILU", 40, "1E-3"},
+                            {"ILU", 64, "1E-30"},  {"ILU", 65, "1E-30"},  {"LU_SGS", 12, "1E-6"},
+                            {"JACOBI", 30, "1E-8"}, {"JACOBI", 7, "1E-30"}};
+    for (const auto& su : setups) {
+      INFO("preconditioner " << su.prec << ", iterations " << su.iterations << ", error " << su.error);
+      const std::string solver = "LINEAR_SOLVER= FGMRES";
+      const std::string prec = std::string("LINEAR_SOLVER_PREC= ") + su.prec;
+      const std::string error = std::string("LINEAR_SOLVER_ERROR= ") + su.error;
+      const std::string iter = "LINEAR_SOLVER_ITER= " + std::to_string(su.iterations);
+      const std::string sweeps = "LINEAR_SOLVER_ILU_GPU_SWEEPS= " + std::to_string(kIluSweeps);
+      auto config = MakeConfig({"ENABLE_CUDA= YES", solver, prec, error, iter, sweeps});
+      auto mat = MakeMatrix(geo, config.get(), nVar);
+      FillDiagonallyDominant(*mat, geo, nVar, 5005);
+
+      const unsigned long nPoint = geo->GetnPoint();
+      const unsigned long nPointDomain = geo->GetnPointDomain();
+      const unsigned long nElm = nPoint * nVar;
+      TestVec rhs(nPoint, nPointDomain, nVar, 0.0);
+      const auto hr = RandomHost(nElm, 6007);
+      for (unsigned long i = 0; i < nElm; ++i) rhs[i] = hr[i];
+
+      struct Result {
+        std::vector<double> x;
+        unsigned long iterations;
+        double residual;
+      };
+      auto run = [&](bool device, bool speculate) {
+        FgmresGPU::SetEnabled(device);
+        FgmresGPU::SetSpeculate(speculate);
+        TestVec x(nPoint, nPointDomain, nVar, 0.0);
+        CSysSolve<TestScalar> solver;
+        Result r;
+        r.iterations = solver.Solve(*mat, rhs, x, geo, config.get());
+        r.residual = SU2_TYPE::GetValue(solver.GetResidual());
+        for (unsigned long i = 0; i < nElm; ++i) r.x.push_back(SU2_TYPE::GetValue(x[i]));
+        FgmresGPU::SetEnabled(true);
+        FgmresGPU::SetSpeculate(true);
+        return r;
+      };
+
+      const auto ref = run(false, false);
+      for (const bool speculate : {true, false}) {
+        const auto r = run(true, speculate);
+        CHECK(r.iterations == ref.iterations);
+        CHECK(SameBits(r.residual, ref.residual));
+        unsigned long bad = 0;
+        for (size_t i = 0; i < ref.x.size(); ++i) bad += !SameBits(r.x[i], ref.x[i]);
+        CHECK(bad == 0);
+      }
+      /*--- Run to run. ---*/
+      const auto r2 = run(true, true), r3 = run(true, true);
+      unsigned long bad = 0;
+      for (size_t i = 0; i < r2.x.size(); ++i) bad += !SameBits(r2.x[i], r3.x[i]);
+      CHECK(bad == 0);
+    }
+  } else {
+    SUCCEED("The device control is double only.");
   }
 }
 

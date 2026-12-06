@@ -92,6 +92,9 @@ class CSysSolve {
   using ProductType = CMatrixVectorProduct<ScalarType>;
   using PrecondType = CPreconditioner<ScalarType>;
 
+  /*--- The unit tests of the device FGMRES control call the host functions below that it has to reproduce. ---*/
+  friend struct CSysSolveGPUTestAccess;
+
  private:
   const ScalarType eps;         /*!< \brief Machine epsilon used in this class. */
   ScalarType Residual = 1e-20;  /*!< \brief Residual at the end of a call to Solve or Solve_b. */
