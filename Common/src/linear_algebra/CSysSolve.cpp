@@ -27,6 +27,7 @@
 
 #include "../../include/linear_algebra/CSysSolve.hpp"
 #include "../../include/linear_algebra/CSysSolve_b.hpp"
+#include "../../include/linear_algebra/CSysFgmresGPU.hpp"
 #include "../../include/parallelization/omp_structure.hpp"
 #include "../../include/CConfig.hpp"
 #include "../../include/geometry/CGeometry.hpp"
@@ -571,9 +572,25 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
     END_SU2_OMP_MASTER
   }
 
-  /*---  Loop over all search directions ---*/
+  /*--- On the device, with one rank, one thread and a basis the fused kernels take, the control of the iterations
+   * (Hessenberg column, norm, Givens rotations, residual estimate) runs on the device in double, with the same
+   * operations as the host loop below and so with bit for bit the same numbers (see CSysFgmresGPU.hpp). The host
+   * only launches the iterations and reads back the residual estimate. ---*/
 
-  for (i = 0; i < m; i++) {
+  bool deviceControl = false;
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  FgmresGPUState* deviceState = nullptr;
+  if constexpr (std::is_same_v<ScalarType, double>) {
+    deviceControl = FgmresGPU::Enabled() && VecExpr::UseDeviceExpressions() && !nestedParallel &&
+                    omp_get_max_threads() == 1 && SU2_MPI::GetSize() == 1 &&
+                    m <= CSysVector<ScalarType>::FUSED_MAX_VECTORS;
+    if (deviceControl) deviceState = &FgmresGPU::GetState(this);
+  }
+#endif
+
+  /*---  Loop over all search directions (host control) ---*/
+
+  for (i = 0; i < m && !deviceControl; i++) {
     /*---  Check if solution has converged ---*/
 
     if (beta < tol * norm0) break;
@@ -633,18 +650,98 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
     }
   }
 
-  /*---  Solve the least-squares system and update solution ---*/
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  if constexpr (std::is_same_v<ScalarType, double>) {
+    if (deviceControl) {
+      /*---  Loop over all search directions (device control). Iteration i is launched, and, if the solve is not
+       * expected to end with it, so is iteration i + 1 before the result of i is known: the host then
+       * waits for the status of iteration i (the residual estimate) while the device is already working on i + 1.
+       * If the convergence test (the same test with the same value as in the host loop) says that the solve
+       * is over, the iteration launched ahead is discarded: it only wrote the vectors and the matrix columns
+       * beyond the ones that are used. ---*/
 
-  SolveReduced(i, H, g, y);
+      auto& state = *deviceState;
+      FgmresGPU::Begin(state, beta);
+      const bool speculate = FgmresGPU::Speculate();
+      size_t launched = 0, speculative = 0;
+      ScalarType betaPrev = beta;
+
+      auto launch = [&](size_t j) {
+        if (flexible) {
+          precond(V[j], Z[j]);
+          mat_vec(Z[j], V[j + 1]);
+        } else {
+          mat_vec(V[j], V[j + 1]);
+        }
+        FgmresGPU::Iteration(state, j, V);
+        launched = j + 1;
+      };
+
+      for (i = 0; i < m; i++) {
+        /*---  Check if solution has converged ---*/
+
+        if (beta < tol * norm0) break;
+
+        if (launched <= i) launch(i);
+
+        /*--- Launch ahead unless the extrapolated residual of this iteration is within a factor of 4 of the
+         * tolerance (or below it). This only decides what is wasted, never what is computed. ---*/
+        if (speculate && i + 1 < m && launched <= i + 1) {
+          const ScalarType estimate = beta * (beta / betaPrev);
+          if (!(estimate < 4 * tol * norm0)) {
+            launch(i + 1);
+            ++speculative;
+          }
+        }
+
+        const auto status = FgmresGPU::Wait(state, i);
+
+        if (!status.ok) {
+          if (masterRank) {
+            SU2_OMP_MASTER
+            cout << "WARNING: FGMRES orthogonalization failed, linear solver diverged." << endl;
+            END_SU2_OMP_MASTER
+          }
+          break;
+        }
+
+        betaPrev = beta;
+        beta = status.beta;
+
+        /*---  Output the relative residual if necessary ---*/
+
+        if (monitoring && masterRank && ((i + 1) % monitorFreq == 0)) {
+          SU2_OMP_MASTER
+          WriteHistory(i + 1, beta / norm0);
+          END_SU2_OMP_MASTER
+        }
+      }
+      FgmresGPU::NoteSolveEnd(speculative, launched > i ? launched - i : 0);
+    }
+  }
+#endif
+
+  /*---  Solve the least-squares system and update solution ---*/
 
   const auto& basis = flexible ? Z : V;
 
   bool updated = false;
 #ifdef SU2_ENABLE_CUDA_KERNELS
+  if constexpr (std::is_same_v<ScalarType, double>) {
+    if (deviceControl) {
+      /*--- Back substitution and the update of x, on the device. ---*/
+      FgmresGPU::Finish(*deviceState, i, basis, x);
+      updated = true;
+    }
+  }
+#endif
+  if (!updated) SolveReduced(i, H, g, y);
+
+#ifdef SU2_ENABLE_CUDA_KERNELS
   if constexpr (su2_gpu_capable_v<ScalarType>) {
     /*--- One pass over x and the basis on the device, the same operations in the same order as the
      * linear combination below. ---*/
-    if (VecExpr::UseDeviceExpressions() && i <= CSysVector<ScalarType>::FUSED_MAX_VECTORS) {
+    if (!updated && VecExpr::UseDeviceExpressions() && i <= CSysVector<ScalarType>::FUSED_MAX_VECTORS) {
       CSysVector<ScalarType>::FusedLinComb(basis, i, y.data(), x);
       updated = true;
     }

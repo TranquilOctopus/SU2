@@ -29,11 +29,14 @@
 #include "../../include/basic_types/codi_host_only.hpp"
 
 #include "../../include/linear_algebra/CSysVector.hpp"
+#include "../../include/linear_algebra/CSysFgmresGPU.hpp"
 #include "../../include/linear_algebra/GPUComms.cuh"
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -254,12 +257,44 @@ __global__ void __launch_bounds__(MULTIDOT_THREADS)
  */
 constexpr unsigned int FUSED_MAX = 64;
 
-/*! \brief The basis vectors (device pointers) and weights of a fused linear combination, a launch parameter. */
+/*!
+ * \brief The basis vectors (device pointers) and weights of a fused linear combination, a launch parameter.
+ * \note The weights are the host values w, or, for the kernels instantiated with DevW (the device FGMRES control),
+ *       wdev[k] (negated if wneg), read by the kernel when it starts. The latter makes the kernels independent of
+ *       any host value, so that they can be captured in a graph and replayed.
+ */
 template <class ScalarType>
 struct FusedLinCombArgs {
   const ScalarType* ptr[FUSED_MAX];
   ScalarType w[FUSED_MAX];
+  const ScalarType* wdev;
+  int wneg;
 };
+
+/*! \brief Weight c of a fused linear combination: the launch parameter, or (DevW) the copy in shared memory. */
+template <bool DevW, class ScalarType>
+__device__ __forceinline__ ScalarType FusedWeight(const FusedLinCombArgs<ScalarType>& a, const ScalarType* sw,
+                                                  unsigned int c) {
+  if constexpr (DevW) {
+    return sw[c];
+  } else {
+    return a.w[c];
+  }
+}
+
+/*! \brief DevW only: copies the nu weights from device memory to shared memory (negating them if asked, exact), must be
+ *         called by all threads of the block before the first use. */
+template <bool DevW, class ScalarType>
+__device__ __forceinline__ void FusedStageWeights(const FusedLinCombArgs<ScalarType>& a, unsigned int nu,
+                                                  ScalarType* sw) {
+  if constexpr (DevW) {
+    for (unsigned int c = threadIdx.x; c < nu; c += blockDim.x) {
+      const ScalarType wv = a.wdev[c];
+      sw[c] = a.wneg ? -wv : wv;
+    }
+    __syncthreads();
+  }
+}
 
 /*--- Correctly rounded single operations that the compiler may not contract or reassociate, in both precisions. ---*/
 __device__ __forceinline__ double MulRN(double a, double b) { return __dmul_rn(a, b); }
@@ -282,18 +317,18 @@ __device__ __forceinline__ float FmaRN(float a, float b, float c) { return __fma
  *        instead of going through memory.
  * \param[in] nu - Number of terms to apply, from 0.
  */
-template <class ScalarType>
-__device__ __forceinline__ ScalarType FusedLinCombElement(const FusedLinCombArgs<ScalarType>& a, unsigned int nu,
-                                                          ScalarType v, unsigned long k) {
+template <bool DevW, class ScalarType>
+__device__ __forceinline__ ScalarType FusedLinCombElement(const FusedLinCombArgs<ScalarType>& a, const ScalarType* sw,
+                                                          unsigned int nu, ScalarType v, unsigned long k) {
   for (unsigned int c = 0; c < nu; c += 4) {
     const unsigned int rem = nu - c;
     if (rem == 1) {
-      v = FmaRN(a.ptr[c][k], a.w[c], v);
+      v = FmaRN(a.ptr[c][k], FusedWeight<DevW>(a, sw, c), v);
     } else {
-      ScalarType t = MulRN(a.ptr[c + 1][k], a.w[c + 1]);
-      t = FmaRN(a.ptr[c][k], a.w[c], t);
-      if (rem >= 3) t = FmaRN(a.ptr[c + 2][k], a.w[c + 2], t);
-      if (rem >= 4) t = FmaRN(a.ptr[c + 3][k], a.w[c + 3], t);
+      ScalarType t = MulRN(a.ptr[c + 1][k], FusedWeight<DevW>(a, sw, c + 1));
+      t = FmaRN(a.ptr[c][k], FusedWeight<DevW>(a, sw, c), t);
+      if (rem >= 3) t = FmaRN(a.ptr[c + 2][k], FusedWeight<DevW>(a, sw, c + 2), t);
+      if (rem >= 4) t = FmaRN(a.ptr[c + 3][k], FusedWeight<DevW>(a, sw, c + 3), t);
       v = AddRN(v, t);
     }
   }
@@ -303,12 +338,14 @@ __device__ __forceinline__ ScalarType FusedLinCombElement(const FusedLinCombArgs
 /*!
  * \brief v += V[0] * w[0] + ... (see FusedLinCombElement), over all nSize elements.
  */
-template <class ScalarType>
+template <class ScalarType, bool DevW>
 __global__ void FusedLinCombKernel(FusedLinCombArgs<ScalarType> args, unsigned int nu, ScalarType* v,
                                    unsigned long nSize) {
+  __shared__ ScalarType sw[DevW ? FUSED_MAX : 1];
+  FusedStageWeights<DevW>(args, nu, sw);
   const unsigned long k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k >= nSize) return;
-  v[k] = FusedLinCombElement(args, nu, v[k], k);
+  v[k] = FusedLinCombElement<DevW>(args, sw, nu, v[k], k);
 }
 
 /*!
@@ -318,19 +355,21 @@ __global__ void FusedLinCombKernel(FusedLinCombArgs<ScalarType> args, unsigned i
  *        tree, warp order, block order and retirement protocol, so result[0] is bit for bit what DotKernel gives
  *        for the stored updated vector.
  */
-template <class ScalarType>
+template <class ScalarType, bool DevW>
 __global__ void __launch_bounds__(DOT_THREADS_PER_BLOCK)
     FusedLinCombNormKernel(FusedLinCombArgs<ScalarType> args, unsigned int nu, ScalarType* v, unsigned long nSize,
                            unsigned long nDomain, ScalarType* __restrict__ partial,
                            unsigned int* __restrict__ counter, ScalarType* __restrict__ result) {
   __shared__ ScalarType warpSums[DOT_WARPS_PER_BLOCK];
+  __shared__ ScalarType sw[DevW ? FUSED_MAX : 1];
   const unsigned int lane = threadIdx.x % 32u;
   const unsigned int warpId = threadIdx.x / 32u;
+  FusedStageWeights<DevW>(args, nu, sw);
 
   ScalarType sum = 0;
   const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
   for (auto k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; k < nSize; k += stride) {
-    const ScalarType val = FusedLinCombElement(args, nu, v[k], k);
+    const ScalarType val = FusedLinCombElement<DevW>(args, sw, nu, v[k], k);
     v[k] = val;
     if (k < nDomain) sum = FmaRN(val, val, sum);
   }
@@ -371,13 +410,15 @@ __global__ void __launch_bounds__(DOT_THREADS_PER_BLOCK)
  *        domain size. Hence D[a] is bit for bit what MultiDotKernel gives for the stored updated vector, whatever
  *        its tiling. The difference is only that the vectors are read once, in one launch.
  */
-template <class ScalarType, unsigned int NA>
+template <class ScalarType, unsigned int NA, bool DevW>
 __global__ void __launch_bounds__(MULTIDOT_THREADS)
     FusedLinCombMultiDotKernel(FusedLinCombArgs<ScalarType> args, unsigned int nu, unsigned int nd, ScalarType* v,
                                unsigned long nSize, unsigned long nDomain, ScalarType* __restrict__ partial,
                                unsigned int* __restrict__ counter, ScalarType* __restrict__ D) {
   constexpr unsigned int kWarps = MULTIDOT_THREADS / 32u;
   __shared__ ScalarType warpPartials[kWarps][NA];
+  __shared__ ScalarType sw[DevW ? FUSED_MAX : 1];
+  FusedStageWeights<DevW>(args, nu, sw);
 
   const unsigned int lane = threadIdx.x % 32u;
   const unsigned int warpId = threadIdx.x / 32u;
@@ -390,7 +431,7 @@ __global__ void __launch_bounds__(MULTIDOT_THREADS)
   for (auto k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; k < nSize; k += stride) {
     ScalarType val = v[k];
     if (nu > 0) {
-      val = FusedLinCombElement(args, nu, val, k);
+      val = FusedLinCombElement<DevW>(args, sw, nu, val, k);
       v[k] = val;
     }
     if (k < nDomain) {
@@ -434,6 +475,177 @@ __global__ void __launch_bounds__(MULTIDOT_THREADS)
   }
 }
 
+
+/*!
+ * \brief Launches one of the fused kernels on a stream: mode 0 the update, mode 1 the update and the squared norm
+ *        (out[0]), mode 2 the update and the nd dot products of args.ptr[k] with the updated vector (out[k]). The
+ *        grid is the one of the host function fusedLinCombGPU (and of DotKernel, MultiDotKernel).
+ */
+template <class ScalarType, bool DevW>
+void LaunchFused(int mode, const FusedLinCombArgs<ScalarType>& args, unsigned int nu, unsigned int nd, ScalarType* v,
+                 unsigned long nElm, unsigned long nElmDomain, ScalarType* partial, unsigned int* counter,
+                 ScalarType* out, cudaStream_t stream) {
+  if (mode == 0) {
+    constexpr unsigned int blockSize = 256;
+    const auto grid = static_cast<unsigned int>((nElm + blockSize - 1) / blockSize);
+    FusedLinCombKernel<ScalarType, DevW><<<grid, blockSize, 0, stream>>>(args, nu, v, nElm);
+    return;
+  }
+  const auto blocks = static_cast<unsigned int>(std::max<unsigned long>(
+      1, std::min<unsigned long>((nElmDomain + DOT_THREADS_PER_BLOCK - 1) / DOT_THREADS_PER_BLOCK, DOT_MAX_BLOCKS)));
+  if (mode == 1) {
+    FusedLinCombNormKernel<ScalarType, DevW><<<blocks, DOT_THREADS_PER_BLOCK, 0, stream>>>(
+        args, nu, v, nElm, nElmDomain, partial, counter, out);
+    return;
+  }
+  static_assert(MULTIDOT_THREADS == DOT_THREADS_PER_BLOCK, "The reductions share the grid.");
+#define SU2_FUSED_MULTIDOT_STREAM(NA)                                                                      \
+  FusedLinCombMultiDotKernel<ScalarType, NA, DevW><<<blocks, MULTIDOT_THREADS, 0, stream>>>(               \
+      args, nu, nd, v, nElm, nElmDomain, partial, counter, out)
+  if (nd <= 8) {
+    SU2_FUSED_MULTIDOT_STREAM(8);
+  } else if (nd <= 16) {
+    SU2_FUSED_MULTIDOT_STREAM(16);
+  } else if (nd <= 32) {
+    SU2_FUSED_MULTIDOT_STREAM(32);
+  } else {
+    SU2_FUSED_MULTIDOT_STREAM(64);
+  }
+#undef SU2_FUSED_MULTIDOT_STREAM
+}
+
+/*!
+ * \defgroup FgmresControlKernels Device side control of FGMRES.
+ * The small dense part of one FGMRES iteration, in double, on the device. Every operation is the one the host
+ * performs (CSysSolve::ModGramSchmidt, ApplyGivens, GenerateGivens, SolveReduced), spelled with correctly rounded
+ * intrinsics because that is what the host compiler (-O3 -march=native, FMA contraction on) makes of them: the
+ * disassembly of the host functions shows (c = cosine, s = sine)
+ *   ApplyGivens:    h1' = fma(c, h1, RN(s * h2)),  h2' = fma(h2, c, -RN(s * h1))
+ *   GenerateGivens: tmp = RN(dx / dy), dx = sqrt(fma(tmp, tmp, 1)), s = sign * |RN(1 / dx)|, c = RN(tmp * s),
+ *                   and the same with the roles exchanged, finally dx = |RN(dx * dy)|
+ *   SolveReduced:   x[i] = RN(x[i] / H(i,i)), x[j] = fma(-H(j,i), x[i], x[j])
+ * No libm function that is not correctly rounded is involved (no hypot, only sqrt, division, fabs).
+ * The unit test compares all of it bit for bit with the host functions.
+ * @{
+ */
+
+/*! \brief Leading dimension of the column major Hessenberg matrix on the device, H(r, c) = H[c * FG_LDH + r]. */
+constexpr unsigned int FG_LDH = FUSED_MAX + 1;
+
+/*! \brief What the host reads back of an iteration: the residual estimate (|g[i+1]|) and whether the
+ *         orthogonalization succeeded (1) or the norm was 0 or NaN (0). */
+struct FgmresStatus {
+  double beta;
+  double ok;
+};
+
+__device__ __forceinline__ double GivensSign(double x, double y) {
+  if (y == 0.0) return 0.0;
+  return __dmul_rn(fabs(x), (y < 0.0 ? -1.0 : 1.0));
+}
+
+__device__ __forceinline__ void GivensApply(double s, double c, double& h1, double& h2) {
+  const double t = __fma_rn(c, h1, __dmul_rn(s, h2));
+  h2 = __fma_rn(h2, c, -__dmul_rn(s, h1));
+  h1 = t;
+}
+
+__device__ __forceinline__ void GivensGenerate(double& dx, double& dy, double& s, double& c) {
+  if ((dx == 0.0) && (dy == 0.0)) {
+    c = 1.0;
+    s = 0.0;
+  } else if (fabs(dy) > fabs(dx)) {
+    const double tmp = __ddiv_rn(dx, dy);
+    dx = __dsqrt_rn(__fma_rn(tmp, tmp, 1.0));
+    s = GivensSign(__ddiv_rn(1.0, dx), dy);
+    c = __dmul_rn(tmp, s);
+  } else if (fabs(dy) <= fabs(dx)) {
+    const double tmp = __ddiv_rn(dy, dx);
+    dy = __dsqrt_rn(__fma_rn(tmp, tmp, 1.0));
+    c = GivensSign(__ddiv_rn(1.0, dy), dx);
+    s = __dmul_rn(tmp, c);
+  } else {
+    dx = 0.0;
+    dy = 0.0;
+    c = 1.0;
+    s = 0.0;
+  }
+  dx = fabs(__dmul_rn(dx, dy));
+  dy = 0.0;
+}
+
+/*!
+ * \brief g[0] = beta, the rest of g zero, count entries (the host zero-initializes g and writes g[0] = beta).
+ */
+__global__ void FgmresInitKernel(double* g, double beta, unsigned int count) {
+  for (unsigned int t = threadIdx.x; t < count; t += blockDim.x) g[t] = (t == 0) ? beta : 0.0;
+}
+
+/*!
+ * \brief One thread. Everything of iteration i that follows the reductions: the Hessenberg column (h, or h + dh with
+ *        two orthogonalizations, i >= 5), the norm of the orthogonalized vector and its test for 0 or NaN, the Givens
+ *        rotations (old ones on the new column, the new one, applied to g), the residual estimate. Writes the status
+ *        of the iteration and, for FgmresScaleKernel, the norm and whether to scale.
+ */
+__global__ void FgmresControlKernel(unsigned int i, const double* __restrict__ h, const double* __restrict__ dh,
+                                    const double* __restrict__ norm2, double* __restrict__ H, double* __restrict__ g,
+                                    double* __restrict__ sn, double* __restrict__ cs, double* __restrict__ scal,
+                                    FgmresStatus* __restrict__ status) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  const unsigned int n = i + 1;
+  double col[FG_LDH];
+  for (unsigned int k = 0; k < n; ++k) col[k] = (i < 5) ? h[k] : __dadd_rn(h[k], dh[k]);
+
+  const double nrm = __dsqrt_rn(norm2[0]);
+  if (nrm <= 0.0 || nrm != nrm) {
+    col[i + 1] = 0.0;
+    for (unsigned int k = 0; k <= i + 1; ++k) H[i * FG_LDH + k] = col[k];
+    scal[0] = nrm;
+    scal[1] = 0.0;
+    status[i].beta = 0.0;
+    status[i].ok = 0.0;
+    return;
+  }
+  col[i + 1] = nrm;
+
+  for (unsigned int k = 0; k < i; ++k) GivensApply(sn[k], cs[k], col[k], col[k + 1]);
+  double s = 0.0, c = 0.0;
+  GivensGenerate(col[i], col[i + 1], s, c);
+  sn[i] = s;
+  cs[i] = c;
+  double g0 = g[i], g1 = g[i + 1];
+  GivensApply(s, c, g0, g1);
+  g[i] = g0;
+  g[i + 1] = g1;
+
+  for (unsigned int k = 0; k <= i + 1; ++k) H[i * FG_LDH + k] = col[k];
+  scal[0] = nrm;
+  scal[1] = 1.0;
+  status[i].beta = fabs(g1);
+  status[i].ok = 1.0;
+}
+
+/*! \brief v /= norm (correctly rounded division, as the device vector expression), unless the orthogonalization failed. */
+__global__ void FgmresScaleKernel(double* v, unsigned long nSize, const double* __restrict__ scal) {
+  if (scal[1] == 0.0) return;
+  const unsigned long k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= nSize) return;
+  v[k] = __ddiv_rn(v[k], scal[0]);
+}
+
+/*! \brief One thread. y = H(0:n,0:n) \ g(0:n), upper triangular back substitution of CSysSolve::SolveReduced. */
+__global__ void FgmresSolveKernel(unsigned int n, const double* __restrict__ H, const double* __restrict__ g,
+                                  double* __restrict__ y) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  for (unsigned int i = 0; i < n; ++i) y[i] = g[i];
+  for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
+    y[i] = __ddiv_rn(y[i], H[i * FG_LDH + i]);
+    const double yi = y[i];
+    for (int j = i - 1; j >= 0; --j) y[j] = __fma_rn(-H[i * FG_LDH + j], yi, y[j]);
+  }
+}
+/*! @} */
+
 }  // namespace
 
 namespace VecExpr {
@@ -450,6 +662,244 @@ bool UseDeviceExpressions() { return use_device_expressions; }
 void SetUseDeviceExpressions(bool use) { use_device_expressions = use; }
 
 }  // namespace VecExpr
+
+/*--- Device side control of FGMRES: state and functions, see CSysFgmresGPU.hpp. ---*/
+
+/*!
+ * \brief The device buffers, events and graphs of the device FGMRES control of one solver. The buffers are sized
+ *        for the largest basis the fused kernels take (FUSED_MAX vectors) and live as long as the process.
+ */
+struct FgmresGPUState {
+  /*--- Device buffers: dot products of the first and the second orthogonalization, squared norm, column major
+   * Hessenberg matrix, rotated right hand side, sines, cosines, solution of the reduced system, [norm, ok]. ---*/
+  double *d_h = nullptr, *d_dh = nullptr, *d_norm2 = nullptr, *d_H = nullptr, *d_g = nullptr, *d_sn = nullptr,
+         *d_cs = nullptr, *d_y = nullptr, *d_scal = nullptr, *d_partial = nullptr;
+  unsigned int* d_counter = nullptr;
+
+  /*--- Status of the iterations (one slot each, so that speculative iterations do not overwrite what the host still
+   * has to read). Mapped host memory that the control kernel writes directly if the device supports it, otherwise a
+   * device array that is copied to pinned memory at the end of every iteration. ---*/
+  FgmresStatus* h_status = nullptr;
+  FgmresStatus* d_status = nullptr;
+  bool mapped = true;
+
+  cudaEvent_t events[FUSED_MAX + 1] = {};
+  cudaStream_t captureStream = nullptr;
+
+  /*--- One graph per iteration, valid for the vectors it was captured with. ---*/
+  struct IterationGraph {
+    cudaGraphExec_t exec = nullptr;
+    std::vector<const double*> key;
+    unsigned long nElm = 0, nDomain = 0;
+  };
+  std::vector<IterationGraph> graphs = std::vector<IterationGraph>(FUSED_MAX + 1);
+
+  FgmresGPUState() {
+    gpuErrChk(cudaMalloc(&d_h, FUSED_MAX * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_dh, FUSED_MAX * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_norm2, sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_H, FG_LDH * FUSED_MAX * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_g, FG_LDH * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_sn, FG_LDH * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_cs, FG_LDH * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_y, FUSED_MAX * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_scal, 2 * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_partial, DOT_MAX_BLOCKS * FUSED_MAX * sizeof(double)));
+    gpuErrChk(cudaMalloc(&d_counter, sizeof(unsigned int)));
+    gpuErrChk(cudaMemset(d_counter, 0, sizeof(unsigned int)));
+    gpuErrChk(cudaMemset(d_H, 0, FG_LDH * FUSED_MAX * sizeof(double)));
+
+    const size_t bytes = FG_LDH * sizeof(FgmresStatus);
+    if (cudaHostAlloc(reinterpret_cast<void**>(&h_status), bytes, cudaHostAllocMapped) == cudaSuccess &&
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_status), h_status, 0) == cudaSuccess) {
+      mapped = true;
+    } else {
+      (void)cudaGetLastError();
+      if (h_status == nullptr) gpuErrChk(cudaHostAlloc(reinterpret_cast<void**>(&h_status), bytes, cudaHostAllocDefault));
+      gpuErrChk(cudaMalloc(&d_status, bytes));
+      mapped = false;
+    }
+    for (auto& e : events) gpuErrChk(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    gpuErrChk(cudaStreamCreateWithFlags(&captureStream, cudaStreamNonBlocking));
+  }
+};
+
+namespace FgmresGPU {
+
+namespace {
+
+bool EnvFlag(const char* name, bool defaultValue) {
+  const char* e = std::getenv(name);
+  return (e == nullptr || e[0] == '\0') ? defaultValue : (e[0] != '0');
+}
+
+bool enabled = EnvFlag("SU2_GPU_FGMRES_DEVICE", true);
+bool useGraph = EnvFlag("SU2_GPU_FGMRES_GRAPH", true);
+bool speculate = EnvFlag("SU2_GPU_FGMRES_SPECULATE", true);
+
+struct StatsCounters {
+  unsigned long solves = 0, iterations = 0, speculative = 0, wasted = 0;
+  ~StatsCounters() {
+    if (EnvFlag("SU2_GPU_FGMRES_STATS", false)) {
+      std::cerr << "FGMRES device control: " << solves << " solves, " << iterations << " iterations, " << speculative
+                << " speculative launches, " << wasted << " discarded." << std::endl;
+    }
+  }
+};
+StatsCounters stats;
+
+/*! \brief The launch sequence of iteration i on a stream, w = the basis (pointers set in base.ptr[0..i+1)). */
+void EnqueueIteration(FgmresGPUState& s, size_t i, FusedLinCombArgs<double> a, double* v, unsigned long nElm,
+                      unsigned long nDomain, cudaStream_t st) {
+  const auto n = static_cast<unsigned int>(i + 1);
+  /*--- Dot products h = <w[k], v>, k <= i (no update). ---*/
+  a.wdev = nullptr;
+  a.wneg = 0;
+  LaunchFused<double, false>(2, a, 0, n, v, nElm, nDomain, s.d_partial, s.d_counter, s.d_h, st);
+  /*--- v -= sum h[k] w[k] fused with the second dot products (i >= 5) or the squared norm (i < 5). ---*/
+  a.wdev = s.d_h;
+  a.wneg = 1;
+  if (i < 5) {
+    LaunchFused<double, true>(1, a, n, n, v, nElm, nDomain, s.d_partial, s.d_counter, s.d_norm2, st);
+  } else {
+    LaunchFused<double, true>(2, a, n, n, v, nElm, nDomain, s.d_partial, s.d_counter, s.d_dh, st);
+    a.wdev = s.d_dh;
+    LaunchFused<double, true>(1, a, n, n, v, nElm, nDomain, s.d_partial, s.d_counter, s.d_norm2, st);
+  }
+  FgmresControlKernel<<<1, 1, 0, st>>>(static_cast<unsigned int>(i), s.d_h, s.d_dh, s.d_norm2, s.d_H, s.d_g, s.d_sn,
+                                       s.d_cs, s.d_scal, s.d_status);
+  FgmresScaleKernel<<<static_cast<unsigned int>((nElm + 255) / 256), 256, 0, st>>>(v, nElm, s.d_scal);
+  if (!s.mapped) {
+    gpuErrChk(cudaMemcpyAsync(&s.h_status[i], &s.d_status[i], sizeof(FgmresStatus), cudaMemcpyDeviceToHost, st));
+  }
+  /*--- In a capture the record must be an external node, or the host could not wait for the event. ---*/
+  gpuErrChk(cudaEventRecordWithFlags(s.events[i], st, (st == nullptr) ? cudaEventRecordDefault : cudaEventRecordExternal));
+}
+
+}  // namespace
+
+bool Enabled() { return enabled; }
+void SetEnabled(bool on) { enabled = on; }
+bool Speculate() { return speculate; }
+void SetSpeculate(bool on) { speculate = on; }
+
+FgmresGPUState& GetState(const void* key) {
+  static std::unordered_map<const void*, std::unique_ptr<FgmresGPUState>> states;
+  auto& p = states[key];
+  if (!p) p = std::make_unique<FgmresGPUState>();
+  return *p;
+}
+
+void Begin(FgmresGPUState& s, double beta) {
+  FgmresInitKernel<<<1, 64>>>(s.d_g, beta, FG_LDH);
+  gpuErrChk(cudaPeekAtLastError());
+  ++stats.solves;
+}
+
+void Iteration(FgmresGPUState& s, size_t i, std::vector<CSysVector<double>>& w) {
+  SU2_ZONE_SCOPED
+  if (i + 1 > FUSED_MAX) SU2_MPI::Error("FgmresGPU::Iteration: more vectors than FUSED_MAX_VECTORS.", CURRENT_FUNCTION);
+  FusedLinCombArgs<double> base{};
+  for (size_t k = 0; k <= i; ++k) base.ptr[k] = w[k].GetDevicePointer();
+  auto& vec = w[i + 1];
+  double* v = vec.GetDevicePointer();
+  const unsigned long nElm = vec.GetNBlk() * vec.GetNVar(), nDomain = vec.GetNElmDomain();
+  ++stats.iterations;
+
+  if (!useGraph) {
+    EnqueueIteration(s, i, base, v, nElm, nDomain, nullptr);
+    gpuErrChk(cudaPeekAtLastError());
+    return;
+  }
+
+  auto& g = s.graphs[i];
+  bool valid = g.exec != nullptr && g.nElm == nElm && g.nDomain == nDomain && g.key.size() == i + 2;
+  if (valid) {
+    for (size_t k = 0; k <= i; ++k) valid = valid && (g.key[k] == base.ptr[k]);
+    valid = valid && (g.key[i + 1] == v);
+  }
+  if (!valid) {
+    SU2_ZONE_SCOPED_N("FGMRES iteration graph capture")
+    if (g.exec != nullptr) gpuErrChk(cudaGraphExecDestroy(g.exec));
+    cudaGraph_t graph;
+    gpuErrChk(cudaStreamBeginCapture(s.captureStream, cudaStreamCaptureModeThreadLocal));
+    EnqueueIteration(s, i, base, v, nElm, nDomain, s.captureStream);
+    gpuErrChk(cudaStreamEndCapture(s.captureStream, &graph));
+    gpuErrChk(cudaGraphInstantiate(&g.exec, graph, nullptr, nullptr, 0));
+    gpuErrChk(cudaGraphDestroy(graph));
+    g.key.assign(base.ptr, base.ptr + i + 1);
+    g.key.push_back(v);
+    g.nElm = nElm;
+    g.nDomain = nDomain;
+  }
+  /*--- Launched into the default stream, where the SpMV before it and the rest of the solver are. ---*/
+  gpuErrChk(cudaGraphLaunch(g.exec, nullptr));
+}
+
+Status Wait(FgmresGPUState& s, size_t i) {
+  SU2_ZONE_SCOPED
+  gpuErrChk(cudaEventSynchronize(s.events[i]));
+  gpuErrChk(cudaGetLastError());
+  const volatile FgmresStatus* st = &s.h_status[i];
+  Status out;
+  out.beta = st->beta;
+  out.ok = st->ok != 0.0;
+  return out;
+}
+
+void Finish(FgmresGPUState& s, size_t n, const std::vector<CSysVector<double>>& basis, CSysVector<double>& x) {
+  SU2_ZONE_SCOPED
+  if (n == 0) return;
+  if (n > FUSED_MAX) SU2_MPI::Error("FgmresGPU::Finish: more vectors than FUSED_MAX_VECTORS.", CURRENT_FUNCTION);
+  FgmresSolveKernel<<<1, 1>>>(static_cast<unsigned int>(n), s.d_H, s.d_g, s.d_y);
+  FusedLinCombArgs<double> a{};
+  for (size_t k = 0; k < n; ++k) a.ptr[k] = basis[k].GetDevicePointer();
+  a.wdev = s.d_y;
+  a.wneg = 0;
+  const unsigned long nElm = x.GetNBlk() * x.GetNVar();
+  LaunchFused<double, true>(0, a, static_cast<unsigned int>(n), 0, x.GetDevicePointer(), nElm, x.GetNElmDomain(),
+                            nullptr, nullptr, nullptr, nullptr);
+  gpuErrChk(cudaPeekAtLastError());
+}
+
+void NoteSolveEnd(size_t speculativeLaunches, size_t discarded) {
+  stats.speculative += speculativeLaunches;
+  stats.wasted += discarded;
+}
+
+namespace Testing {
+
+void RunControl(FgmresGPUState& s, size_t i, const double* h, const double* dh, double norm2, ControlResult& out) {
+  const size_t n = i + 1;
+  gpuErrChk(cudaMemcpy(s.d_h, h, n * sizeof(double), cudaMemcpyHostToDevice));
+  if (dh != nullptr) gpuErrChk(cudaMemcpy(s.d_dh, dh, n * sizeof(double), cudaMemcpyHostToDevice));
+  gpuErrChk(cudaMemcpy(s.d_norm2, &norm2, sizeof(double), cudaMemcpyHostToDevice));
+  FgmresControlKernel<<<1, 1>>>(static_cast<unsigned int>(i), s.d_h, s.d_dh, s.d_norm2, s.d_H, s.d_g, s.d_sn, s.d_cs,
+                                s.d_scal, s.d_status);
+  gpuErrChk(cudaDeviceSynchronize());
+  gpuErrChk(cudaMemcpy(out.column, s.d_H + i * FG_LDH, (i + 2) * sizeof(double), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(out.g, s.d_g, (i + 2) * sizeof(double), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(&out.sn, s.d_sn + i, sizeof(double), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(&out.cs, s.d_cs + i, sizeof(double), cudaMemcpyDeviceToHost));
+  double scal[2];
+  gpuErrChk(cudaMemcpy(scal, s.d_scal, sizeof(scal), cudaMemcpyDeviceToHost));
+  out.norm = scal[0];
+  out.scale = scal[1] != 0.0;
+  FgmresStatus st;
+  gpuErrChk(cudaMemcpy(&st, s.d_status + i, sizeof(st), cudaMemcpyDeviceToHost));
+  out.beta = st.beta;
+  out.ok = st.ok != 0.0;
+}
+
+void RunSolve(FgmresGPUState& s, size_t n, double* y) {
+  FgmresSolveKernel<<<1, 1>>>(static_cast<unsigned int>(n), s.d_H, s.d_g, s.d_y);
+  gpuErrChk(cudaDeviceSynchronize());
+  gpuErrChk(cudaMemcpy(y, s.d_y, n * sizeof(double), cudaMemcpyDeviceToHost));
+}
+
+}  // namespace Testing
+
+}  // namespace FgmresGPU
 
 void SelectCudaDeviceForRank(bool allowCollectives) {
   /*--- The node-local rank is taken from the launcher's environment when available, which needs no
@@ -701,7 +1151,7 @@ void CSysVector<ScalarType>::fusedLinCombGPU(const std::vector<CSysVector<Scalar
     if (v.nElm == 0 || nu == 0) return;
     constexpr unsigned int blockSize = 256;
     const auto grid = static_cast<unsigned int>((v.nElm + blockSize - 1) / blockSize);
-    FusedLinCombKernel<ScalarType><<<grid, blockSize>>>(args, nu, v.GetDevicePointer(), v.nElm);
+    FusedLinCombKernel<ScalarType, false><<<grid, blockSize>>>(args, nu, v.GetDevicePointer(), v.nElm);
     gpuErrChk(cudaPeekAtLastError());
     return;
   }
@@ -732,14 +1182,14 @@ void CSysVector<ScalarType>::fusedLinCombGPU(const std::vector<CSysVector<Scalar
   size_t nOut = 0;
 
   if (mode == 1) {
-    FusedLinCombNormKernel<ScalarType><<<blocks, DOT_THREADS_PER_BLOCK>>>(
+    FusedLinCombNormKernel<ScalarType, false><<<blocks, DOT_THREADS_PER_BLOCK>>>(
         args, nu, v.GetDevicePointer(), v.nElm, v.nElmDomain, ws.d_partial, ws.d_counter, ws.d_out);
     nOut = 1;
   } else {
     const auto nd = static_cast<unsigned int>(n);
     static_assert(MULTIDOT_THREADS == DOT_THREADS_PER_BLOCK, "The reductions share the grid.");
 #define SU2_FUSED_MULTIDOT(NA)                                                                                  \
-  FusedLinCombMultiDotKernel<ScalarType, NA><<<blocks, MULTIDOT_THREADS>>>(                                    \
+  FusedLinCombMultiDotKernel<ScalarType, NA, false><<<blocks, MULTIDOT_THREADS>>>(                            \
       args, nu, nd, v.GetDevicePointer(), v.nElm, v.nElmDomain, ws.d_partial, ws.d_counter, ws.d_out)
     if (n <= 8) {
       SU2_FUSED_MULTIDOT(8);
