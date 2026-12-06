@@ -612,8 +612,7 @@ class CSysVector : public VecExpr::CVecExpr<CSysVector<ScalarType>, ScalarType> 
 
   /*!
    * \brief Device only. v += V[0] * w[0] + ... + V[n-1] * w[n-1] in one pass over the vectors.
-   *
-ote Every element sees the same operations in the same order as the unrolled linear combination of
+   * \note Every element sees the same operations in the same order as the unrolled linear combination of
    * CSysSolve (v += four terms at a time, then the next four, ...), so the result is bit for bit the one
    * of that sequence of vector expressions, with one read and one write of v instead of one per four terms.
    * Updates all elements including the halo. The weights are host values. Needs n <= FUSED_MAX_VECTORS.
