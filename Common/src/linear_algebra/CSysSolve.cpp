@@ -30,6 +30,7 @@
 #include "../../include/linear_algebra/CSysFgmresGPU.hpp"
 #include "../../include/parallelization/omp_structure.hpp"
 #include "../../include/toolboxes/CMGProfile.hpp"
+#include "../../include/toolboxes/CStartupProfile.hpp"
 #include "../../include/CConfig.hpp"
 #include "../../include/geometry/CGeometry.hpp"
 #include "../../include/linear_algebra/CSysMatrix.hpp"
@@ -499,6 +500,7 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
         Z.resize(m + 1);
         for (auto& z : Z) z.Initialize(x.GetNBlk(), x.GetNBlkDomain(), x.GetNVar(), nullptr);
       }
+      StartupProfile::Mark("FGMRES Krylov vectors allocated");
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
   }

@@ -29,6 +29,7 @@
 #include "../../include/definition_structure.hpp"
 #include "../../include/output/COutput.hpp"
 #include "../../include/iteration/CIteration.hpp"
+#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 
 CSinglezoneDriver::CSinglezoneDriver(char* confFile,
                        unsigned short val_nZone,
@@ -71,11 +72,14 @@ void CSinglezoneDriver::StartSolver() {
   while ( TimeIter < config_container[ZONE_0]->GetnTime_Iter()) {
     /*--- Perform some preprocessing before starting the time-step simulation. ---*/
 
+    StartupProfile::Mark("driver: iteration begins");
     Preprocess(TimeIter);
+    StartupProfile::Mark("driver: iteration preprocessed");
 
     /*--- Run a time-step iteration of the single-zone problem. ---*/
 
     Run();
+    StartupProfile::Mark("driver: iteration run");
 
     /*--- Perform some postprocessing on the solution before the update ---*/
 
@@ -92,6 +96,7 @@ void CSinglezoneDriver::StartSolver() {
     /*--- Output the solution in files. ---*/
 
     Output(TimeIter);
+    StartupProfile::Mark("driver: iteration output");
 
     /*--- If the convergence criteria has been met, terminate the simulation. ---*/
 

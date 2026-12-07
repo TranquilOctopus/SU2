@@ -27,6 +27,7 @@
  */
 
 #include "../../include/solvers/CTurbSASolver.hpp"
+#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
@@ -162,6 +163,7 @@ void CTurbSASolver::InitDeviceSA(const CGeometry* geometry, const CConfig* confi
                                            geometry->edges->GetNodePtr(1), edgeToLower, colors, wallDistance.data(),
                                            roughness.data(), config->GetReconstructionGradientRequired()));
   deviceSA->SetTiming(sa_gpu::TurbTimingRequested());
+  StartupProfile::Mark("SA device setup");
 
   if (rank == MASTER_NODE) {
     std::cout << "CUDA kernels of the SA model: " << deviceSA->NumColors() << " edge colors"

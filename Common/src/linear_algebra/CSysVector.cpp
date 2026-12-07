@@ -53,7 +53,10 @@ void CSysVector<ScalarType>::Initialize(unsigned long numBlk, unsigned long numB
 
   omp_chunk_size = computeStaticChunkSize(nElm, omp_get_max_threads(), OMP_MAX_SIZE);
 
-  if (vec_val == nullptr) vec_val = MemoryAllocation::aligned_alloc<ScalarType, true>(64, nElm * sizeof(ScalarType));
+  if (vec_val == nullptr) {
+    StartupProfile::Call prof(StartupProfile::HOST_VECTOR, nElm * sizeof(ScalarType));
+    vec_val = MemoryAllocation::aligned_alloc<ScalarType, true>(64, nElm * sizeof(ScalarType));
+  }
 
 #ifdef SU2_ENABLE_CUDA_KERNELS
   /*--- First CUDA allocation of the run, bind this rank to its GPU (once). ---*/

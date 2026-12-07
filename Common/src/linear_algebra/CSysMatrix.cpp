@@ -357,6 +357,7 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
     prec = *override_prec;
   }
 
+  StartupProfile::Mark("CSysMatrix::Initialize begin");
   useCuda = config->GetCUDA();
 #ifdef SU2_ENABLE_CUDA_KERNELS
   /*--- Bind this rank to its GPU before any device allocation (once, idempotent). ---*/
@@ -447,6 +448,8 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
     }
   }
 
+  StartupProfile::Mark("CSysMatrix: host arrays and page-locking");
+
   auto GPUAllocAndInit = [](ScalarType*& ptr, unsigned long num) {
     ptr = GPUMemoryAllocation::gpu_alloc<ScalarType, true>(num * sizeof(ScalarType));
   };
@@ -484,6 +487,8 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
     }
   }
 
+  StartupProfile::Mark("CSysMatrix: device matrix arrays");
+
   if (type == ConnectivityType::FiniteVolume) {
     edge_ptr_l = geometry->GetUToLTransposeSparsePatternMap(type).data();
   }
@@ -507,6 +512,8 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
     ilu.row_ptr_u = pat_ilu.u.outerPtr();
     ilu.col_ind_u = pat_ilu.u.innerIdx();
     ilu.nnz_u = pat_ilu.u.getNumNonZeros();
+
+    StartupProfile::Mark("CSysMatrix: ILU pattern");
 
     /*--- Reverse Cuthill-McKee ordering of the domain points for the GPU ILU. The factors get the pattern of the
      * matrix with its points renumbered, the halo columns (at the end of the U rows) keep their numbers. For
@@ -617,6 +624,8 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
       levels_ilu = computeLevels(pat_ilu.l);
     }
 
+    StartupProfile::Mark("CSysMatrix: ILU levels");
+
     /*--- Coloring for the GPU iterative factorization, see IluFactorColorKernel. Colors are
      * true independent sets of the (domain-only, symmetric) dependency graph, computed the same
      * way SU2 already colors edges/elements for OMP loops, just applied to the ILU pattern
@@ -636,6 +645,7 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
       }
       adjPtr[nPointDomain] = static_cast<su2uint>(adjIdx.size());
       color_ilu = colorSparsePattern(CCompressedSparsePatternUL(adjPtr, adjIdx), 1, true, false);
+      StartupProfile::Mark("CSysMatrix: ILU colouring");
 
       /*--- Report, across ranks, how many colors/levels the GPU ILU ends up scheduled over and how
        * wide those groups are on average. Few, wide colors/levels use the GPU efficiently; many
@@ -802,6 +812,8 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
       }
     }
   }
+
+  StartupProfile::Mark("CSysMatrix: device preconditioner tables");
 
   /*--- Thread parallel initialization. ---*/
 

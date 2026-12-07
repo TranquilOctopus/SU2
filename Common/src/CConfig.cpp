@@ -30,6 +30,7 @@
 #include <limits>
 
 #include "../include/CConfig.hpp"
+#include "../include/toolboxes/CStartupProfile.hpp"
 #include "../include/linear_algebra/CSysVector.hpp"
 #undef ENABLE_MAPS
 
@@ -3725,6 +3726,7 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
    * after the first call. Without ENABLE_CUDA, tools that never touch the device must not require one;
    * CSysVector still binds (without collectives) when it first allocates device storage. ---*/
   if (Enable_Cuda) SelectCudaDeviceForRank(true);
+  StartupProfile::Mark("CUDA device selected (config)");
 #endif
 
   /*--- nvcc cannot compile the CoDiPack types, so the kernels are only built into the primal

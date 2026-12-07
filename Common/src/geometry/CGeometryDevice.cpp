@@ -24,6 +24,7 @@
  */
 
 #include "../../include/geometry/CGeometryDevice.hpp"
+#include "../../include/toolboxes/CStartupProfile.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
@@ -131,6 +132,7 @@ CGeometryDevice::CGeometryDevice(const CGeometry& geometry, const CConfig& confi
   } catch (const std::exception& e) {
     SU2_MPI::Error(std::string("Could not copy the geometry to the GPU: ") + e.what(), CURRENT_FUNCTION);
   }
+  StartupProfile::Mark("GPU geometry snapshot");
 
   if (SU2_MPI::GetRank() == MASTER_NODE) {
     std::cout << "GPU geometry snapshot: " << bytes << " bytes uploaded (" << std::fixed << std::setprecision(2)

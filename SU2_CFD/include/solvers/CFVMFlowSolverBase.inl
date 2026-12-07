@@ -2010,6 +2010,7 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     edgeFluxDevice.reset(new ef_device::CEdgeFluxDevice(geometry->GetnPoint(), geometry->GetnEdge(),
                                                         geometry->edges->GetNodePtr(0), geometry->edges->GetNodePtr(1),
                                                         edgeToLower, colors));
+    StartupProfile::Mark("flow edge kernel setup");
     if (rank == MASTER_NODE) {
       std::cout << "CUDA edge kernel of the flow: " << edgeFluxDevice->NumColors() << " colors"
                 << (edgeFluxDevice->ColoringRebuilt() ? " (rebuilt, the coloring of the host was not usable)." : ".")
@@ -2221,6 +2222,7 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
 
   flowState.reset(new flow_gpu::CFlowStateDevice(geomDevice, setup, physicalBoundary, stateRows, residualRows, walls,
                                                  projected));
+  StartupProfile::Mark("flow state on the device");
   /*--- The explicit schemes have no matrix. ---*/
   if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) Jacobian.SetBoundaryJoin(projected, deleted, added);
 
