@@ -470,7 +470,7 @@ __device__ void ReduceNorms(double (&sSum)[nVar][REDUCE_BLOCK], double (&sMax)[n
 
 /*--- The right hand side -(residual), the zero initial guess, Vol/dt in the diagonal, and the norms (domain points).
  *    The rows of the halo points are zeroed. ---*/
-template <int nDim>
+template <int nDim, bool kTrunc>
 __global__ void PrepareSystemKernel(GeomRef g, size_t nPoint, size_t nPointDomain, const double* deltaTime,
                                     double* diagonal, double* residual, double* increment, double* truncError,
                                     double* partialSum, double* partialMax, unsigned long* partialIdx) {
@@ -511,15 +511,19 @@ __global__ void PrepareSystemKernel(GeomRef g, size_t nPoint, size_t nPointDomai
       for (int v = 0; v < nVar; ++v) d[v * (nVar + 1)] += 1.0;
       for (int v = 0; v < nVar; ++v) r[v] = 0.0;
       /*--- As the CPU: no truncation error of the multigrid where there is no time step. ---*/
-      if (truncError != nullptr) {
+      if constexpr (kTrunc) {
         for (int v = 0; v < nVar; ++v) truncError[i * nVar + v] = 0.0;
       }
     }
 
     for (int v = 0; v < nVar; ++v) {
       /*--- Multigrid contribution to the residual (zero on the finest grid). ---*/
-      const double trunc = (truncError != nullptr) ? truncError[i * nVar + v] : 0.0;
-      const double rhs = -(r[v] + trunc);
+      double rhs;
+      if constexpr (kTrunc) {
+        rhs = -(r[v] + truncError[i * nVar + v]);
+      } else {
+        rhs = -(r[v] + 0.0);
+      }
       r[v] = rhs;
       x[v] = 0.0;
       const double a = fabs(rhs);
@@ -574,7 +578,7 @@ __global__ void UpdateKernel(size_t nPointDomain, double allowableRatio, double*
 /*--- Update of the explicit schemes (CFVMFlowSolverBase::Explicit_Iteration_impl, identity preconditioner, no
  *    truncation error on the finest grid): the new solution is the old one minus alpha * dt / Vol * residual
  *    (CVariable::AddSolution), and the norms of the residual of the domain points. ---*/
-template <int nDim>
+template <int nDim, bool kTrunc>
 __global__ void ExplicitUpdateKernel(GeomRef g, size_t nPointDomain, const double* deltaTime, double alpha,
                                      double* solution, const double* solutionOld, const double* residual,
                                      const double* truncError, double* partialSum, double* partialMax,
@@ -601,7 +605,12 @@ __global__ void ExplicitUpdateKernel(GeomRef g, size_t nPointDomain, const doubl
     double* u = solution + i * nVar;
     for (int v = 0; v < nVar; ++v) {
       /*--- With the truncation error of the multigrid (coarse grids) the residual is the sum of the two. ---*/
-      const double res = (truncError != nullptr) ? r[v] + truncError[i * nVar + v] : r[v];
+      double res;
+      if constexpr (kTrunc) {
+        res = r[v] + truncError[i * nVar + v];
+      } else {
+        res = r[v];
+      }
       u[v] = uo[v] + (-res * delta * alpha);
       const double a = fabs(res);
       sum[v] += a * a;
@@ -1084,15 +1093,18 @@ ResidualNorms CFlowStateDevice::PrepareImplicitSystem(double* diagonal, double* 
                                                       double* truncError) {
   auto& s = *impl;
   const GeomRef g = s.Geom();
+#define SU2_PREPARE_LAUNCH(DIM, TRUNC)                                                                           \
+  PrepareSystemKernel<DIM, TRUNC><<<REDUCE_GRID, REDUCE_BLOCK>>>(g, s.nPoint, s.nPointDomain, s.deltaTime.get(), \
+                                                                 diagonal, residual, increment, truncError,      \
+                                                                 s.partialA.get(), s.partialB.get(),             \
+                                                                 s.partialIdx.get())
+  /*--- The finest grid has its own instance, the same code as without the multigrid. ---*/
   if (s.nDim == 2) {
-    PrepareSystemKernel<2><<<REDUCE_GRID, REDUCE_BLOCK>>>(g, s.nPoint, s.nPointDomain, s.deltaTime.get(), diagonal,
-                                                          residual, increment, truncError, s.partialA.get(),
-                                                          s.partialB.get(), s.partialIdx.get());
+    if (truncError != nullptr) SU2_PREPARE_LAUNCH(2, true); else SU2_PREPARE_LAUNCH(2, false);
   } else {
-    PrepareSystemKernel<3><<<REDUCE_GRID, REDUCE_BLOCK>>>(g, s.nPoint, s.nPointDomain, s.deltaTime.get(), diagonal,
-                                                          residual, increment, truncError, s.partialA.get(),
-                                                          s.partialB.get(), s.partialIdx.get());
+    if (truncError != nullptr) SU2_PREPARE_LAUNCH(3, true); else SU2_PREPARE_LAUNCH(3, false);
   }
+#undef SU2_PREPARE_LAUNCH
   gpuErrChk(cudaGetLastError());
 
   return s.FinishNorms();
@@ -1102,15 +1114,17 @@ ResidualNorms CFlowStateDevice::ExplicitUpdate(double* solution, const double* s
                                                double alpha, const double* truncError) {
   auto& s = *impl;
   const GeomRef g = s.Geom();
+#define SU2_EXPLICIT_LAUNCH(DIM, TRUNC)                                                                         \
+  ExplicitUpdateKernel<DIM, TRUNC><<<REDUCE_GRID, REDUCE_BLOCK>>>(g, s.nPointDomain, s.deltaTime.get(), alpha, \
+                                                                  solution, solutionOld, residual, truncError, \
+                                                                  s.partialA.get(), s.partialB.get(),          \
+                                                                  s.partialIdx.get())
   if (s.nDim == 2) {
-    ExplicitUpdateKernel<2><<<REDUCE_GRID, REDUCE_BLOCK>>>(g, s.nPointDomain, s.deltaTime.get(), alpha, solution,
-                                                           solutionOld, residual, truncError, s.partialA.get(),
-                                                           s.partialB.get(), s.partialIdx.get());
+    if (truncError != nullptr) SU2_EXPLICIT_LAUNCH(2, true); else SU2_EXPLICIT_LAUNCH(2, false);
   } else {
-    ExplicitUpdateKernel<3><<<REDUCE_GRID, REDUCE_BLOCK>>>(g, s.nPointDomain, s.deltaTime.get(), alpha, solution,
-                                                           solutionOld, residual, truncError, s.partialA.get(),
-                                                           s.partialB.get(), s.partialIdx.get());
+    if (truncError != nullptr) SU2_EXPLICIT_LAUNCH(3, true); else SU2_EXPLICIT_LAUNCH(3, false);
   }
+#undef SU2_EXPLICIT_LAUNCH
   gpuErrChk(cudaGetLastError());
   auto norms = s.FinishNorms();
   s.Exchange(solution, s.nVar, s.nVar);
