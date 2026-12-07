@@ -42,6 +42,7 @@
 #include <type_traits>
 
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
+#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 #include "../../include/gradients/greenGaussPoint.hpp"
 #include "../../include/numerics/flow/vorticity_strain.hpp"
 #include "../../include/numerics/turbulent/turb_sa_eddy_viscosity.hpp"
@@ -628,7 +629,9 @@ CTurbSADevice::CTurbSADevice(const CGeometryDevice& geometry, const Setup& setup
                                : MakePrimIdx<CEulerVariable::CIndices<unsigned short>>(setup.nDim);
 
   /*--- Maps and colours, once: the colouring of the flow kernel. ---*/
+  StartupProfile::Mark("SA device: begin");
   auto coloring = ef_device::BuildEdgeColoring(s.nPoint, nEdge, node0, node1, colors);
+  StartupProfile::Mark("SA device: colouring");
   s.rebuilt = coloring.rebuilt;
   s.colorBegin = std::move(coloring.begin);
   s.node0.Upload(node0, nEdge);

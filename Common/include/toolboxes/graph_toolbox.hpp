@@ -544,6 +544,63 @@ T createNaturalColoring(Index_t numInnerIndexes) {
  * \param[out] indexColor - Optional, vector with colors given to the outer indices.
  * \return Coloring in the same type of the input pattern.
  */
+namespace detail {
+/*!
+ * rief First-fit coloring of colorSparsePattern with one 64 bit mask per inner index (bit c: the index is in
+ *        color c) instead of one bit array per color. It visits the groups and the colors in the same order and
+ *        applies the same rules, so it gives the same coloring, in one pass over the pattern instead of one per
+ *        color. Handles up to 64 colors.
+ * 
+eturn False if more than 64 colors are needed (the caller falls back to the general algorithm). On true,
+ *         tooManyColors tells that maxColors was reached, which is the failure of the general algorithm.
+ */
+template <typename Color_t, class Index_t, class T>
+bool colorFirstFit64(const T& pattern, Index_t grpSz, bool includeOuterIdx, Index_t minIdx, Index_t nInner,
+                     size_t maxColors, std::vector<Color_t>& idxColor, std::vector<Index_t>& colorSize,
+                     Color_t& nColor, bool& tooManyColors) {
+  const Index_t nOuter = pattern.getOuterSize();
+  const auto outerPtr = pattern.outerPtr();
+  const auto innerIdx = pattern.innerIdx();
+
+  std::vector<uint64_t> inColor(nInner, 0);
+  colorSize.assign(1, 0);
+  nColor = 1;
+  tooManyColors = false;
+
+  for (Index_t iOuter = 0; iOuter < nOuter; iOuter += grpSz) {
+    const Index_t grpEnd = std::min(iOuter + grpSz, nOuter);
+
+    uint64_t used = 0;
+    if (includeOuterIdx) {
+      for (Index_t k = iOuter; k < grpEnd; ++k) used |= inColor[k];
+    }
+    for (Index_t k = outerPtr[iOuter]; k < outerPtr[grpEnd]; ++k) used |= inColor[innerIdx[k] - minIdx];
+
+    const uint64_t existing = (nColor == 64) ? ~uint64_t(0) : ((uint64_t(1) << nColor) - 1);
+    const uint64_t freeColors = ~used & existing;
+
+    Color_t color;
+    if (freeColors != 0) {
+      color = static_cast<Color_t>(__builtin_ctzll(freeColors));
+    } else {
+      if (nColor == 64) return false;
+      color = nColor++;
+      if (nColor == maxColors) {
+        tooManyColors = true;
+        return true;
+      }
+      colorSize.push_back(0);
+    }
+
+    for (Index_t k = iOuter; k < grpEnd; ++k) idxColor[k] = color;
+    const uint64_t bit = uint64_t(1) << color;
+    for (Index_t k = outerPtr[iOuter]; k < outerPtr[grpEnd]; ++k) inColor[innerIdx[k] - minIdx] |= bit;
+    colorSize[color] += grpEnd - iOuter;
+  }
+  return true;
+}
+}  // namespace detail
+
 template <typename Color_t = unsigned char, size_t MaxColors = 255, size_t MaxMB = 128, class T>
 T colorSparsePattern(const T& pattern, size_t groupSize = 1, bool includeOuterIdx = false, bool balanceColors = false,
                      std::vector<Color_t>* indexColor = nullptr) {
@@ -571,7 +628,22 @@ T colorSparsePattern(const T& pattern, size_t groupSize = 1, bool includeOuterId
   std::vector<Index_t> colorSize(1, 0);
   Color_t nColor = 1;
 
-  {
+  /*--- The common case (first fit, up to 64 colors) takes a single pass, the rest goes through the general
+   * algorithm below, which gives the same result. The outer indices are used as inner ones only if they fit. ---*/
+  bool done = false;
+  if (!balanceColors && (!includeOuterIdx || nOuter <= nInner)) {
+    bool tooMany = false;
+    done = detail::colorFirstFit64<Color_t, Index_t>(pattern, grpSz, includeOuterIdx, minIdx, nInner, MaxColors,
+                                                       idxColor, colorSize, nColor, tooMany);
+    if (done && tooMany) return T();
+    if (!done) {
+      std::fill(idxColor.begin(), idxColor.end(), Color_t(0));
+      colorSize.assign(1, 0);
+      nColor = 1;
+    }
+  }
+
+  if (!done) {
     /*--- For each color keep track of the inner indices that are in it. ---*/
     std::vector<std::vector<bool>> innerInColor;
     innerInColor.emplace_back(nInner, false);
@@ -644,13 +716,13 @@ T colorSparsePattern(const T& pattern, size_t groupSize = 1, bool includeOuterId
   colorPtr(0) = 0;
   su2vector<Index_t> outerIdx(nOuter);
 
-  Index_t k = 0;
+  /*--- Counting sort by color, each color lists its indices in increasing order. ---*/
+  std::vector<Index_t> colorFill(nColor);
   for (Color_t color = 0; color < nColor; ++color) {
     colorPtr(color + 1) = colorPtr(color) + colorSize[color];
-
-    for (Index_t iOuter = 0; iOuter < nOuter; ++iOuter)
-      if (idxColor[iOuter] == color) outerIdx(k++) = iOuter;
+    colorFill[color] = colorPtr(color);
   }
+  for (Index_t iOuter = 0; iOuter < nOuter; ++iOuter) outerIdx(colorFill[idxColor[iOuter]]++) = iOuter;
 
   /*--- Optional return of the direct color information. ---*/
   if (indexColor) *indexColor = std::move(idxColor);

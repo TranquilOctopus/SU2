@@ -27,6 +27,7 @@
 
 #include "../../include/iteration/CFluidIteration.hpp"
 #include "../../include/output/COutput.hpp"
+#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 
 void CFluidIteration::Preprocess(COutput* output, CIntegration**** integration, CGeometry**** geometry,
                                  CSolver***** solver, CNumerics****** numerics, CConfig** config,
@@ -81,6 +82,7 @@ void CFluidIteration::Iterate(COutput* output, CIntegration**** integration, CGe
 
   integration[val_iZone][val_iInst][FLOW_SOL]->MultiGrid_Iteration(geometry, solver, numerics, config, RUNTIME_FLOW_SYS,
                                                                    val_iZone, val_iInst);
+  StartupProfile::Mark("flow integration done");
 
   /*--- CUDA_OFFLOAD= (FLUXES): the other solvers read the flow state of the finest grid on the host, except the
    *    turbulence model with CUDA_OFFLOAD= (..., TURBULENCE), which reads it on the device. ---*/
@@ -97,6 +99,7 @@ void CFluidIteration::Iterate(COutput* output, CIntegration**** integration, CGe
 
   /*--- If the flow integration is not fully coupled, run the various single grid integrations. ---*/
   CommonAuxiliarySolvers(integration, geometry, solver, numerics, config, val_iZone, val_iInst, main_solver, frozen_visc);
+  StartupProfile::Mark("auxiliary solvers done");
 
   /*--- Adapt the CFL number using an exponential progression with under-relaxation approach.
         The Full-MG startup owns the CFL while it ramps, so leave it alone until then. ---*/
@@ -451,22 +454,28 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
   for (Inner_Iter = 0; Inner_Iter < nInner_Iter; Inner_Iter++) {
     config[val_iZone]->SetInnerIter(Inner_Iter);
 
+    StartupProfile::Mark("inner iteration begins");
+
     /*--- Run a single iteration of the solver ---*/
     Iterate(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox, val_iZone,
             INST_0);
+    StartupProfile::Mark("inner iteration: Iterate");
 
     /*--- Postprocessing Step ---*/
     Postprocess(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox, val_iZone, val_iInst);
+    StartupProfile::Mark("inner iteration: Postprocess");
 
     /*--- Monitor the pseudo-time ---*/
     StopCalc = Monitor(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox,
                        val_iZone, INST_0);
+    StartupProfile::Mark("inner iteration: Monitor");
 
     /*--- Output files at intermediate iterations if the problem is single zone ---*/
 
     if (singlezone && steady) {
       Output(output, geometry, solver, config, Inner_Iter, StopCalc, val_iZone, val_iInst);
     }
+    StartupProfile::Mark("inner iteration: Output");
 
     /*--- If the iteration has converged, break the loop ---*/
     if (StopCalc) break;

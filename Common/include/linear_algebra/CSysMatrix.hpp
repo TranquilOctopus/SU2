@@ -377,9 +377,16 @@ class CSysMatrix {
 
   bool useCuda = false; /*!< \brief Whether CUDA is enabled. */
 
-  /*!< \brief Whether mat.d/.l/.u are page-locked (cudaHostRegister, done once in Initialize). These host arrays
-   * are never reallocated, and must be unregistered before they are freed. */
-  bool host_pinned = false;
+  /*!< \brief Whether mat.d is page-locked (cudaHostRegister, done once in Initialize), and mat.l/.u (done at the
+   * first upload of the whole matrix, see PinOffDiagonalHost: with the matrix assembled on the device they are never
+   * uploaded, and registering them is 0.4 s at 1M points). These host arrays are never reallocated, and must be
+   * unregistered before they are freed. */
+  mutable bool host_pinned = false;
+  mutable bool host_pinned_lu = false;
+  mutable bool host_pin_lu_tried = false;
+
+  /*!< \brief Page-locks mat.l and mat.u, once. Only affects the speed of the transfers. */
+  void PinOffDiagonalHost() const;
 
   /*!< \brief Whether the device matrix is complete (assembled by a device kernel and joined with the host part, see
    * JoinHostWithDevice): HtDTransfer then moves nothing, it would overwrite the device matrix with the host one. */

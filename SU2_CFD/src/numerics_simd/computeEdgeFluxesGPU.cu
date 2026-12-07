@@ -41,6 +41,7 @@
 #include <string>
 
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
+#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 #include "../../include/gradients/greenGaussPoint.hpp"
 #include "../../include/numerics_simd/flow/convection/upwind_flux.hpp"
 #include "../../include/numerics_simd/flow/convection/centered_flux.hpp"
@@ -345,8 +346,11 @@ CEdgeFluxDevice::CEdgeFluxDevice(size_t nPoint, size_t nEdge, const unsigned lon
   impl->nPoint = nPoint;
   impl->nEdge = nEdge;
 
+  StartupProfile::Region profRegion("CEdgeFluxDevice construction");
   /*--- The colouring of the host, in the order it has, or ours. ---*/
+  StartupProfile::Mark("edge flux device: begin");
   auto coloring = BuildEdgeColoring(nPoint, nEdge, node0, node1, colors);
+  StartupProfile::Mark("edge flux device: colouring");
   impl->rebuilt = coloring.rebuilt;
   impl->colorBegin = std::move(coloring.begin);
   const auto& concatenated = coloring.edges;

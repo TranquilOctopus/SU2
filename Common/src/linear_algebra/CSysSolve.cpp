@@ -1663,6 +1663,10 @@ unsigned long CSysSolve<ScalarType>::Solve(CSysMatrix<ScalarType>& Jacobian, con
 
     auto mat_vec = CSysMatrixVectorProduct<ScalarType>(Jacobian, geometry, config);
     profUpload.End();
+    if (StartupProfile::Enabled()) {
+      SU2_OMP_MASTER { StartupProfile::Mark("linear solve: uploaded"); }
+      END_SU2_OMP_MASTER
+    }
 
     /*--- Build preconditioner. ---*/
 
@@ -1671,6 +1675,10 @@ unsigned long CSysSolve<ScalarType>::Solve(CSysMatrix<ScalarType>& Jacobian, con
     auto* normal_prec = CPreconditioner<ScalarType>::Create(kindPrec, Jacobian, geometry, config);
     normal_prec->Build();
     profPrec.End();
+    if (StartupProfile::Enabled()) {
+      SU2_OMP_MASTER { StartupProfile::Mark("linear solve: preconditioner built"); }
+      END_SU2_OMP_MASTER
+    }
 
     CPreconditioner<ScalarType>* nested_prec = nullptr;
     if (nested) {
@@ -1731,6 +1739,11 @@ unsigned long CSysSolve<ScalarType>::Solve(CSysMatrix<ScalarType>& Jacobian, con
         SU2_MPI::Error("Unknown type of linear solver.", CURRENT_FUNCTION);
     }
 
+    if (StartupProfile::Enabled()) {
+      SU2_OMP_MASTER { StartupProfile::Mark("linear solve: Krylov iterations done"); }
+      END_SU2_OMP_MASTER
+    }
+
     SU2_OMP_MASTER {
       Residual = residual;
       Iterations = IterLinSol;
@@ -1738,6 +1751,10 @@ unsigned long CSysSolve<ScalarType>::Solve(CSysMatrix<ScalarType>& Jacobian, con
     END_SU2_OMP_MASTER
 
     HandleTemporariesOut(LinSysSol, config->GetCUDA());
+    if (StartupProfile::Enabled()) {
+      SU2_OMP_MASTER { StartupProfile::Mark("linear solve: downloaded"); }
+      END_SU2_OMP_MASTER
+    }
 
     delete normal_prec;
     delete nested_prec;

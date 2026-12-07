@@ -44,9 +44,93 @@
 
 #include <cassert>
 
+#if defined(__linux__) && defined(HAVE_CUDA)
+#define SU2_LARGE_HOST_ARRAYS_MMAP
+#include <sys/mman.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+#endif
+
 #include "CStartupProfile.hpp"
 
 namespace MemoryAllocation {
+
+#ifdef SU2_LARGE_HOST_ARRAYS_MMAP
+/*!
+ * \brief Large host arrays of a GPU build come straight from the operating system, in huge page units.
+ * \note Why: a run starts with many large vectors (the Krylov basis of the linear solvers alone is 40 vectors of
+ *       30 MB at 1M points), and the host copy of each is zero filled on allocation. Faulting the 4 KiB pages
+ *       one by one costs 40 ms per 30 MB on a virtualized host (WSL2), which was 2 s of the start-up. Fresh
+ *       anonymous pages are zero already and are only backed when they are first touched, so a zero filled
+ *       array that is never read on the host (the device keeps the data) costs nothing, and one that is used is
+ *       faulted in 2 MiB pages (advice MADV_HUGEPAGE), several times faster. Values are not affected.
+ *       SU2_GPU_HUGEPAGES=0 gives the plain allocation back.
+ */
+namespace detail {
+inline constexpr size_t hugePage = size_t(2) << 20;
+inline constexpr size_t hugeThreshold = size_t(4) << 20;
+
+inline bool HugePagesEnabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("SU2_GPU_HUGEPAGES");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+struct MappedRegions {
+  std::mutex mutex;
+  std::unordered_map<void*, size_t> regions;
+  std::atomic<size_t> count{0};
+};
+
+/*--- Never destroyed: arrays may be freed by objects that live until the end of the program. ---*/
+inline MappedRegions& GetMappedRegions() {
+  static MappedRegions* mapped = new MappedRegions;
+  return *mapped;
+}
+
+/*! \brief Zeroed memory aligned to a huge page, size must be a multiple of the huge page. Null on failure. */
+inline void* MapZeroed(size_t size) {
+  void* raw = ::mmap(nullptr, size + hugePage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (raw == MAP_FAILED) return nullptr;
+  const auto begin = reinterpret_cast<uintptr_t>(raw);
+  const auto aligned = (begin + hugePage - 1) & ~(uintptr_t(hugePage) - 1);
+  const auto end = begin + size + hugePage;
+  if (aligned > begin) ::munmap(raw, aligned - begin);
+  if (end > aligned + size) ::munmap(reinterpret_cast<void*>(aligned + size), end - (aligned + size));
+  void* ptr = reinterpret_cast<void*>(aligned);
+  (void)::madvise(ptr, size, MADV_HUGEPAGE);
+  auto& mapped = GetMappedRegions();
+  {
+    std::lock_guard<std::mutex> lock(mapped.mutex);
+    mapped.regions.emplace(ptr, size);
+    mapped.count.fetch_add(1, std::memory_order_relaxed);
+  }
+  return ptr;
+}
+
+/*! \brief Releases the region if it was made by MapZeroed. */
+inline bool UnmapIfMapped(void* ptr) noexcept {
+  auto& mapped = GetMappedRegions();
+  if (ptr == nullptr || mapped.count.load(std::memory_order_relaxed) == 0) return false;
+  size_t size = 0;
+  {
+    std::lock_guard<std::mutex> lock(mapped.mutex);
+    const auto it = mapped.regions.find(ptr);
+    if (it == mapped.regions.end()) return false;
+    size = it->second;
+    mapped.regions.erase(it);
+    mapped.count.fetch_sub(1, std::memory_order_relaxed);
+  }
+  ::munmap(ptr, size);
+  return true;
+}
+}  // namespace detail
+#endif
 
 inline constexpr bool is_power_of_two(size_t x) { return x && !(x & (x - 1)); }
 
@@ -65,6 +149,16 @@ inline T* aligned_alloc(size_t alignment, size_t size) noexcept {
 
   if (alignment < alignof(void*)) alignment = alignof(void*);
 
+#ifdef SU2_LARGE_HOST_ARRAYS_MMAP
+  /*--- Large zero filled arrays are mapped, not filled. Other large arrays are aligned to the huge page size and
+   * advised below. ---*/
+  const bool huge = detail::HugePagesEnabled() && size >= detail::hugeThreshold;
+  if (huge && ZeroInit && alignment <= detail::hugePage) {
+    if (void* mapped = detail::MapZeroed(round_up(detail::hugePage, size))) return static_cast<T*>(mapped);
+  }
+  if (huge && alignment < detail::hugePage) alignment = detail::hugePage;
+#endif
+
   size = round_up(alignment, size);
 
   void* ptr = nullptr;
@@ -78,6 +172,9 @@ inline T* aligned_alloc(size_t alignment, size_t size) noexcept {
     ptr = _aligned_malloc(size, alignment);
 #else
     ptr = ::aligned_alloc(alignment, size);
+#endif
+#ifdef SU2_LARGE_HOST_ARRAYS_MMAP
+    if (huge && ptr != nullptr) (void)::madvise(ptr, size, MADV_HUGEPAGE);
 #endif
     if (ZeroInit) memset(ptr, 0, size);
   }
@@ -93,6 +190,9 @@ inline void aligned_free(T* ptr) noexcept {
 #if defined(_WIN32)
   _aligned_free(ptr);
 #else
+#ifdef SU2_LARGE_HOST_ARRAYS_MMAP
+  if (detail::UnmapIfMapped(const_cast<void*>(static_cast<const void*>(ptr)))) return;
+#endif
   free(ptr);
 #endif
 }

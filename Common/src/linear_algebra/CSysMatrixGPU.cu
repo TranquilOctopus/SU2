@@ -2049,6 +2049,7 @@ void CSysMatrix<ScalarType>::HtDTransfer(bool trigger) const {
   if (!trigger) return;
   /*--- A matrix that was assembled on the device (and joined with the host contributions) is complete there. ---*/
   if (device_assembled) return;
+  PinOffDiagonalHost();
   transfer_stats.upDiagonal += sizeof(ScalarType) * nPoint * nVar * nEqn;
   if (quantized_mode) {
     transfer_stats.upOffDiagonal += (sizeof(QuantScaleType) * nVar + sizeof(QuantType) * nVar * nEqn) *

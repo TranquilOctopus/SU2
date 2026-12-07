@@ -33,9 +33,12 @@
 #include "../../include/linear_algebra/GPUComms.cuh"
 #include <algorithm>
 #include <cstdlib>
+#include "../../include/toolboxes/CStartupProfile.hpp"
 #include <iostream>
+#include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -904,17 +907,59 @@ void RunSolve(FgmresGPUState& s, size_t n, double* y) {
 
 }  // namespace FgmresGPU
 
+namespace {
+/*!
+ * \brief Creates the CUDA context of device 0 in a helper thread while the host reads the mesh.
+ * \note The context takes 0.25 s to create (WSL2, RTX 3080 Ti) and nothing needs it before the solvers are built.
+ *       The first CUDA call of the main thread waits for it if it is not ready (the driver serializes the
+ *       creation of the primary context), so this changes when the work is done, not what is done.
+ *       SU2_GPU_CONTEXT_THREAD=0 creates it in the calling thread, as before.
+ */
+struct CudaContextThread {
+  std::thread thread;
+  double ms = 0.0;
+  void Start() {
+    thread = std::thread([this] {
+      const auto t0 = std::chrono::steady_clock::now();
+      /*--- Errors are not handled here: they come back to the main thread at its first CUDA call. ---*/
+      (void)cudaSetDevice(0);
+      (void)cudaFree(nullptr);
+      ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    });
+  }
+  void Join() {
+    if (!thread.joinable()) return;
+    thread.join();
+    if (StartupProfile::Enabled()) {
+      std::cout << "STARTUP_PROF CUDA context created in the helper thread: " << ms << " ms" << std::endl;
+    }
+  }
+  ~CudaContextThread() { Join(); }
+};
+
+CudaContextThread& GetCudaContextThread() {
+  static CudaContextThread contextThread;
+  return contextThread;
+}
+}  // namespace
+
 void SelectCudaDeviceForRank(bool allowCollectives) {
   /*--- The node-local rank is taken from the launcher's environment when available, which needs no
    * communication. Otherwise, if allowed, from a node-local communicator (collective call), else
    * device 0 is used. Each rank takes the matching device modulo the number of visible devices, so
    * CUDA_VISIBLE_DEVICES is respected. Done once, before any CUDA allocation. ---*/
   static bool done = false;
-  if (done) return;
+  if (done) {
+    /*--- The helper thread that creates the context, if there is one, is done before any other CUDA call. ---*/
+    GetCudaContextThread().Join();
+    return;
+  }
   done = true;
 
+  StartupProfile::Mark("SelectCudaDeviceForRank: begin");
   int deviceCount = 0;
   const auto err = cudaGetDeviceCount(&deviceCount);
+  StartupProfile::Mark("SelectCudaDeviceForRank: cudaGetDeviceCount");
   if (err != cudaSuccess || deviceCount == 0) {
     SU2_MPI::Error(std::string("ENABLE_CUDA= YES (or a CUDA build) but no CUDA device is visible to this rank (") +
                        cudaGetErrorString(err) + "). Check CUDA_VISIBLE_DEVICES and the job's GPU allocation.",
@@ -950,7 +995,17 @@ void SelectCudaDeviceForRank(bool allowCollectives) {
   }
 #endif
 
-  gpuErrChk(cudaSetDevice(localRank % deviceCount));
+  StartupProfile::Mark("SelectCudaDeviceForRank: local rank");
+  const char* contextThreadEnv = std::getenv("SU2_GPU_CONTEXT_THREAD");
+  const bool contextThread = allowCollectives && localRank % deviceCount == 0 &&
+                             (contextThreadEnv == nullptr || contextThreadEnv[0] != '0');
+  if (contextThread) {
+    /*--- Device 0 is also what a thread that never selected a device uses. ---*/
+    GetCudaContextThread().Start();
+  } else {
+    gpuErrChk(cudaSetDevice(localRank % deviceCount));
+  }
+  StartupProfile::Mark("SelectCudaDeviceForRank: device selected");
 
   /*--- Summary, needs collectives so it is only done when they are allowed. ---*/
   if (allowCollectives) {

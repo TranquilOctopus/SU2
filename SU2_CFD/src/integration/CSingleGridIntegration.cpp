@@ -29,6 +29,7 @@
 #include "../../include/solvers/CMultigridDevice.hpp"
 #include <vector>
 #include "../../../Common/include/parallelization/omp_structure.hpp"
+#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 
 
 CSingleGridIntegration::CSingleGridIntegration() : CIntegration() { }
@@ -70,6 +71,13 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
   solvers_fine[Solver_Position]->Preprocessing(geometry_fine, solvers_fine, config[iZone],
                                                FinestMesh, 0, RunTime_EqSystem, false);
 
+  if (StartupProfile::Enabled()) {
+    SU2_OMP_MASTER {
+      StartupProfile::Mark(RunTime_EqSystem == RUNTIME_FLOW_SYS ? "flow preprocessing done" : "turb preprocessing done");
+    }
+    END_SU2_OMP_MASTER
+  }
+
   /*--- Set the old solution ---*/
 
   solvers_fine[Solver_Position]->Set_OldSolution();
@@ -79,15 +87,36 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
   solvers_fine[Solver_Position]->SetTime_Step(geometry_fine, solvers_fine, config[iZone],
                                               FinestMesh, config[iZone]->GetTimeIter());
 
+  if (StartupProfile::Enabled()) {
+    SU2_OMP_MASTER {
+      StartupProfile::Mark(RunTime_EqSystem == RUNTIME_FLOW_SYS ? "flow time step done" : "turb time step done");
+    }
+    END_SU2_OMP_MASTER
+  }
+
   /*--- Space integration ---*/
 
   Space_Integration(geometry_fine, solvers_fine,
                     numerics_container[iZone][iInst][FinestMesh][Solver_Position],
                     config[iZone], FinestMesh, NO_RK_ITER, RunTime_EqSystem);
 
+  if (StartupProfile::Enabled()) {
+    SU2_OMP_MASTER {
+      StartupProfile::Mark(RunTime_EqSystem == RUNTIME_FLOW_SYS ? "flow space integration done" : "turb space integration done");
+    }
+    END_SU2_OMP_MASTER
+  }
+
   /*--- Time integration ---*/
 
   Time_Integration(geometry_fine, solvers_fine, config[iZone], NO_RK_ITER, RunTime_EqSystem);
+
+  if (StartupProfile::Enabled()) {
+    SU2_OMP_MASTER {
+      StartupProfile::Mark(RunTime_EqSystem == RUNTIME_FLOW_SYS ? "flow time integration done" : "turb time integration done");
+    }
+    END_SU2_OMP_MASTER
+  }
 
   /*--- Postprocessing ---*/
 

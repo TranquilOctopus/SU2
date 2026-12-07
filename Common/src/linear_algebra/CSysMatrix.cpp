@@ -236,12 +236,26 @@ CSysMatrix<ScalarType>::CSysMatrix() : rank(SU2_MPI::GetRank()), size(SU2_MPI::G
 }
 
 template <class ScalarType>
+void CSysMatrix<ScalarType>::PinOffDiagonalHost() const {
+  if (host_pin_lu_tried || !useCuda || quantized_mode) return;
+  host_pin_lu_tried = true;
+  const auto bytes = sizeof(ScalarType) * nVar * nEqn;
+  const bool okL = GPUMemoryAllocation::pinned_register(mat.l, mat.nnz_l * bytes);
+  const bool okU = GPUMemoryAllocation::pinned_register(mat.u, mat.nnz_u * bytes);
+  host_pinned_lu = okL && okU;
+  if (!host_pinned_lu) {
+    if (okL) GPUMemoryAllocation::pinned_unregister(mat.l);
+    if (okU) GPUMemoryAllocation::pinned_unregister(mat.u);
+  }
+}
+
+template <class ScalarType>
 CSysMatrix<ScalarType>::~CSysMatrix() {
   SU2_ZONE_SCOPED
 
   delete[] omp_partitions;
-  if (host_pinned) {
-    GPUMemoryAllocation::pinned_unregister(mat.d);
+  if (host_pinned) GPUMemoryAllocation::pinned_unregister(mat.d);
+  if (host_pinned_lu) {
     GPUMemoryAllocation::pinned_unregister(mat.l);
     GPUMemoryAllocation::pinned_unregister(mat.u);
   }
@@ -432,20 +446,12 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
     allocAndInit(mat.u, mat.nnz_u * nVar * nEqn);
   }
 
-  /*--- Page-lock the host Jacobian blocks, they are uploaded every linear solve (see HtDTransfer). With
-   * the quantized storage mat.l/.u do not exist and the pinned q_* arrays are used instead. All or nothing,
-   * on failure the arrays simply stay pageable. ---*/
+  /*--- Page-lock the host diagonal blocks, they are uploaded every linear solve (see HtDTransfer and
+   * JoinHostWithDevice). The off-diagonal blocks are page-locked when they are first uploaded, see
+   * PinOffDiagonalHost. With the quantized storage mat.l/.u do not exist and the pinned q_* arrays are used
+   * instead. On failure the array simply stays pageable. ---*/
   if (useCuda && !quantized_mode) {
-    const auto bytes = sizeof(ScalarType) * nVar * nEqn;
-    const bool okD = GPUMemoryAllocation::pinned_register(mat.d, nPoint * bytes);
-    const bool okL = GPUMemoryAllocation::pinned_register(mat.l, mat.nnz_l * bytes);
-    const bool okU = GPUMemoryAllocation::pinned_register(mat.u, mat.nnz_u * bytes);
-    host_pinned = okD && okL && okU;
-    if (!host_pinned) {
-      if (okD) GPUMemoryAllocation::pinned_unregister(mat.d);
-      if (okL) GPUMemoryAllocation::pinned_unregister(mat.l);
-      if (okU) GPUMemoryAllocation::pinned_unregister(mat.u);
-    }
+    host_pinned = GPUMemoryAllocation::pinned_register(mat.d, nPoint * sizeof(ScalarType) * nVar * nEqn);
   }
 
   StartupProfile::Mark("CSysMatrix: host arrays and page-locking");

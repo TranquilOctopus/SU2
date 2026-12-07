@@ -26,6 +26,7 @@
  */
 
 #include "../include/SU2_CFD.hpp"
+#include "../../Common/include/toolboxes/CStartupProfile.hpp"
 #include "../../Common/include/tracy_structure.hpp"
 #include "Eigen/src/Core/products/Parallelizer.h"
 
@@ -68,6 +69,7 @@ int main(int argc, char *argv[]) {
   SU2_MPI::Init(&argc, &argv);
 #endif
   SU2_MPI::Comm MPICommunicator = SU2_MPI::GetComm();
+  StartupProfile::Mark("main: MPI initialized");
 
   /*--- Further initializations are placed in the constructor of CDriverBase, to ensure that they are also seen by the
    python wrapper. */
