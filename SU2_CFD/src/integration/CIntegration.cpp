@@ -27,6 +27,7 @@
 
 #include "../../include/integration/CIntegration.hpp"
 #include "../../../Common/include/parallelization/omp_structure.hpp"
+#include "../../../Common/include/toolboxes/CMGProfile.hpp"
 
 
 CIntegration::CIntegration() {
@@ -42,6 +43,8 @@ void CIntegration::Space_Integration(CGeometry *geometry,
                                      unsigned short iRKStep,
                                      unsigned short RunTime_EqSystem) {
   SU2_ZONE_SCOPED
+
+  mgprof::Scope profResidual(mgprof::RESIDUAL);
 
   unsigned short iMarker, KindBC;
 
@@ -70,6 +73,9 @@ void CIntegration::Space_Integration(CGeometry *geometry,
 
   if (dual_time)
     solver_container[MainSolver]->SetResidual_DualTime(geometry, solver_container, config, iRKStep, iMesh, RunTime_EqSystem);
+
+  profResidual.End();
+  mgprof::Scope profBCs(mgprof::BCS);
 
   /*--- Pick convective and viscous numerics objects for the current thread. ---*/
 

@@ -30,6 +30,7 @@
 
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
+#include "../../../Common/include/toolboxes/CMGProfile.hpp"
 #include "../gradients/computeGradientsGreenGaussGPU.hpp"
 #include "../gradients/computeGradientsLeastSquaresGPU.hpp"
 #include "../limiters/computeLimitersGPU.hpp"

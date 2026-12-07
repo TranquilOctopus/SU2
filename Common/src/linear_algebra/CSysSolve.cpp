@@ -29,6 +29,7 @@
 #include "../../include/linear_algebra/CSysSolve_b.hpp"
 #include "../../include/linear_algebra/CSysFgmresGPU.hpp"
 #include "../../include/parallelization/omp_structure.hpp"
+#include "../../include/toolboxes/CMGProfile.hpp"
 #include "../../include/CConfig.hpp"
 #include "../../include/geometry/CGeometry.hpp"
 #include "../../include/linear_algebra/CSysMatrix.hpp"
@@ -1561,6 +1562,7 @@ unsigned long CSysSolve<ScalarType>::Solve(CSysMatrix<ScalarType>& Jacobian, con
                                            CSysVector<su2double>& LinSysSol, CGeometry* geometry,
                                            const CConfig* config) {
   SU2_ZONE_SCOPED
+  mgprof::Scope profSolve(mgprof::LINSOLVE);
   /*---
    A word about the templated types. It is assumed that the residual and solution vectors are always of su2doubles,
    meaning that they are active in the discrete adjoint. The same assumption is made in SetExternalSolve.
@@ -1654,15 +1656,19 @@ unsigned long CSysSolve<ScalarType>::Solve(CSysMatrix<ScalarType>& Jacobian, con
       SU2_MPI::Error("A linear system that lives on the device needs the GPU linear solver with matrix and vectors of "
                      "the same type.", CURRENT_FUNCTION);
     }
+    mgprof::Scope profUpload(mgprof::LS_UPLOAD);
     HandleTemporariesIn(LinSysRes, LinSysSol, config->GetCUDA());
 
     auto mat_vec = CSysMatrixVectorProduct<ScalarType>(Jacobian, geometry, config);
+    profUpload.End();
 
     /*--- Build preconditioner. ---*/
 
+    mgprof::Scope profPrec(mgprof::LS_PREC);
     const auto kindPrec = static_cast<ENUM_LINEAR_SOLVER_PREC>(KindPrecond);
     auto* normal_prec = CPreconditioner<ScalarType>::Create(kindPrec, Jacobian, geometry, config);
     normal_prec->Build();
+    profPrec.End();
 
     CPreconditioner<ScalarType>* nested_prec = nullptr;
     if (nested) {

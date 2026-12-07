@@ -860,7 +860,10 @@ template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::ImplicitEulerOnDevice(CGeometry* geometry, CConfig* config) {
   SU2_ZONE_SCOPED
 
-  PrepareImplicitOnDevice(geometry, config);
+  {
+    mgprof::Scope profScope(mgprof::IMPL_PREP);
+    PrepareImplicitOnDevice(geometry, config);
+  }
 
   /*--- The right hand side and the initial guess are on the device, and the solution stays there. ---*/
   SU2_OMP_SAFE_GLOBAL_ACCESS(System.SetDeviceResident(true);)
@@ -929,7 +932,10 @@ void CFVMFlowSolverBase<V, R>::ImplicitEuler_Iteration(CGeometry *geometry, CSol
   }
 #endif
 
-  PrepareImplicitIteration(geometry, nullptr, config);
+  {
+    mgprof::Scope profScope(mgprof::IMPL_PREP);
+    PrepareImplicitIteration(geometry, nullptr, config);
+  }
 
   /*--- Solve or smooth the linear system. ---*/
 
