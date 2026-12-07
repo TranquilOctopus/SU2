@@ -26,6 +26,7 @@
  */
 
 #include "../../include/integration/CMultiGridIntegration.hpp"
+#include "../../include/integration/CMultiGridDeviceCheck.hpp"
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 #include "../../../Common/include/toolboxes/printing_toolbox.hpp"
 #include "../../../Common/include/toolboxes/CMGProfile.hpp"
@@ -629,6 +630,10 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
     CSolver* solver_coarse = solver_container_coarse[Solver_Position];
     CNumerics** numerics_coarse = numerics_container[iZone][iInst][iMesh+1][Solver_Position];
 
+    /*--- Debug check of the device transfer kernels, does nothing unless SU2_GPU_CHECK_MG is set. ---*/
+    mgcheck::Checker chk(Solver_Position == FLOW_SOL, solver_fine, solver_coarse, geometry_fine, geometry_coarse,
+                         config, iMesh);
+
     /*--- Temporarily disable implicit integration, for what follows we do not need the Jacobian. ---*/
 
     if (implicit) {
@@ -661,7 +666,9 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
 
     {
       mgprof::Scope profScope(mgprof::T_FORCING, iMesh);
+      chk.Pre(mgcheck::Op::RESIDUAL_TERM);
       SetResidual_Term(geometry_fine, solver_fine);
+      chk.Post(mgcheck::Op::RESIDUAL_TERM);
     }
 
     /*--- Compute $r_(k+1) = F_(k+1)(I^(k+1)_k u_k)$ ---*/
@@ -674,7 +681,9 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
 
     {
       mgprof::Scope profScope(mgprof::T_RESTRICT, iMesh);
+      chk.Pre(mgcheck::Op::RESTRICT);
       SetRestricted_Solution(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
+      chk.Post(mgcheck::Op::RESTRICT);
     }
 
     {
@@ -692,7 +701,9 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
 
     {
       mgprof::Scope profScope(mgprof::T_FORCING, iMesh);
+      chk.Pre(mgcheck::Op::FORCING);
       SetForcing_Term(solver_fine, solver_coarse, geometry_fine, geometry_coarse, config, iMesh+1);
+      chk.Post(mgcheck::Op::FORCING, SU2_TYPE::GetValue(config->GetDamp_Res_Restric()));
     }
 
     /*--- Restore the time integration settings. ---*/
@@ -720,18 +731,24 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
 
     {
       mgprof::Scope profScope(mgprof::T_PROLONG, iMesh);
+      chk.Pre(mgcheck::Op::PROLONG);
       GetProlongated_Correction(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
+      chk.Post(mgcheck::Op::PROLONG);
     }
 
     const auto& mgOpts = config->GetMGOptions();
     {
       mgprof::Scope profScope(mgprof::T_SMOOTH, iMesh);
+      chk.Pre(mgcheck::Op::SMOOTH);
       SmoothProlongated_Correction(RunTime_EqSystem, solver_fine, geometry_fine, mgOpts.MG_CorrecSmooth[iMesh], mgOpts.MG_Smooth_Coeff, config, iMesh);
+      chk.Post(mgcheck::Op::SMOOTH, SU2_TYPE::GetValue(mgOpts.MG_Smooth_Coeff), mgOpts.MG_CorrecSmooth[iMesh]);
     }
 
     {
       mgprof::Scope profScope(mgprof::T_SETCORR, iMesh);
+      chk.Pre(mgcheck::Op::SETCORR);
       SetProlongated_Correction(solver_fine, geometry_fine, config, iMesh);
+      chk.Post(mgcheck::Op::SETCORR, SU2_TYPE::GetValue(config->GetDamp_Correc_Prolong()));
     }
 
     /*--- The correction was added to the solution on the host (CUDA_OFFLOAD= FLUXES). ---*/

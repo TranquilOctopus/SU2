@@ -113,6 +113,7 @@ su2_cfd_src += files(['solvers/CSolverFactory.cpp',
                       'solvers/CNEMONSSolver.cpp',
                       'solvers/CNSSolver.cpp',
                       'solvers/CSolver.cpp',
+                      'solvers/CMultigridDeviceBuild.cpp',
                       'solvers/CTemplateSolver.cpp',
                       'solvers/CSpeciesSolver.cpp',
                       'solvers/CSpeciesFlameletSolver.cpp',
@@ -177,6 +178,7 @@ su2_cfd_src += files(['integration/CIntegration.cpp',
                       'integration/CIntegrationFactory.cpp',
                       'integration/CSingleGridIntegration.cpp',
                       'integration/CMultiGridIntegration.cpp',
+                      'integration/CMultiGridDeviceCheck.cpp',
                       'integration/CNewtonIntegration.cpp',
                       'integration/CStructuralIntegration.cpp',
                       'integration/CFEM_DG_Integration.cpp'])
@@ -217,6 +219,7 @@ if get_option('enable-cuda')
                              'numerics/turbulent/saDeviceCheck.cu',
                              'numerics_simd/computeEdgeFluxesGPU.cu',
                              'solvers/CFlowStateDevice.cu',
+                             'solvers/CMultigridDevice.cu',
                              'solvers/CTurbSADevice.cu'])
   foreach arg : su2_cpp_args
     if arg.startswith('-D') or arg.startswith('-U')
