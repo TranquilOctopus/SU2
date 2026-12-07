@@ -1119,6 +1119,16 @@ void CFlowStateDevice::UploadOldRows(const double* hostSolutionOld, double* solu
   s.Upload(s.oldRows, hostSolutionOld, solutionOld, s.nVar, s.counters.oldRowsUp);
 }
 
+void CFlowStateDevice::DownloadTruncRows(const double* truncError, double* hostTruncError) {
+  auto& s = *impl;
+  s.Download(s.oldRows, truncError, hostTruncError, s.nVar, s.counters.stateRowsDown);
+}
+
+void CFlowStateDevice::UploadTruncRows(const double* hostTruncError, double* truncError) {
+  auto& s = *impl;
+  s.Upload(s.oldRows, hostTruncError, truncError, s.nVar, s.counters.oldRowsUp);
+}
+
 void CFlowStateDevice::UpdateSolution(double* solution, const double* solutionOld, const double* increment) {
   auto& s = *impl;
   if (s.nPointDomain > 0) {

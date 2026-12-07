@@ -2417,6 +2417,8 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
      *    where the symmetry planes and Euler walls modify it. ---*/
     DownloadBoundaryState();
     flowState->DownloadOldRows(d.solutionOld.DeviceRead(), nodes->GetSolution_OldMatrix().data());
+    /*--- The truncation error of the multigrid is projected by the host boundary conditions of the walls. ---*/
+    if (MGLevel != MESH_0) flowState->DownloadTruncRows(flowState->TruncError(), nodes->GetResTruncError(0));
 
     if (implicit) {
       /*--- Residual rows of the boundary points, and the matrix rows that are projected. ---*/
@@ -2454,6 +2456,7 @@ void CFVMFlowSolverBase<V, R>::PrepareImplicitOnDevice(CGeometry* geometry, CCon
     /*--- What the host did at the boundary points: the rows of the residual, the matrix. ---*/
     flowState->UploadResidualRows(&LinSysRes[0], LinSysRes.GetDevicePointer());
     flowState->UploadOldRows(nodes->GetSolution_OldMatrix().data(), d.solutionOld.DeviceData());
+    if (MGLevel != MESH_0) flowState->UploadTruncRows(nodes->GetResTruncError(0), flowState->TruncError());
     Jacobian.JoinBoundaryWithDevice();
     Jacobian.RecordRowDeletes(false);
     flowState->SetWallMomentumOldToZero(d.solutionOld.DeviceData());
@@ -2530,6 +2533,7 @@ void CFVMFlowSolverBase<V, R>::DeviceExplicitIteration(CGeometry* geometry, CCon
      *    boundary conditions modify. ---*/
     flowState->UploadResidualRows(&LinSysRes[0], LinSysRes.GetDevicePointer());
     flowState->UploadOldRows(nodes->GetSolution_OldMatrix().data(), d.solutionOld.DeviceData());
+    if (MGLevel != MESH_0) flowState->UploadTruncRows(nodes->GetResTruncError(0), flowState->TruncError());
     flowState->SetWallMomentumOldToZero(d.solutionOld.DeviceData());
 
     const double alpha = (scheme == RUNGE_KUTTA_EXPLICIT) ? SU2_TYPE::GetValue(config->Get_Alpha_RKStep(iRKStep)) : 1.0;
@@ -2632,6 +2636,7 @@ double* CFVMFlowSolverBase<V, R>::MultigridResidual(bool complete) {
    *    points with the contributions of the boundary conditions: the rows are joined. ---*/
   if (complete && edgeResidualPending) {
     flowState->UploadResidualRows(&LinSysRes[0], LinSysRes.GetDevicePointer());
+    if (MGLevel != MESH_0) flowState->UploadTruncRows(nodes->GetResTruncError(0), flowState->TruncError());
     edgeResidualPending = false;
   }
   return LinSysRes.GetDevicePointer();

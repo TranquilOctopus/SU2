@@ -298,7 +298,8 @@ CEulerSolver::CEulerSolver(CGeometry *geometry, CConfig *config,
   }
   SetBaseClassPointerToNodes();
 
-  if (iMesh == MESH_0) {
+  /*--- The device edge kernel of every level (CUDA_OFFLOAD= FLUXES) has the counters in its view. ---*/
+  if (iMesh == MESH_0 || config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) {
     nodes->NonPhysicalEdgeCounter.resize(geometry->GetnEdge()) = 0;
   }
 

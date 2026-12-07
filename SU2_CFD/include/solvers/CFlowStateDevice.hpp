@@ -268,6 +268,11 @@ class CFlowStateDevice {
   void DownloadOldRows(const double* solutionOld, double* hostSolutionOld);
   void UploadOldRows(const double* hostSolutionOld, double* solutionOld);
 
+  /*! \brief Rows of the truncation error of the multigrid (TruncError()) of the same points, which the symmetry planes
+   *         and Euler walls project on the host (coarse grids). */
+  void DownloadTruncRows(const double* truncError, double* hostTruncError);
+  void UploadTruncRows(const double* hostTruncError, double* truncError);
+
   /*! \brief The old solution is the current one (CVariable::Set_OldSolution), nPoint x nVar values. */
   void SetOldSolution(double* solutionOld, const double* solution);
 
