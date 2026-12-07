@@ -2032,6 +2032,10 @@ void CConfig::SetConfig_Options() {
   addEnumOption("LINEAR_SOLVER_ILU_GPU_TRISOLVE", IluOptions.GPUTrisolve, ILU_GPU_Trisolve_Map, ILU_GPU_TRISOLVE::EXACT);
   /* DESCRIPTION: Number of Jacobi sweeps of each triangular solve of the GPU ILU (LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI) */
   addUnsignedShortOption("LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS", IluOptions.GPUTrisolveSweeps, 3);
+  /* DESCRIPTION: Factorization of the GPU ILU preconditioner, colored sweeps or the exact ILU(0). OPTIONS: see \link ILU_GPU_Factor_Map \endlink */
+  addEnumOption("LINEAR_SOLVER_ILU_GPU_FACTOR", IluOptions.GPUFactor, ILU_GPU_Factor_Map, ILU_GPU_FACTOR::SWEEPS);
+  /* DESCRIPTION: Row ordering of the GPU ILU preconditioner. OPTIONS: see \link ILU_GPU_Order_Map \endlink */
+  addEnumOption("LINEAR_SOLVER_ILU_GPU_ORDER", IluOptions.GPUOrder, ILU_GPU_Order_Map, ILU_GPU_ORDER::NATURAL);
   /* DESCRIPTION: Maximum number of iterations of the linear solver for the implicit formulation */
   addUnsignedLongOption("LINEAR_SOLVER_RESTART_FREQUENCY", Linear_Solver_Restart_Frequency, 10);
   /* DESCRIPTION: Number of vectors used for deflated restarts */
@@ -4267,6 +4271,16 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
   }
   if (IluOptions.GPUTrisolve != ILU_GPU_TRISOLVE::JACOBI && OptionIsSet("LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS")) {
     SU2_MPI::Error("LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS only applies with LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI.",
+                   CURRENT_FUNCTION);
+  }
+
+  if ((IluOptions.GPUFactor != ILU_GPU_FACTOR::SWEEPS || IluOptions.GPUOrder != ILU_GPU_ORDER::NATURAL) &&
+      (!Enable_Cuda || Kind_Linear_Solver_Prec != ILU)) {
+    SU2_MPI::Error("LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT and LINEAR_SOLVER_ILU_GPU_ORDER= RCM are variants of the GPU ILU\n"
+                   "preconditioner: they need ENABLE_CUDA= YES and LINEAR_SOLVER_PREC= ILU.", CURRENT_FUNCTION);
+  }
+  if (IluOptions.GPUFactor == ILU_GPU_FACTOR::EXACT && OptionIsSet("LINEAR_SOLVER_ILU_GPU_SWEEPS")) {
+    SU2_MPI::Error("LINEAR_SOLVER_ILU_GPU_SWEEPS does not apply with LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT.",
                    CURRENT_FUNCTION);
   }
 

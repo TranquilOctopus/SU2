@@ -2770,6 +2770,30 @@ static const MapType<std::string, ILU_GPU_TRISOLVE> ILU_GPU_Trisolve_Map = {
 };
 
 /*!
+ * \brief Factorization of the GPU ILU preconditioner (LINEAR_SOLVER_ILU_GPU_FACTOR).
+ */
+enum class ILU_GPU_FACTOR {
+  SWEEPS, /*!< \brief A fixed number of colored Gauss-Seidel sweeps over all rows (approximate, default). */
+  EXACT,  /*!< \brief One pass over the levels of the dependency graph: the exact ILU of the CPU. */
+};
+static const MapType<std::string, ILU_GPU_FACTOR> ILU_GPU_Factor_Map = {
+  MakePair("SWEEPS", ILU_GPU_FACTOR::SWEEPS)
+  MakePair("EXACT", ILU_GPU_FACTOR::EXACT)
+};
+
+/*!
+ * \brief Row ordering of the GPU ILU preconditioner (LINEAR_SOLVER_ILU_GPU_ORDER).
+ */
+enum class ILU_GPU_ORDER {
+  NATURAL, /*!< \brief The ordering of the mesh points (default). */
+  RCM,     /*!< \brief Reverse Cuthill-McKee ordering of the points (a different ILU). */
+};
+static const MapType<std::string, ILU_GPU_ORDER> ILU_GPU_Order_Map = {
+  MakePair("NATURAL", ILU_GPU_ORDER::NATURAL)
+  MakePair("RCM", ILU_GPU_ORDER::RCM)
+};
+
+/*!
  * \brief Types of analytic definitions for various geometries
  */
 enum ENUM_GEO_ANALYTIC {

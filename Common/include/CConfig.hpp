@@ -665,6 +665,10 @@ private:
     /*!< \brief Triangular solves of the GPU ILU: exact (default) or Jacobi-iterated (GPUTrisolveSweeps sweeps). */
     ILU_GPU_TRISOLVE GPUTrisolve = ILU_GPU_TRISOLVE::EXACT;
     unsigned short GPUTrisolveSweeps = 3;
+    /*!< \brief Factorization of the GPU ILU: colored sweeps (default) or the exact ILU(0) of the CPU. */
+    ILU_GPU_FACTOR GPUFactor = ILU_GPU_FACTOR::SWEEPS;
+    /*!< \brief Row ordering of the GPU ILU: the natural one (default) or reverse Cuthill-McKee. */
+    ILU_GPU_ORDER GPUOrder = ILU_GPU_ORDER::NATURAL;
   } IluOptions;
   su2double SemiSpan;                   /*!< \brief Wing Semi span. */
   su2double MSW_Alpha;                  /*!< \brief Coefficient for blending states in the MSW scheme. */

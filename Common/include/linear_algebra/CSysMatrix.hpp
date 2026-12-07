@@ -292,6 +292,7 @@ template <class ScalarType>
 class CSysMatrix {
  private:
   friend struct CSysMatrixComms;
+  friend struct CSysMatrixILUTestAccess;
 
   const int rank; /*!< \brief MPI Rank. */
   const int size; /*!< \brief MPI Size. */
@@ -429,6 +430,26 @@ class CSysMatrix {
    * from config in Initialize(). The triangular solves have no equivalent sweep count: they are
    * exact, one pass per level (see IluForwardKernel / IluBackwardKernel). */
   unsigned short ilu_gpu_sweeps = 1;
+
+  /*!< \brief GPU ILU options (LINEAR_SOLVER_ILU_GPU_FACTOR and _ORDER). With ilu_exact the factorization is one
+   * pass over the levels (the exact ILU of the CPU) instead of ilu_gpu_sweeps colored sweeps. With ilu_rcm the ILU is
+   * that of the matrix with its domain points in reverse Cuthill-McKee order: ilu_perm[new] = old point, with the
+   * pattern of the factors (ilu.row_ptr_l ... below, own storage) in the new numbering, d_ilu_map_l/u the position
+   * in the original L/U of the value of each factor entry (value << 1 | 1 for U, value << 1 for L, ~0 for none), the
+   * diagonal of the new row i is that of the old row ilu_perm[i]. The apply gathers the vectors into the new order
+   * and scatters the product back. */
+  bool ilu_exact = false;
+  bool ilu_rcm = false;
+  vector<su2uint> ilu_perm;                                                   /*!< \brief New -> old numbering. */
+  vector<su2uint> ilu_pat_ptr_l, ilu_pat_col_l, ilu_pat_ptr_u, ilu_pat_col_u; /*!< \brief Pattern of the factors. */
+  vector<su2uint> ilu_map_l_host, ilu_map_u_host;                            /*!< \brief Host copies of the maps. */
+  su2uint* d_ilu_perm = nullptr;
+  su2uint* d_ilu_map_l = nullptr;
+  su2uint* d_ilu_map_u = nullptr;
+  mutable ScalarType* d_ilu_pvec = nullptr;    /*!< \brief Two work vectors of the ordered apply (input, output). */
+  mutable ScalarType** d_ilu_pslots = nullptr; /*!< \brief {input, output} of the solves in the ordered apply. */
+  /*!< \brief Levels of the natural ordering and of the ordering in use (reporting). */
+  unsigned long ilu_levels_natural = 0, ilu_levels_used = 0;
 
   vector<su2uint> ilu_color_ptr;      /*!< \brief Start of each color in d_ilu_color_idx, size nColors+1. */
   su2uint* d_ilu_color_idx = nullptr; /*!< \brief Row indices, grouped by color. */

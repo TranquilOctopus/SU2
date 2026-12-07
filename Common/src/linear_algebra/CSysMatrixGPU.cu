@@ -96,6 +96,19 @@ struct DeviceLDU {
 };
 
 /*!
+ * \brief Where the values of the factors of a reordered ILU come from (LINEAR_SOLVER_ILU_GPU_ORDER= RCM, see
+ *        CSysMatrix::ilu_rcm). map_l[k] and map_u[k] hold the position in the L and U of the matrix of the value of
+ *        entry k of the factors (position << 1, with bit 0 set for U), kNoSource if the matrix has no such entry; the
+ *        diagonal of row i comes from row perm[i]. Unused (null) with the natural order.
+ */
+struct IluPermMaps {
+  const su2uint* map_l = nullptr;
+  const su2uint* map_u = nullptr;
+  const su2uint* perm = nullptr;
+};
+constexpr su2uint kNoSource = ~su2uint(0);
+
+/*!
  * \brief Start of block (i,j), or nullptr if it is not a nonzero of the pattern.
  */
 template <class ScalarType>
@@ -227,10 +240,10 @@ __global__ void QuantizeDiagonalBlocksKernel(unsigned long nRows, unsigned long 
  *       entry, so that the small matrix products are one dot product per thread). Dynamic
  *       shared memory: 2*nVar*nVar scalars.
  */
-template <class ScalarType>
+template <class ScalarType, bool PERM = false>
 __global__ void IluFactorColorKernel(const su2uint* __restrict__ color_idx, unsigned long color_begin,
                                      unsigned long color_size, unsigned long nRows, unsigned long nVar,
-                                     DeviceLDU<ScalarType> A, DeviceLDU<ScalarType> M) {
+                                     DeviceLDU<ScalarType> A, DeviceLDU<ScalarType> M, IluPermMaps P = IluPermMaps()) {
   if (blockIdx.x >= color_size) return;
 
   const unsigned long iRow = color_idx[color_begin + blockIdx.x];
@@ -244,23 +257,37 @@ __global__ void IluFactorColorKernel(const su2uint* __restrict__ color_idx, unsi
 
   /*--- Reset this row to the raw matrix entries (device version of InitIluRow, but for one
    * row instead of the whole matrix, since here it runs once per row per sweep). ---*/
-  M.d[iRow * blockSize + tid] = A.d[iRow * blockSize + tid];
-  auto scatter = [&](const su2uint* a_row_ptr, const su2uint* a_col_ind, const ScalarType* a_vals,
-                     const su2uint* m_row_ptr, const su2uint* m_col_ind, ScalarType* m_vals) {
-    auto ka = a_row_ptr[iRow];
-    const auto ka_end = a_row_ptr[iRow + 1];
-    for (auto k = m_row_ptr[iRow]; k < m_row_ptr[iRow + 1]; ++k) {
-      const auto jPoint = m_col_ind[k];
-      while (ka < ka_end && a_col_ind[ka] < jPoint) ++ka;
-      if (ka < ka_end && a_col_ind[ka] == jPoint) {
-        m_vals[k * blockSize + tid] = a_vals[ka * blockSize + tid];
-      } else {
-        m_vals[k * blockSize + tid] = ScalarType(0);
+  if constexpr (PERM) {
+    M.d[iRow * blockSize + tid] = A.d[static_cast<unsigned long>(P.perm[iRow]) * blockSize + tid];
+    auto scatterMapped = [&](const su2uint* m_row_ptr, const su2uint* map, ScalarType* m_vals) {
+      for (auto k = m_row_ptr[iRow]; k < m_row_ptr[iRow + 1]; ++k) {
+        const auto code = map[k];
+        m_vals[k * blockSize + tid] =
+            code == kNoSource ? ScalarType(0)
+                              : ((code & 1u) ? A.u : A.l)[static_cast<unsigned long>(code >> 1) * blockSize + tid];
       }
-    }
-  };
-  scatter(A.row_ptr_l, A.col_ind_l, A.l, M.row_ptr_l, M.col_ind_l, M.l);
-  scatter(A.row_ptr_u, A.col_ind_u, A.u, M.row_ptr_u, M.col_ind_u, M.u);
+    };
+    scatterMapped(M.row_ptr_l, P.map_l, M.l);
+    scatterMapped(M.row_ptr_u, P.map_u, M.u);
+  } else {
+    M.d[iRow * blockSize + tid] = A.d[iRow * blockSize + tid];
+    auto scatter = [&](const su2uint* a_row_ptr, const su2uint* a_col_ind, const ScalarType* a_vals,
+                       const su2uint* m_row_ptr, const su2uint* m_col_ind, ScalarType* m_vals) {
+      auto ka = a_row_ptr[iRow];
+      const auto ka_end = a_row_ptr[iRow + 1];
+      for (auto k = m_row_ptr[iRow]; k < m_row_ptr[iRow + 1]; ++k) {
+        const auto jPoint = m_col_ind[k];
+        while (ka < ka_end && a_col_ind[ka] < jPoint) ++ka;
+        if (ka < ka_end && a_col_ind[ka] == jPoint) {
+          m_vals[k * blockSize + tid] = a_vals[ka * blockSize + tid];
+        } else {
+          m_vals[k * blockSize + tid] = ScalarType(0);
+        }
+      }
+    };
+    scatter(A.row_ptr_l, A.col_ind_l, A.l, M.row_ptr_l, M.col_ind_l, M.l);
+    scatter(A.row_ptr_u, A.col_ind_u, A.u, M.row_ptr_u, M.col_ind_u, M.u);
+  }
   __syncthreads();
 
   /*--- For this row (unknown), loop over its lower diagonal entries. ---*/
@@ -517,10 +544,11 @@ struct PackedRowLane {
  *       the inversion buffer) live in registers, a lane holds its own entry and reads the entries
  *       of the other lanes of its row through shuffles.
  */
-template <class ScalarType, int NVAR>
+template <class ScalarType, int NVAR, bool PERM = false>
 __global__ void IluFactorColorPackedKernel(const su2uint* __restrict__ color_idx, unsigned long color_begin,
                                            unsigned long color_size, unsigned long nRows, DeviceLDU<ScalarType> A,
-                                           DeviceLDU<ScalarType> M, unsigned rowsPerWarp) {
+                                           DeviceLDU<ScalarType> M, unsigned rowsPerWarp,
+                                           IluPermMaps P = IluPermMaps()) {
   const PackedRowLane<NVAR> L(rowsPerWarp);
   if (!L.active || L.row >= color_size) return;
 
@@ -530,23 +558,37 @@ __global__ void IluFactorColorPackedKernel(const su2uint* __restrict__ color_idx
   const unsigned iVar = L.entry / NVAR, jVar = L.entry % NVAR;
 
   /*--- Reset this row to the raw matrix entries, see IluFactorColorKernel. ---*/
-  M.d[iRow * blockSize + tid] = A.d[iRow * blockSize + tid];
-  auto scatter = [&](const su2uint* a_row_ptr, const su2uint* a_col_ind, const ScalarType* a_vals,
-                     const su2uint* m_row_ptr, const su2uint* m_col_ind, ScalarType* m_vals) {
-    auto ka = __ldg(a_row_ptr + iRow);
-    const auto ka_end = __ldg(a_row_ptr + iRow + 1);
-    for (auto k = __ldg(m_row_ptr + iRow); k < __ldg(m_row_ptr + iRow + 1); ++k) {
-      const auto jPoint = __ldg(m_col_ind + k);
-      while (ka < ka_end && __ldg(a_col_ind + ka) < jPoint) ++ka;
-      if (ka < ka_end && __ldg(a_col_ind + ka) == jPoint) {
-        m_vals[k * blockSize + tid] = __ldg(a_vals + ka * blockSize + tid);
-      } else {
-        m_vals[k * blockSize + tid] = ScalarType(0);
+  if constexpr (PERM) {
+    M.d[iRow * blockSize + tid] = A.d[static_cast<unsigned long>(__ldg(P.perm + iRow)) * blockSize + tid];
+    auto scatterMapped = [&](const su2uint* m_row_ptr, const su2uint* map, ScalarType* m_vals) {
+      for (auto k = __ldg(m_row_ptr + iRow); k < __ldg(m_row_ptr + iRow + 1); ++k) {
+        const auto code = __ldg(map + k);
+        m_vals[k * blockSize + tid] =
+            code == kNoSource ? ScalarType(0)
+                              : ((code & 1u) ? A.u : A.l)[static_cast<unsigned long>(code >> 1) * blockSize + tid];
       }
-    }
-  };
-  scatter(A.row_ptr_l, A.col_ind_l, A.l, M.row_ptr_l, M.col_ind_l, M.l);
-  scatter(A.row_ptr_u, A.col_ind_u, A.u, M.row_ptr_u, M.col_ind_u, M.u);
+    };
+    scatterMapped(M.row_ptr_l, P.map_l, M.l);
+    scatterMapped(M.row_ptr_u, P.map_u, M.u);
+  } else {
+    M.d[iRow * blockSize + tid] = A.d[iRow * blockSize + tid];
+    auto scatter = [&](const su2uint* a_row_ptr, const su2uint* a_col_ind, const ScalarType* a_vals,
+                       const su2uint* m_row_ptr, const su2uint* m_col_ind, ScalarType* m_vals) {
+      auto ka = __ldg(a_row_ptr + iRow);
+      const auto ka_end = __ldg(a_row_ptr + iRow + 1);
+      for (auto k = __ldg(m_row_ptr + iRow); k < __ldg(m_row_ptr + iRow + 1); ++k) {
+        const auto jPoint = __ldg(m_col_ind + k);
+        while (ka < ka_end && __ldg(a_col_ind + ka) < jPoint) ++ka;
+        if (ka < ka_end && __ldg(a_col_ind + ka) == jPoint) {
+          m_vals[k * blockSize + tid] = __ldg(a_vals + ka * blockSize + tid);
+        } else {
+          m_vals[k * blockSize + tid] = ScalarType(0);
+        }
+      }
+    };
+    scatter(A.row_ptr_l, A.col_ind_l, A.l, M.row_ptr_l, M.col_ind_l, M.l);
+    scatter(A.row_ptr_u, A.col_ind_u, A.u, M.row_ptr_u, M.col_ind_u, M.u);
+  }
 
   /*--- For this row (unknown), loop over its lower diagonal entries. ---*/
   for (auto kl = __ldg(M.row_ptr_l + iRow); kl < __ldg(M.row_ptr_l + iRow + 1); ++kl) {
@@ -603,6 +645,37 @@ __global__ void IluFactorColorPackedKernel(const su2uint* __restrict__ color_idx
     }
   }
   M.d[iRow * blockSize + tid] = inv;
+}
+
+/*!
+ * \brief Reordered ILU apply, gather: out[i] = in[perm[i]] for the n rows (nVar values each), the input is the vector
+ *        behind the device-side slot (slots[0] = the vector of the apply).
+ */
+template <class ScalarType>
+__global__ void IluGatherKernel(unsigned long n, unsigned nVar, const su2uint* __restrict__ perm,
+                                ScalarType* const* slots, ScalarType* __restrict__ out) {
+  const ScalarType* __restrict__ in = slots[0];
+  const unsigned long m = n * nVar;
+  for (unsigned long e = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; e < m;
+       e += static_cast<unsigned long>(gridDim.x) * blockDim.x) {
+    const unsigned long i = e / nVar, v = e % nVar;
+    out[e] = in[static_cast<unsigned long>(perm[i]) * nVar + v];
+  }
+}
+
+/*!
+ * \brief Reordered ILU apply, scatter: out[perm[i]] = in[i], the output is the vector behind the slot (slots[1]).
+ */
+template <class ScalarType>
+__global__ void IluScatterKernel(unsigned long n, unsigned nVar, const su2uint* __restrict__ perm,
+                                 const ScalarType* __restrict__ in, ScalarType* const* slots) {
+  ScalarType* __restrict__ out = slots[1];
+  const unsigned long m = n * nVar;
+  for (unsigned long e = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; e < m;
+       e += static_cast<unsigned long>(gridDim.x) * blockDim.x) {
+    const unsigned long i = e / nVar, v = e % nVar;
+    out[static_cast<unsigned long>(perm[i]) * nVar + v] = in[e];
+  }
 }
 
 /*! \brief rec[pos] = {row, first, end, 0} of the row at position pos of the level table, with the range in
@@ -1461,22 +1534,55 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
    * group of nVar*nVar lanes per row, several rows per block) where nVar allows it, otherwise or with
    * SU2_GPU_ILU_LEGACY=1 the old one-block-per-row kernel. Both do the same arithmetic. ---*/
   const bool legacy = IluLegacyKernels();
+  const IluPermMaps maps{d_ilu_map_l, d_ilu_map_u, d_ilu_perm};
   auto launchFactor = [&](const su2uint* idx, unsigned long begin, unsigned long size) {
     if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
           constexpr int N = decltype(nv)::value;
           const unsigned rowsPerWarp = PackedRowsPerWarp(size, 32 / (N * N), 4);
           const unsigned wpb = PackedWarpsPerBlock(size, rowsPerWarp);
           const unsigned long warps = (size + rowsPerWarp - 1) / rowsPerWarp;
-          IluFactorColorPackedKernel<ScalarType, N>
-              <<<static_cast<unsigned>((warps + wpb - 1) / wpb), 32 * wpb, 0, aux_stream>>>(idx, begin, size,
-                                                                                            nPointDomain, A, M,
-                                                                                            rowsPerWarp);
+          const unsigned blocks = static_cast<unsigned>((warps + wpb - 1) / wpb);
+          if (ilu_rcm) {
+            IluFactorColorPackedKernel<ScalarType, N, true>
+                <<<blocks, 32 * wpb, 0, aux_stream>>>(idx, begin, size, nPointDomain, A, M, rowsPerWarp, maps);
+          } else {
+            IluFactorColorPackedKernel<ScalarType, N, false>
+                <<<blocks, 32 * wpb, 0, aux_stream>>>(idx, begin, size, nPointDomain, A, M, rowsPerWarp, maps);
+          }
         })) {
       return;
     }
-    IluFactorColorKernel<ScalarType>
-        <<<size, blockSize, shared, aux_stream>>>(idx, begin, size, nPointDomain, nVar, A, M);
+    if (ilu_rcm) {
+      IluFactorColorKernel<ScalarType, true>
+          <<<size, blockSize, shared, aux_stream>>>(idx, begin, size, nPointDomain, nVar, A, M, maps);
+    } else {
+      IluFactorColorKernel<ScalarType, false>
+          <<<size, blockSize, shared, aux_stream>>>(idx, begin, size, nPointDomain, nVar, A, M, maps);
+    }
   };
+
+  /*--- LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT: one pass over the levels of the dependency graph, in a graph that is
+   * captured once. A row is factorized after the rows it depends on, exactly as the CPU does, so the result does not
+   * depend on the previous factors. ---*/
+  if (ilu_exact && ilu_can_refine) {
+    if (ilu_build_graph_exec == nullptr) {
+      cudaGraph_t graph;
+      gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
+      for (auto level = 0ul; level + 1 < precond_level_ptr.size(); ++level) {
+        const auto begin = precond_level_ptr[level];
+        const auto size = precond_level_ptr[level + 1] - begin;
+        if (size == 0) continue;
+        launchFactor(d_precond_level_idx, begin, size);
+      }
+      gpuErrChk(cudaStreamEndCapture(aux_stream, &graph));
+      gpuErrChk(cudaGraphInstantiate(&ilu_build_graph_exec, graph, nullptr, nullptr, 0));
+      gpuErrChk(cudaGraphDestroy(graph));
+    }
+    gpuErrChk(cudaGraphLaunch(ilu_build_graph_exec, aux_stream));
+    gpuErrChk(cudaStreamSynchronize(aux_stream));
+    gpuErrChk(cudaGetLastError());
+    return;
+  }
 
   /*--- Once the matrix is transposed the factors cannot be refined, see ilu_can_refine, so
    * launch by levels instead of colors to eliminate the dependence on previous factors. ---*/
@@ -1555,6 +1661,18 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
   if (aux_stream == nullptr) gpuErrChk(cudaStreamCreate(&aux_stream));
   AllocatePointerSlots(d_precond_ptrs, h_precond_ptrs, 3);
 
+  /*--- With the reordered ILU the solves work on two vectors of their own (in the new order), behind a fixed slot. ---*/
+  ScalarType** solveSlots = d_precond_ptrs;
+  if (ilu_rcm) {
+    if (d_ilu_pvec == nullptr) {
+      d_ilu_pvec = GPUMemoryAllocation::gpu_alloc<ScalarType>(2 * nPointDomain * nVar * sizeof(ScalarType));
+      gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d_ilu_pslots), 2 * sizeof(ScalarType*)));
+      ScalarType* ptrs[2] = {d_ilu_pvec, d_ilu_pvec + nPointDomain * nVar};
+      gpuErrChk(cudaMemcpy(d_ilu_pslots, ptrs, sizeof(ptrs), cudaMemcpyHostToDevice));
+    }
+    solveSlots = d_ilu_pslots;
+  }
+
   /*--- Same idea as BuildILUPreconditionerGPU: the launch sequence only depends on the (fixed)
    * level structure, plus the vec/prod device pointers. Unlike the build graph those pointers do
    * change: flexible FGMRES applies the preconditioner as precond(V[i], Z[i]), so they walk the
@@ -1602,6 +1720,12 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
     cudaGraph_t graph;
     gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
 
+    const unsigned permBlocks = static_cast<unsigned>(std::min<unsigned long>((nPointDomain * nVar + 255) / 256, 65535ul));
+    if (ilu_rcm) {
+      IluGatherKernel<ScalarType><<<permBlocks, 256, 0, aux_stream>>>(nPointDomain, static_cast<unsigned>(nVar),
+                                                                      d_ilu_perm, d_precond_ptrs, d_ilu_pvec);
+    }
+
     /*--- Triangular solves, (L+I).prod = vec then U.prod = prod. The packed kernels do the same
      * arithmetic as the old ones (IluForwardKernel / IluBackwardKernel), which are used for nVar > 5 and
      * with SU2_GPU_ILU_LEGACY=1. Of the packed ones the default is the sync-free pair (one launch per
@@ -1610,19 +1734,19 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
     const bool packed = !legacy && DispatchPackedNVar(nVar, [&](auto nv) {
       constexpr int N = decltype(nv)::value;
       if (jacobi) {
-        LaunchIluJacobi<ScalarType, N>(aux_stream, M, d_precond_ptrs, d_ilu_tmp, d_ilu_tmp + nPointDomain * nVar,
+        LaunchIluJacobi<ScalarType, N>(aux_stream, M, solveSlots, d_ilu_tmp, d_ilu_tmp + nPointDomain * nVar,
                                        nPointDomain, jacobiSweeps);
       } else if (syncFree) {
         LaunchIluSyncFree<ScalarType, N>(aux_stream, reinterpret_cast<const uint4*>(d_precond_rec_l),
                                          reinterpret_cast<const uint4*>(d_precond_rec_u),
                                          reinterpret_cast<const uint2*>(d_ilu_chunks),
                                          static_cast<unsigned>(ilu_n_chunks), static_cast<unsigned>(nLevels), M,
-                                         d_precond_ptrs, nPointDomain,
+                                         solveSlots, nPointDomain,
                                          d_ilu_tmp, d_ilu_tickets);
       } else {
         LaunchIluLevelsPacked<ScalarType, N>(aux_stream, precond_level_ptr,
                                              reinterpret_cast<const uint4*>(d_precond_rec_l),
-                                             reinterpret_cast<const uint4*>(d_precond_rec_u), M, d_precond_ptrs,
+                                             reinterpret_cast<const uint4*>(d_precond_rec_u), M, solveSlots,
                                              nPointDomain);
       }
     });
@@ -1633,7 +1757,7 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
         const auto size = precond_level_ptr[level + 1] - begin;
         if (size == 0) continue;
         IluForwardKernel<ScalarType>
-            <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, d_precond_ptrs);
+            <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, solveSlots);
       }
       for (auto level = nLevels; level > 0;) {
         --level;
@@ -1641,8 +1765,13 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
         const auto size = precond_level_ptr[level + 1] - begin;
         if (size == 0) continue;
         IluBackwardKernel<ScalarType><<<size, threads, sharedBackward, aux_stream>>>(
-            d_precond_level_idx, begin, size, nPointDomain, nVar, M, d_precond_ptrs + 1);
+            d_precond_level_idx, begin, size, nPointDomain, nVar, M, solveSlots + 1);
       }
+    }
+
+    if (ilu_rcm) {
+      IluScatterKernel<ScalarType><<<permBlocks, 256, 0, aux_stream>>>(
+          nPointDomain, static_cast<unsigned>(nVar), d_ilu_perm, d_ilu_pvec + nPointDomain * nVar, d_precond_ptrs);
     }
 
     gpuErrChk(cudaStreamEndCapture(aux_stream, &graph));

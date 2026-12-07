@@ -1502,4 +1502,346 @@ TEST_CASE("FGMRES with the device control is bitwise identical to the host contr
   }
 }
 
+/*--- Exact factorization and reordering of the GPU ILU (LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT, _ORDER= RCM). ---*/
+
+/*!
+ * @brief Access to the factors of the ILU, on the host (CPU build) and on the device, and to the ordering of the
+ * reordered ILU. The class is a friend of CSysMatrix.
+ */
+struct CSysMatrixILUTestAccess {
+  struct Factors {
+    std::vector<double> d, l, u;
+    std::vector<su2uint> ptrL, colL, ptrU, colU, perm;
+    unsigned long nLevels = 0;
+  };
+
+  template <class M>
+  static Factors Host(const M& m, unsigned long nVar, unsigned long n) {
+    Factors f;
+    const auto bs = nVar * nVar;
+    f.d.assign(m.ilu.d, m.ilu.d + n * bs);
+    f.l.assign(m.ilu.l, m.ilu.l + m.ilu.nnz_l * bs);
+    f.u.assign(m.ilu.u, m.ilu.u + m.ilu.nnz_u * bs);
+    f.ptrL.assign(m.ilu.row_ptr_l, m.ilu.row_ptr_l + n + 1);
+    f.colL.assign(m.ilu.col_ind_l, m.ilu.col_ind_l + m.ilu.nnz_l);
+    f.ptrU.assign(m.ilu.row_ptr_u, m.ilu.row_ptr_u + n + 1);
+    f.colU.assign(m.ilu.col_ind_u, m.ilu.col_ind_u + m.ilu.nnz_u);
+    return f;
+  }
+
+  template <class M>
+  static Factors Device(const M& m, unsigned long nVar, unsigned long n) {
+    Factors f = Host(m, nVar, n);
+    const auto bs = nVar * nVar;
+    auto get = [](std::vector<double>& v, const double* p) {
+      REQUIRE(cudaMemcpy(v.data(), p, v.size() * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
+    };
+    get(f.d, m.gpu_ilu.d);
+    get(f.l, m.gpu_ilu.l);
+    get(f.u, m.gpu_ilu.u);
+    (void)bs;
+    f.perm = m.ilu_perm;
+    f.nLevels = m.precond_level_ptr.size() - 1;
+    return f;
+  }
+
+  /*! \brief The matrix itself (host copy): diagonal, lower and upper blocks with their pattern. */
+  template <class M>
+  static Factors Matrix(const M& m, unsigned long nVar, unsigned long n) {
+    Factors f;
+    const auto bs = nVar * nVar;
+    f.d.assign(m.mat.d, m.mat.d + n * bs);
+    f.l.assign(m.mat.l, m.mat.l + m.mat.nnz_l * bs);
+    f.u.assign(m.mat.u, m.mat.u + m.mat.nnz_u * bs);
+    f.ptrL.assign(m.mat.row_ptr_l, m.mat.row_ptr_l + n + 1);
+    f.colL.assign(m.mat.col_ind_l, m.mat.col_ind_l + m.mat.nnz_l);
+    f.ptrU.assign(m.mat.row_ptr_u, m.mat.row_ptr_u + n + 1);
+    f.colU.assign(m.mat.col_ind_u, m.mat.col_ind_u + m.mat.nnz_u);
+    return f;
+  }
+};
+
+namespace {
+
+/*! @brief Same pattern in the (domain) rows. */
+bool SamePattern(const CSysMatrixILUTestAccess::Factors& a, const CSysMatrixILUTestAccess::Factors& b) {
+  return a.ptrL == b.ptrL && a.colL == b.colL && a.ptrU == b.ptrU && a.colU == b.colU;
+}
+
+/*! @brief Number of values that differ in any bit, and the worst relative difference (absolute below 1). */
+struct FactorDiff {
+  unsigned long nBits = 0, n = 0;
+  double worstRel = 0.0;
+};
+FactorDiff CompareFactors(const CSysMatrixILUTestAccess::Factors& a, const CSysMatrixILUTestAccess::Factors& b) {
+  FactorDiff r;
+  for (const auto& pair : {std::make_pair(&a.d, &b.d), std::make_pair(&a.l, &b.l), std::make_pair(&a.u, &b.u)}) {
+    REQUIRE(pair.first->size() == pair.second->size());
+    for (size_t i = 0; i < pair.first->size(); ++i) {
+      const double x = (*pair.first)[i], y = (*pair.second)[i];
+      ++r.n;
+      if (std::memcmp(&x, &y, sizeof(double)) != 0) ++r.nBits;
+      r.worstRel = std::max(r.worstRel, std::fabs(x - y) / std::max(1.0, std::fabs(x)));
+    }
+  }
+  return r;
+}
+
+/*! @brief ILU(0) of the matrix A with its points in the order perm (perm[new] = old, identity if empty), in plain
+ * double arithmetic, with the pattern of the factors of the reordered ILU (A is given in its own pattern). The
+ * algorithm is the row oriented one of CSysMatrix::BuildILUPreconditioner. */
+CSysMatrixILUTestAccess::Factors ReferenceIlu(const CSysMatrixILUTestAccess::Factors& A,
+                                              const CSysMatrixILUTestAccess::Factors& pat, unsigned long nVar,
+                                              unsigned long n, const std::vector<su2uint>& perm) {
+  using Blk = std::vector<double>;
+  const auto bs = nVar * nVar;
+  auto old = [&](unsigned long i) { return perm.empty() ? i : static_cast<unsigned long>(perm[i]); };
+  std::vector<su2uint> iperm(n);
+  for (unsigned long i = 0; i < n; ++i) iperm[old(i)] = static_cast<su2uint>(i);
+
+  /*--- Block (i,j) of A in the old numbering, zero if it is not in the pattern. ---*/
+  auto blockA = [&](unsigned long i, unsigned long j) {
+    Blk b(bs, 0.0);
+    if (i == j) {
+      std::copy(A.d.begin() + i * bs, A.d.begin() + (i + 1) * bs, b.begin());
+      return b;
+    }
+    const bool lower = j < i;
+    const auto& ptr = lower ? A.ptrL : A.ptrU;
+    const auto& col = lower ? A.colL : A.colU;
+    const auto& val = lower ? A.l : A.u;
+    for (auto k = ptr[i]; k < ptr[i + 1]; ++k) {
+      if (col[k] == j) std::copy(val.begin() + k * bs, val.begin() + (k + 1) * bs, b.begin());
+    }
+    return b;
+  };
+  auto mul = [&](const Blk& a, const Blk& b) {
+    Blk c(bs, 0.0);
+    for (unsigned long i = 0; i < nVar; ++i)
+      for (unsigned long k = 0; k < nVar; ++k)
+        for (unsigned long j = 0; j < nVar; ++j) c[i * nVar + j] += a[i * nVar + k] * b[k * nVar + j];
+    return c;
+  };
+  auto inverse = [&](Blk a) {
+    Blk inv(bs, 0.0);
+    for (unsigned long i = 0; i < nVar; ++i) inv[i * nVar + i] = 1.0;
+    for (unsigned long k = 0; k < nVar; ++k) {
+      const double p = a[k * nVar + k];
+      for (unsigned long j = 0; j < nVar; ++j) {
+        a[k * nVar + j] /= p;
+        inv[k * nVar + j] /= p;
+      }
+      for (unsigned long i = 0; i < nVar; ++i) {
+        if (i == k) continue;
+        const double f = a[i * nVar + k];
+        for (unsigned long j = 0; j < nVar; ++j) {
+          a[i * nVar + j] -= f * a[k * nVar + j];
+          inv[i * nVar + j] -= f * inv[k * nVar + j];
+        }
+      }
+    }
+    return inv;
+  };
+
+  CSysMatrixILUTestAccess::Factors F = pat;
+  F.d.assign(n * bs, 0.0);
+  F.l.assign(pat.colL.size() * bs, 0.0);
+  F.u.assign(pat.colU.size() * bs, 0.0);
+  auto at = [&](std::vector<double>& v, unsigned long k) { return v.begin() + k * bs; };
+  for (unsigned long i = 0; i < n; ++i) {
+    const auto diag = blockA(old(i), old(i));
+    std::copy(diag.begin(), diag.end(), at(F.d, i));
+    for (auto k = pat.ptrL[i]; k < pat.ptrL[i + 1]; ++k) {
+      const auto b = blockA(old(i), old(pat.colL[k]));
+      std::copy(b.begin(), b.end(), at(F.l, k));
+    }
+    for (auto k = pat.ptrU[i]; k < pat.ptrU[i + 1]; ++k) {
+      const auto b = blockA(old(i), pat.colU[k] < n ? old(pat.colU[k]) : pat.colU[k]);
+      std::copy(b.begin(), b.end(), at(F.u, k));
+    }
+  }
+  for (unsigned long i = 0; i < n; ++i) {
+    for (auto kl = pat.ptrL[i]; kl < pat.ptrL[i + 1]; ++kl) {
+      const auto j = pat.colL[kl];
+      const Blk Lij = mul(Blk(at(F.l, kl), at(F.l, kl) + bs), Blk(at(F.d, j), at(F.d, j) + bs));
+      for (auto ku = pat.ptrU[j]; ku < pat.ptrU[j + 1]; ++ku) {
+        const auto k = pat.colU[ku];
+        if (k >= n) break;
+        const Blk prod = mul(Lij, Blk(at(F.u, ku), at(F.u, ku) + bs));
+        double* target = nullptr;
+        if (k == i) {
+          target = &*at(F.d, i);
+        } else if (k < i) {
+          for (auto q = pat.ptrL[i]; q < pat.ptrL[i + 1]; ++q)
+            if (pat.colL[q] == k) target = &*at(F.l, q);
+        } else {
+          for (auto q = pat.ptrU[i]; q < pat.ptrU[i + 1]; ++q)
+            if (pat.colU[q] == k) target = &*at(F.u, q);
+        }
+        if (target == nullptr) continue;
+        for (unsigned long e = 0; e < bs; ++e) target[e] -= prod[e];
+      }
+      std::copy(Lij.begin(), Lij.end(), at(F.l, kl));
+    }
+    const auto inv = inverse(Blk(at(F.d, i), at(F.d, i) + bs));
+    std::copy(inv.begin(), inv.end(), at(F.d, i));
+  }
+  return F;
+}
+
+/*! @brief The ILU apply of the factors F (in their numbering, perm[new] = old or empty): y = U^-1 L^-1 x. */
+std::vector<double> ReferenceApply(const CSysMatrixILUTestAccess::Factors& F, unsigned long nVar, unsigned long n,
+                                   const std::vector<su2uint>& perm, const std::vector<double>& x) {
+  const auto bs = nVar * nVar;
+  auto old = [&](unsigned long i) { return perm.empty() ? i : static_cast<unsigned long>(perm[i]); };
+  std::vector<double> t(n * nVar), z(n * nVar), y(n * nVar, 0.0);
+  for (unsigned long i = 0; i < n; ++i) {
+    for (unsigned long a = 0; a < nVar; ++a) {
+      double s = x[old(i) * nVar + a];
+      for (auto k = F.ptrL[i]; k < F.ptrL[i + 1]; ++k)
+        for (unsigned long b = 0; b < nVar; ++b) s -= F.l[k * bs + a * nVar + b] * t[F.colL[k] * nVar + b];
+      t[i * nVar + a] = s;
+    }
+  }
+  for (unsigned long i = n; i-- > 0;) {
+    std::vector<double> aux(nVar);
+    for (unsigned long a = 0; a < nVar; ++a) {
+      double s = t[i * nVar + a];
+      for (auto k = F.ptrU[i]; k < F.ptrU[i + 1]; ++k) {
+        if (F.colU[k] >= n) break;
+        for (unsigned long b = 0; b < nVar; ++b) s -= F.u[k * bs + a * nVar + b] * z[F.colU[k] * nVar + b];
+      }
+      aux[a] = s;
+    }
+    for (unsigned long a = 0; a < nVar; ++a) {
+      double s = 0.0;
+      for (unsigned long b = 0; b < nVar; ++b) s += F.d[i * bs + a * nVar + b] * aux[b];
+      z[i * nVar + a] = s;
+    }
+  }
+  for (unsigned long i = 0; i < n; ++i)
+    for (unsigned long a = 0; a < nVar; ++a) y[old(i) * nVar + a] = z[i * nVar + a];
+  return y;
+}
+
+}  // namespace
+
+TEST_CASE("Exact GPU ILU factorization equals the CPU ILU(0)", "[LinearAlgebra][CUDA]") {
+  if constexpr (std::is_same<TestScalar, double>::value) {
+    for (const unsigned short nVar : {1, 2, 3, 4, 5}) {
+      INFO("nVar " << nVar);
+      Mesh mesh;
+      CGeometry* geo = mesh.geo();
+      auto cpuConfig = MakeConfig({"ENABLE_CUDA= NO", "LINEAR_SOLVER_PREC= ILU"});
+      auto gpuConfig = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT"});
+      auto matCpu = MakeMatrix(geo, cpuConfig.get(), nVar);
+      auto matGpu = MakeMatrix(geo, gpuConfig.get(), nVar);
+      const unsigned long n = geo->GetnPointDomain();
+      const auto kind = static_cast<ENUM_LINEAR_SOLVER_PREC>(cpuConfig->GetKind_Linear_Solver_Prec());
+      auto precCpu = std::unique_ptr<CPreconditioner<TestScalar>>(
+          CPreconditioner<TestScalar>::Create(kind, *matCpu, geo, cpuConfig.get()));
+      auto precGpu = std::unique_ptr<CPreconditioner<TestScalar>>(
+          CPreconditioner<TestScalar>::Create(kind, *matGpu, geo, gpuConfig.get()));
+
+      /*--- Two builds with different matrices: the exact factorization does not depend on the previous one. ---*/
+      for (unsigned pass = 0; pass < 2; ++pass) {
+        FillDiagonallyDominant(*matCpu, geo, nVar, 5005 + 17 * pass);
+        FillDiagonallyDominant(*matGpu, geo, nVar, 5005 + 17 * pass);
+        precCpu->Build();
+        matGpu->HtDTransfer();
+        precGpu->Build();
+
+        const auto cpu = CSysMatrixILUTestAccess::Host(*matCpu, nVar, n);
+        const auto gpu = CSysMatrixILUTestAccess::Device(*matGpu, nVar, n);
+        REQUIRE(SamePattern(cpu, gpu));
+        const auto diff = CompareFactors(cpu, gpu);
+        std::cout << "exact GPU ILU(0) vs CPU, nVar " << nVar << ", pass " << pass << ": " << diff.nBits << " of "
+                  << diff.n << " values differ in some bit, worst relative difference " << diff.worstRel << std::endl;
+        CHECK(diff.worstRel <= 1e-13);
+      }
+    }
+  } else {
+    SUCCEED("Double only.");
+  }
+}
+
+TEST_CASE("Reordered GPU ILU equals the host ILU(0) of the reordered matrix", "[LinearAlgebra][CUDA]") {
+  if constexpr (std::is_same<TestScalar, double>::value) {
+    for (const unsigned short nVar : {1, 3, 5}) {
+      for (const bool exact : {true, false}) {
+        INFO("nVar " << nVar << ", exact " << exact);
+        Mesh mesh;
+        CGeometry* geo = mesh.geo();
+        auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ILU_GPU_ORDER= RCM",
+                                  exact ? "LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT" : "LINEAR_SOLVER_ILU_GPU_SWEEPS= 60"});
+        auto mat = MakeMatrix(geo, config.get(), nVar);
+        const unsigned long n = geo->GetnPointDomain(), nPoint = geo->GetnPoint();
+        const auto kind = static_cast<ENUM_LINEAR_SOLVER_PREC>(config->GetKind_Linear_Solver_Prec());
+        auto prec = std::unique_ptr<CPreconditioner<TestScalar>>(
+            CPreconditioner<TestScalar>::Create(kind, *mat, geo, config.get()));
+
+        FillDiagonallyDominant(*mat, geo, nVar, 6006);
+        mat->HtDTransfer();
+        prec->Build();
+
+        const auto gpu = CSysMatrixILUTestAccess::Device(*mat, nVar, n);
+        const auto A = CSysMatrixILUTestAccess::Matrix(*mat, nVar, n);
+
+        /*--- It is a permutation of the domain points, and the factors keep the pattern of the matrix. ---*/
+        REQUIRE(gpu.perm.size() == n);
+        auto sorted = gpu.perm;
+        std::sort(sorted.begin(), sorted.end());
+        for (unsigned long i = 0; i < n; ++i) REQUIRE(sorted[i] == i);
+        CHECK(gpu.colL.size() == A.colL.size());
+        CHECK(gpu.colU.size() == A.colU.size());
+        for (unsigned long i = 0; i < n; ++i) {
+          for (auto k = gpu.ptrL[i]; k < gpu.ptrL[i + 1]; ++k) CHECK(gpu.colL[k] < i);
+          for (auto k = gpu.ptrU[i]; k < gpu.ptrU[i + 1]; ++k) CHECK(gpu.colU[k] > i);
+          for (auto k = gpu.ptrL[i] + 1; k < gpu.ptrL[i + 1]; ++k) CHECK(gpu.colL[k - 1] < gpu.colL[k]);
+        }
+
+        const auto ref = ReferenceIlu(A, gpu, nVar, n, gpu.perm);
+        const auto diff = CompareFactors(ref, gpu);
+        std::cout << "reordered GPU ILU(0) vs host reference, nVar " << nVar << (exact ? ", exact" : ", sweeps")
+                  << ": worst relative difference " << diff.worstRel << ", levels " << gpu.nLevels << std::endl;
+        CHECK(diff.worstRel <= (exact ? 1e-12 : 1e-9));
+
+        /*--- The apply gathers and scatters: compare with the host apply of the reference factors. ---*/
+        TestVec x(nPoint, n, nVar, 0.0), y(nPoint, n, nVar, 0.0);
+        const auto hx = RandomHost(nPoint * nVar, 9009);
+        for (unsigned long i = 0; i < nPoint * nVar; ++i) x[i] = hx[i];
+        x.HtDTransfer();
+        {
+          DeviceExpressions on(true);
+          (*prec)(x, y);
+        }
+        y.DtHTransfer();
+        const auto yref = ReferenceApply(ref, nVar, n, gpu.perm, hx);
+        double worst = 0.0;
+        for (unsigned long i = 0; i < n * nVar; ++i)
+          worst = std::max(worst, std::fabs(yref[i] - SU2_TYPE::GetValue(y[i])) / std::max(1.0, std::fabs(yref[i])));
+        INFO("apply: worst relative difference " << worst);
+        CHECK(worst <= (exact ? 1e-11 : 1e-8));
+      }
+    }
+  } else {
+    SUCCEED("Double only.");
+  }
+}
+
+TEST_CASE("Config error: GPU ILU factorization option without the GPU ILU", "[.config-error]") {
+  /*--- "are variants of the GPU ILU preconditioner" ---*/
+  auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= LU_SGS", "LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT"});
+}
+
+TEST_CASE("Config error: GPU ILU ordering option without the GPU", "[.config-error]") {
+  auto config = MakeConfig({"ENABLE_CUDA= NO", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ILU_GPU_ORDER= RCM"});
+}
+
+TEST_CASE("Config error: build sweeps with the exact GPU ILU factorization", "[.config-error]") {
+  /*--- "does not apply with LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT" ---*/
+  auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= ILU", "LINEAR_SOLVER_ILU_GPU_FACTOR= EXACT",
+                            "LINEAR_SOLVER_ILU_GPU_SWEEPS= 4"});
+}
+
 #endif  // SU2_ENABLE_CUDA_KERNELS

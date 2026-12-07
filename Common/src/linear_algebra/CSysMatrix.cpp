@@ -73,6 +73,116 @@ void GPUNotAvailable(const char* caller) {
       caller);
 #endif
 }
+
+/*!
+ * \brief Reverse Cuthill-McKee ordering of an undirected graph (CSR, no self loops, symmetric).
+ * \note Each connected component starts from a pseudo-peripheral node (George and Liu: repeat a breadth first search
+ *       from the last level's node of least degree while the number of levels grows), starting with the node of
+ *       least degree not visited yet. The search visits the unvisited neighbours of a node by increasing degree.
+ *       Ties are broken by the node index, so the result is deterministic. The order of the whole search is reversed.
+ * \return perm, perm[new index] = old index.
+ */
+std::vector<su2uint> ReverseCuthillMcKee(const std::vector<su2uint>& ptr, const std::vector<su2uint>& adj) {
+  const std::size_t n = ptr.size() - 1;
+  auto degree = [&](su2uint i) { return ptr[i + 1] - ptr[i]; };
+  auto before = [&](su2uint a, su2uint b) {
+    const auto da = degree(a), db = degree(b);
+    return da != db ? da < db : a < b;
+  };
+
+  std::vector<su2uint> starts(n);
+  for (std::size_t i = 0; i < n; ++i) starts[i] = static_cast<su2uint>(i);
+  std::sort(starts.begin(), starts.end(), before);
+
+  std::vector<su2uint> order;
+  order.reserve(n);
+  std::vector<char> done(n, 0);
+  /*--- Scratch of the level structure search: level of a node, valid if stamp[node] == current stamp. ---*/
+  std::vector<su2uint> stamp(n, 0), level(n, 0);
+  su2uint curStamp = 0;
+  std::vector<su2uint> queue;
+  queue.reserve(n);
+
+  /*--- Breadth first search from root, over the nodes not done. Returns the number of levels, and the node of
+   * least degree of the last level in last. ---*/
+  auto bfs = [&](su2uint root, su2uint& last) {
+    ++curStamp;
+    queue.clear();
+    queue.push_back(root);
+    stamp[root] = curStamp;
+    level[root] = 0;
+    std::size_t head = 0;
+    su2uint nLevels = 1;
+    while (head < queue.size()) {
+      const auto i = queue[head++];
+      for (auto k = ptr[i]; k < ptr[i + 1]; ++k) {
+        const auto j = adj[k];
+        if (done[j] || stamp[j] == curStamp) continue;
+        stamp[j] = curStamp;
+        level[j] = level[i] + 1;
+        nLevels = std::max(nLevels, level[j] + 1);
+        queue.push_back(j);
+      }
+    }
+    last = root;
+    bool first = true;
+    for (const auto i : queue) {
+      if (level[i] + 1 != nLevels) continue;
+      if (first || before(i, last)) last = i;
+      first = false;
+    }
+    return nLevels;
+  };
+
+  std::vector<su2uint> nbrs;
+  for (const auto s : starts) {
+    if (done[s]) continue;
+
+    su2uint root = s, last = s;
+    su2uint nLevels = bfs(root, last);
+    for (int it = 0; it < 20; ++it) {
+      su2uint lastOfLast;
+      const auto nLevelsLast = bfs(last, lastOfLast);
+      if (nLevelsLast <= nLevels) break;
+      root = last;
+      nLevels = nLevelsLast;
+      last = lastOfLast;
+    }
+
+    /*--- Cuthill-McKee from the root. ---*/
+    const auto begin = order.size();
+    order.push_back(root);
+    done[root] = 1;
+    for (auto head = begin; head < order.size(); ++head) {
+      const auto i = order[head];
+      nbrs.clear();
+      for (auto k = ptr[i]; k < ptr[i + 1]; ++k) {
+        if (!done[adj[k]]) nbrs.push_back(adj[k]);
+      }
+      std::sort(nbrs.begin(), nbrs.end(), before);
+      for (const auto j : nbrs) {
+        if (done[j]) continue;  // (a duplicate entry)
+        done[j] = 1;
+        order.push_back(j);
+      }
+    }
+  }
+  std::reverse(order.begin(), order.end());
+  return order;
+}
+
+/*! \brief Number of levels of the dependency graph of a strictly lower pattern over n rows. */
+unsigned long CountLevels(const su2uint* ptr, const su2uint* col, unsigned long n) {
+  std::vector<unsigned long> level(n, 0);
+  unsigned long nLevels = n > 0 ? 1 : 0;
+  for (unsigned long i = 0; i < n; ++i) {
+    for (auto k = ptr[i]; k < ptr[i + 1]; ++k) {
+      if (col[k] < i) level[i] = std::max(level[i], level[col[k]] + 1);
+    }
+    nLevels = std::max(nLevels, level[i] + 1);
+  }
+  return nLevels;
+}
 }  // namespace
 
 template <class ScalarType>
@@ -182,6 +292,10 @@ CSysMatrix<ScalarType>::~CSysMatrix() {
     GPUMemoryAllocation::gpu_free(d_ilu_chunks);
     GPUMemoryAllocation::gpu_free(d_ilu_tickets);
     GPUMemoryAllocation::gpu_free(d_ilu_tmp);
+    GPUMemoryAllocation::gpu_free(d_ilu_perm);
+    GPUMemoryAllocation::gpu_free(d_ilu_map_l);
+    GPUMemoryAllocation::gpu_free(d_ilu_map_u);
+    GPUMemoryAllocation::gpu_free(d_ilu_pvec);
 #ifdef SU2_ENABLE_CUDA_KERNELS
     if constexpr (su2_gpu_capable_v<ScalarType>) {
       if (join != nullptr) ReleaseDeviceJoin();
@@ -190,6 +304,7 @@ CSysMatrix<ScalarType>::~CSysMatrix() {
     if (precond_fwd_graph_exec != nullptr) cudaGraphExecDestroy(precond_fwd_graph_exec);
     if (precond_bwd_graph_exec != nullptr) cudaGraphExecDestroy(precond_bwd_graph_exec);
     if (d_precond_ptrs != nullptr) cudaFree(d_precond_ptrs);
+    if (d_ilu_pslots != nullptr) cudaFree(d_ilu_pslots);
     if (h_precond_ptrs != nullptr) cudaFreeHost(h_precond_ptrs);
     if (aux_stream != nullptr) cudaStreamDestroy(aux_stream);
     if (htd_event != nullptr) cudaEventDestroy(htd_event);
@@ -382,6 +497,8 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
   if (ilu_needed) {
     ilu_fill_in = config->GetIluOptions().FillIn;
     ilu_gpu_sweeps = config->GetIluOptions().GPUSweeps;
+    ilu_exact = useCuda && config->GetIluOptions().GPUFactor == ILU_GPU_FACTOR::EXACT;
+    ilu_rcm = useCuda && config->GetIluOptions().GPUOrder == ILU_GPU_ORDER::RCM;
 
     const auto& pat_ilu = geometry->GetSparsePattern(type, ilu_fill_in);
     ilu.row_ptr_l = pat_ilu.l.outerPtr();
@@ -391,10 +508,112 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
     ilu.col_ind_u = pat_ilu.u.innerIdx();
     ilu.nnz_u = pat_ilu.u.getNumNonZeros();
 
+    /*--- Reverse Cuthill-McKee ordering of the domain points for the GPU ILU. The factors get the pattern of the
+     * matrix with its points renumbered, the halo columns (at the end of the U rows) keep their numbers. For
+     * each factor entry the position of the original value is kept (see ilu_rcm). ---*/
+    if (ilu_rcm) {
+      const unsigned long n = nPointDomain;
+
+      /*--- Undirected graph of the domain points, from L and U together. ---*/
+      std::vector<su2uint> adjPtr(n + 1, 0), adjIdx;
+      {
+        std::vector<su2uint> count(n + 1, 0);
+        auto forEachEdge = [&](auto&& f) {
+          for (unsigned long i = 0; i < n; ++i) {
+            for (auto k = ilu.row_ptr_l[i]; k < ilu.row_ptr_l[i + 1]; ++k) f(i, ilu.col_ind_l[k]);
+            for (auto k = ilu.row_ptr_u[i]; k < ilu.row_ptr_u[i + 1]; ++k) {
+              if (ilu.col_ind_u[k] < n) f(i, ilu.col_ind_u[k]);
+            }
+          }
+        };
+        forEachEdge([&](unsigned long i, unsigned long j) {
+          ++count[i];
+          ++count[j];
+        });
+        for (unsigned long i = 0; i < n; ++i) adjPtr[i + 1] = adjPtr[i] + count[i];
+        adjIdx.resize(adjPtr[n]);
+        std::vector<su2uint> fill(adjPtr.begin(), adjPtr.end() - 1);
+        forEachEdge([&](unsigned long i, unsigned long j) {
+          adjIdx[fill[i]++] = static_cast<su2uint>(j);
+          adjIdx[fill[j]++] = static_cast<su2uint>(i);
+        });
+        /*--- Remove duplicates (L and U may both hold an edge). ---*/
+        std::vector<su2uint> ptr2(n + 1, 0), idx2;
+        idx2.reserve(adjIdx.size());
+        for (unsigned long i = 0; i < n; ++i) {
+          auto b = adjIdx.begin() + adjPtr[i], e = adjIdx.begin() + adjPtr[i + 1];
+          std::sort(b, e);
+          e = std::unique(b, e);
+          idx2.insert(idx2.end(), b, e);
+          ptr2[i + 1] = static_cast<su2uint>(idx2.size());
+        }
+        adjPtr.swap(ptr2);
+        adjIdx.swap(idx2);
+      }
+
+      ilu_perm = ReverseCuthillMcKee(adjPtr, adjIdx);
+      std::vector<su2uint> iperm(n);
+      for (unsigned long i = 0; i < n; ++i) iperm[ilu_perm[i]] = static_cast<su2uint>(i);
+
+      /*--- The factor pattern in the new numbering, and the source of each entry in the matrix (the pattern of
+       * the matrix is the one of ILU(0), the factors may have more entries, for those the source is "none"). ---*/
+      ilu_levels_natural = CountLevels(ilu.row_ptr_l, ilu.col_ind_l, n);
+      std::vector<std::vector<std::pair<su2uint, su2uint>>> rowsL(n), rowsU(n);  // (new col, source code)
+      constexpr su2uint none = ~su2uint(0);
+      auto findSource = [&](unsigned long i, unsigned long j) -> su2uint {
+        if (j == i) return none;
+        const bool lower = j < i;
+        const auto* ptr = lower ? mat.row_ptr_l : mat.row_ptr_u;
+        const auto* col = lower ? mat.col_ind_l : mat.col_ind_u;
+        const auto* e = std::lower_bound(col + ptr[i], col + ptr[i + 1], static_cast<su2uint>(j));
+        if (e == col + ptr[i + 1] || *e != j) return none;
+        return static_cast<su2uint>(((e - col) << 1) | (lower ? 0 : 1));
+      };
+      auto addEntry = [&](unsigned long iOld, unsigned long jOld) {
+        const unsigned long iNew = iperm[iOld];
+        const unsigned long jNew = jOld < n ? iperm[jOld] : jOld;
+        auto& row = jNew < iNew ? rowsL[iNew] : rowsU[iNew];
+        row.emplace_back(static_cast<su2uint>(jNew), findSource(iOld, jOld));
+      };
+      for (unsigned long iOld = 0; iOld < n; ++iOld) {
+        for (auto k = ilu.row_ptr_l[iOld]; k < ilu.row_ptr_l[iOld + 1]; ++k) addEntry(iOld, ilu.col_ind_l[k]);
+        for (auto k = ilu.row_ptr_u[iOld]; k < ilu.row_ptr_u[iOld + 1]; ++k) addEntry(iOld, ilu.col_ind_u[k]);
+      }
+
+      std::vector<su2uint> mapL, mapU;
+      ilu_pat_ptr_l.assign(1, 0);
+      ilu_pat_ptr_u.assign(1, 0);
+      ilu_pat_col_l.clear();
+      ilu_pat_col_u.clear();
+      for (unsigned long i = 0; i < n; ++i) {
+        for (auto* rows : {&rowsL[i], &rowsU[i]}) std::sort(rows->begin(), rows->end());
+        for (const auto& e : rowsL[i]) {
+          ilu_pat_col_l.push_back(e.first);
+          mapL.push_back(e.second);
+        }
+        for (const auto& e : rowsU[i]) {
+          ilu_pat_col_u.push_back(e.first);
+          mapU.push_back(e.second);
+        }
+        ilu_pat_ptr_l.push_back(static_cast<su2uint>(ilu_pat_col_l.size()));
+        ilu_pat_ptr_u.push_back(static_cast<su2uint>(ilu_pat_col_u.size()));
+      }
+      ilu_map_l_host = std::move(mapL);
+      ilu_map_u_host = std::move(mapU);
+      ilu.row_ptr_l = ilu_pat_ptr_l.data();
+      ilu.col_ind_l = ilu_pat_col_l.data();
+      ilu.row_ptr_u = ilu_pat_ptr_u.data();
+      ilu.col_ind_u = ilu_pat_col_u.data();
+      /*--- nnz_l and nnz_u are unchanged. ---*/
+    }
+
     /*--- The GPU triangular solves are level-scheduled (exact, one pass per level), so they need
      * levels_ilu unconditionally; the host/OMP path only needs it when both multi-threaded and
      * requested via config. ---*/
-    if (useCuda || (omp_get_max_threads() > 1 && config->GetIluOptions().LevelScheduling)) {
+    if (ilu_rcm) {
+      levels_ilu = computeLevels(CCompressedSparsePatternUL(ilu_pat_ptr_l, ilu_pat_col_l));
+      ilu_levels_used = levels_ilu.getOuterSize();
+    } else if (useCuda || (omp_get_max_threads() > 1 && config->GetIluOptions().LevelScheduling)) {
       levels_ilu = computeLevels(pat_ilu.l);
     }
 
@@ -435,7 +654,15 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
       SU2_MPI::Reduce(&avgLevelSizeLocal, &minAvgLevelSize, 1, MPI_UNSIGNED_LONG, MPI_MIN, MASTER_NODE,
                       SU2_MPI::GetComm());
 
+      unsigned long natMax = 0, usedMax = 0;
+      SU2_MPI::Reduce(&ilu_levels_natural, &natMax, 1, MPI_UNSIGNED_LONG, MPI_MAX, MASTER_NODE, SU2_MPI::GetComm());
+      SU2_MPI::Reduce(&ilu_levels_used, &usedMax, 1, MPI_UNSIGNED_LONG, MPI_MAX, MASTER_NODE, SU2_MPI::GetComm());
+
       static bool printed = false;
+      if (rank == MASTER_NODE && ilu_rcm) {
+        cout << "GPU ILU ordering RCM (nVar " << nVar << ", worst rank): " << natMax
+             << " levels in the natural order, " << usedMax << " levels after reordering." << endl;
+      }
       if (rank == MASTER_NODE && !printed) {
         cout << "GPU ILU scheduling (worst rank):\n      " << nColorsMax << " colors for the factorization (~"
              << minAvgColorSize << " points/color on average),\n"
@@ -518,6 +745,14 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
       /*--- Flatten the coloring, the index type differs from the one of the pattern. It drives
        * the factorization on the device. ---*/
       d_ilu_color_idx = FlattenGroupToDevice(color_ilu, ilu_color_ptr, nPointDomain);
+
+      if (ilu_rcm) {
+        d_ilu_perm = GPUMemoryAllocation::gpu_alloc_cpy<su2uint>(ilu_perm.data(), ilu_perm.size() * sizeof(su2uint));
+        d_ilu_map_l = GPUMemoryAllocation::gpu_alloc_cpy<su2uint>(ilu_map_l_host.data(),
+                                                                  ilu_map_l_host.size() * sizeof(su2uint));
+        d_ilu_map_u = GPUMemoryAllocation::gpu_alloc_cpy<su2uint>(ilu_map_u_host.data(),
+                                                                  ilu_map_u_host.size() * sizeof(su2uint));
+      }
 
       /*--- Flatten levels_ilu the same way. It drives both triangular solves on the device. The
        * levels span all points (halos too) but the device ILU arrays are domain-only, so halo rows
