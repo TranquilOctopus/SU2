@@ -91,6 +91,8 @@ struct MGCase {
     REQUIRE(pos != std::string::npos);
     o.replace(pos, custom.size(), "MARKER_EULER= ( x_minus, x_plus )\nMARKER_CUSTOM= ( z_plus, z_minus)\n");
     tc.AddOption("MGLEVEL= 1");
+    tc.AddOption("MG_MIN_MESHSIZE= 1");
+    tc.AddOption("MG_CORRECTION_SMOOTH= (1, 1)");
     tc.InitConfig();
     tc.InitGeometry();
     auto* config = tc.config.get();
@@ -193,6 +195,15 @@ TEST_CASE("Device multigrid transfer operators", "[CUDA]") {
     CHECK(t.device->GetnVar() == t.nVar);
     CHECK(t.device->HaloComplete());
     CHECK(t.device->GetBytes() > 0);
+
+    /*--- The coarse grid has both kinds of walls, otherwise the sections below would not test them. ---*/
+    size_t nEuler = 0, nViscous = 0;
+    for (unsigned short m = 0; m < t.Cfg()->GetnMarker_All(); ++m) {
+      if (t.Cfg()->GetMarker_All_KindBC(m) == EULER_WALL) nEuler += t.GC()->nVertex[m];
+      if (t.Cfg()->GetViscous_Wall(m)) nViscous += t.GC()->nVertex[m];
+    }
+    CHECK(nEuler > 0);
+    CHECK(nViscous > 0);
   }
 
   SECTION("Residual term") {
