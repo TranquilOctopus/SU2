@@ -546,12 +546,12 @@ T createNaturalColoring(Index_t numInnerIndexes) {
  */
 namespace detail {
 /*!
- * rief First-fit coloring of colorSparsePattern with one 64 bit mask per inner index (bit c: the index is in
+ * \brief First-fit coloring of colorSparsePattern with one 64 bit mask per inner index (bit c: the index is in
  *        color c) instead of one bit array per color. It visits the groups and the colors in the same order and
  *        applies the same rules, so it gives the same coloring, in one pass over the pattern instead of one per
  *        color. Handles up to 64 colors.
- * 
-eturn False if more than 64 colors are needed (the caller falls back to the general algorithm). On true,
+ *
+ * \return False if more than 64 colors are needed (the caller falls back to the general algorithm). On true,
  *         tooManyColors tells that maxColors was reached, which is the failure of the general algorithm.
  */
 template <typename Color_t, class Index_t, class T>
