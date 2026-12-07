@@ -26,6 +26,8 @@
  */
 
 #include "../../include/integration/CSingleGridIntegration.hpp"
+#include "../../include/solvers/CMultigridDevice.hpp"
+#include <vector>
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 
 
@@ -99,11 +101,57 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
 
   if (RunTime_EqSystem == RUNTIME_TURB_SYS || RunTime_EqSystem == RUNTIME_SPECIES_SYS) {
 
+    bool eddyRestrictedOnDevice = false;
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+    /*--- CUDA_OFFLOAD= (FLUXES, TURBULENCE) with the multigrid on the device: the eddy viscosity of the turbulence
+     *    model, which is on the device, is restricted there to the flow states of the coarse levels, which read it
+     *    from the device. The turbulence variables of the coarse levels are not used for anything else, so they are
+     *    not restricted. ---*/
+    const unsigned short nMG = config[iZone]->GetnMGLevels();
+    if (RunTime_EqSystem == RUNTIME_TURB_SYS && FinestMesh == MESH_0 && nMG > 0 &&
+        solvers_fine[Solver_Position]->GetEddyViscosityDevice() != nullptr) {
+      bool coarseOnDevice = true;
+      for (unsigned short iMesh = 1; iMesh <= nMG; iMesh++) {
+        coarseOnDevice = coarseOnDevice && solver_container[iZone][iInst][iMesh][FLOW_SOL]->MultigridOnDevice(config[iZone]);
+      }
+      /*--- Every coarse flow state has to exist (the multigrid cycle makes them). ---*/
+      std::vector<double*> coarseMuT(nMG + 1, nullptr);
+      if (coarseOnDevice) {
+        BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+          for (unsigned short iMesh = 1; iMesh <= nMG; iMesh++) {
+            coarseMuT[iMesh] = solver_container[iZone][iInst][iMesh][FLOW_SOL]->MultigridEddyViscosityDevice();
+          }
+        }
+        END_SU2_OMP_SAFE_GLOBAL_ACCESS
+        for (unsigned short iMesh = 1; iMesh <= nMG; iMesh++) coarseOnDevice = coarseOnDevice && (coarseMuT[iMesh] != nullptr);
+      }
+      if (coarseOnDevice) {
+        std::vector<mg_gpu::CTransitionDevice*> transitions(nMG + 1, nullptr);
+        for (unsigned short iMesh = 0; iMesh < nMG; iMesh++) {
+          transitions[iMesh] = &mg_gpu::SharedTransition(geometry[iZone][iInst][iMesh], geometry[iZone][iInst][iMesh + 1],
+                                                         config[iZone]);
+        }
+        BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+          const double* fineMuT = solvers_fine[Solver_Position]->GetEddyViscosityDevice();
+          for (unsigned short iMesh = 0; iMesh < nMG; iMesh++) {
+            transitions[iMesh]->RestrictEddyViscosity(fineMuT, coarseMuT[iMesh + 1]);
+            fineMuT = coarseMuT[iMesh + 1];
+          }
+        }
+        END_SU2_OMP_SAFE_GLOBAL_ACCESS
+        eddyRestrictedOnDevice = true;
+      }
+    }
+#endif
+
     /*--- CUDA_OFFLOAD= TURBULENCE: the restriction reads the solution and the eddy viscosity of the finest grid on the
      *    host, only if there are coarse grids. ---*/
-    if (FinestMesh < config[iZone]->GetnMGLevels()) solvers_fine[Solver_Position]->SyncHostSolution();
+    if (!eddyRestrictedOnDevice && FinestMesh < config[iZone]->GetnMGLevels()) {
+      solvers_fine[Solver_Position]->SyncHostSolution();
+    }
 
-    for (unsigned short iMesh = FinestMesh; iMesh < config[iZone]->GetnMGLevels(); iMesh++) {
+    for (unsigned short iMesh = FinestMesh; !eddyRestrictedOnDevice && iMesh < config[iZone]->GetnMGLevels(); iMesh++) {
 
       SetRestricted_Solution(RunTime_EqSystem,
                              solver_container[iZone][iInst][iMesh][Solver_Position],

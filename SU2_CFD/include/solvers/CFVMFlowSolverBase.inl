@@ -2275,7 +2275,9 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
     const double* deviceEddyViscosity = (deviceTurbulent && solvers[TURB_SOL] != nullptr && UseDeviceTurbulence(config))
                                             ? solvers[TURB_SOL]->GetEddyViscosityDevice()
                                             : nullptr;
-    if (deviceEddyViscosity != nullptr) {
+    if (deviceMuTRestricted) {
+      /*--- Restricted from the finer level on the device (MultigridEddyViscosityDevice). ---*/
+    } else if (deviceEddyViscosity != nullptr) {
       /*--- The turbulence model keeps its eddy viscosity on the device: a copy within the device, no upload. ---*/
       flowState->SetTurbulenceInputsDevice(deviceEddyViscosity);
     } else if (deviceTurbulent && solvers[TURB_SOL] != nullptr) {
@@ -2640,6 +2642,14 @@ double* CFVMFlowSolverBase<V, R>::MultigridResidual(bool complete) {
     edgeResidualPending = false;
   }
   return LinSysRes.GetDevicePointer();
+}
+
+template <class V, ENUM_REGIME R>
+double* CFVMFlowSolverBase<V, R>::MultigridEddyViscosityDevice() {
+  if (!flowState || !deviceTurbulent) return nullptr;
+  double* ptr = flowState->MuTDevice();
+  if (ptr != nullptr) deviceMuTRestricted = true;
+  return ptr;
 }
 
 template <class V, ENUM_REGIME R>

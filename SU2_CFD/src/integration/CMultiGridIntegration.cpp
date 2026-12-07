@@ -38,28 +38,7 @@
 
 namespace {
 
-#ifdef SU2_ENABLE_GEOMETRY_DEVICE
-/*!\cond PRIVATE
- *  The device transfer operators of the transitions of the multigrid, made at the first cycle and kept (they belong to
- *  the grids). All the threads call it, the transition is made by one of them. Not destroyed at exit, the CUDA
- *  context goes away before the statics. \endcond */
-mg_gpu::CTransitionDevice& DeviceTransition(CGeometry* fine, CGeometry* coarse, CConfig* config) {
-  static auto* transitions = new std::map<const CGeometry*, std::unique_ptr<mg_gpu::CTransitionDevice>>();
-  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-    auto& tr = (*transitions)[coarse];
-    if (!tr) {
-      tr = mg_gpu::MakeTransition(*fine, *coarse, *config);
-      if (!tr->HaloComplete()) {
-        SU2_MPI::Error("The multigrid on the device needs the device halo exchange of the fine and coarse grids, which "
-                       "is not complete for this partition. Set the environment variable SU2_GPU_MG_HOST=1 to keep the "
-                       "coarse levels on the host.", CURRENT_FUNCTION);
-      }
-    }
-  }
-  END_SU2_OMP_SAFE_GLOBAL_ACCESS
-  return *(*transitions)[coarse];
-}
-#endif
+
 
 /*!\cond PRIVATE
  *  Moves both damping factors from the cross-cycle EMA ratio: below LO scale up,
@@ -667,7 +646,7 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
         solver_coarse->PrepareDeviceMultigrid(geometry_coarse, solver_container_coarse, config);
       }
       END_SU2_OMP_SAFE_GLOBAL_ACCESS
-      tr = &DeviceTransition(geometry_fine, geometry_coarse, config);
+      tr = &mg_gpu::SharedTransition(geometry_fine, geometry_coarse, config);
     }
 #else
     constexpr bool deviceCycle = false;

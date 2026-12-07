@@ -847,6 +847,14 @@ void CFlowStateDevice::SetTurbulenceInputs(const double* muT, const double* kine
   sync(s.kineticEnergy, s.keShadow, kineticEnergy);
 }
 
+double* CFlowStateDevice::MuTDevice() {
+  auto& s = *impl;
+  if (s.muT.size() == 0) return nullptr;
+  /*--- What the host uploaded before is not the current one any more. ---*/
+  s.muTShadow.clear();
+  return s.muT.get();
+}
+
 void CFlowStateDevice::SetTurbulenceInputsDevice(const double* deviceMuT) {
   auto& s = *impl;
   if (s.muT.size() == 0 || deviceMuT == nullptr) return;

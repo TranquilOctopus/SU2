@@ -155,6 +155,20 @@ __global__ void EulerProjectKernel(size_t n, size_t nVar, size_t nDim, const uns
   for (size_t d = 0; d < nDim; ++d) s[d] = __fma_rn(-mn, u[d], s[d]);
 }
 
+/*--- SetRestricted_EddyVisc: coarse = sum over the children of eddy * area_child / area_parent. ---*/
+__global__ void EddyViscosityKernel(size_t nDomain, const unsigned long* cOuter, const unsigned long* cIdx,
+                                    const double* volF, const double* volC, const double* fine, const uint8_t* wall,
+                                    double* coarse) {
+  const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= nDomain) return;
+  double acc = 0.0;
+  for (unsigned long k = cOuter[c]; k < cOuter[c + 1]; ++k) {
+    const size_t f = cIdx[k];
+    acc += fine[f] * volF[f] / volC[c];
+  }
+  coarse[c] = wall[c] ? 0.0 : acc;
+}
+
 __global__ void ResidualTermKernel(size_t nDomain, size_t nVar, const double* trunc, double* res) {
   const size_t p = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (p >= nDomain) return;
@@ -347,6 +361,17 @@ void CTransitionDevice::RestrictSolution(const double* fineSol, const double* co
   }
   m.ProjectEulerWalls(coarseSol);
   if (m.haloOk) m.coarseGeo.GetHalo().Exchange(coarseSol, m.nVar, m.nVar);
+}
+
+void CTransitionDevice::RestrictEddyViscosity(const double* fineMuT, double* coarseMuT) {
+  auto& m = *impl;
+  if (m.nCoarseDomain > 0) {
+    EddyViscosityKernel<<<Blocks(m.nCoarseDomain), BLOCK_SIZE>>>(
+        m.nCoarseDomain, m.childOuter.get(), m.childIdx.get(), m.fineGeo.GetGeomView().volume,
+        m.coarseGeo.GetGeomView().volume, fineMuT, m.wall.get(), coarseMuT);
+    gpuErrChk(cudaPeekAtLastError());
+  }
+  if (m.haloOk) m.coarseGeo.GetHalo().Exchange(coarseMuT, 1, 1);
 }
 
 void CTransitionDevice::AddResidualTerm(const double* fineTrunc, double* fineRes) {

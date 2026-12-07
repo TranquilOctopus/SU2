@@ -96,6 +96,7 @@ class CFVMFlowSolverBase : public CSolver {
    * created by the first preprocessing of the finest grid. */
   std::unique_ptr<flow_gpu::CFlowStateDevice> flowState;
   bool deviceTurbulent = false, deviceKineticEnergy = false;
+  bool deviceMuTRestricted = false;             /*!< \brief The eddy viscosity of this coarse level is on the device. */
   std::vector<double> deviceMuT, deviceTke;     /*!< \brief Staging of the inputs of the turbulence model. */
   flow_gpu::ResidualNorms deviceNorms;          /*!< \brief Norms of the right hand side of the last system. */
   unsigned long edgeNonPhysicalCount = 0;       /*!< \brief Edges with a non-physical reconstruction (device count). */
@@ -490,6 +491,7 @@ class CFVMFlowSolverBase : public CSolver {
   double* MultigridSolutionOldWrite() override;
   double* MultigridResidual(bool complete) override;
   double* MultigridTruncError() override;
+  double* MultigridEddyViscosityDevice() override;
   const double* MultigridDensity(size_t& stride) override;
 #endif
 

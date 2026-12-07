@@ -133,6 +133,9 @@ class CTransitionDevice {
    *  \param[in] coarseDensity - Primitive density of the coarse points (one every densityStride values). */
   void RestrictSolution(const double* fineSol, const double* coarseDensity, double* coarseSol,
                         size_t densityStride = 1);
+  /*! \brief Coarse eddy viscosity from the fine one: area weighted sum of the children, zero at the coarse no-slip
+   *         walls, halo exchange. Mirrors CSingleGridIntegration::SetRestricted_EddyVisc. */
+  void RestrictEddyViscosity(const double* fineMuT, double* coarseMuT);
   /*! \brief fine LinSysRes += fine Res_TruncError at the domain points. Mirrors SetResidual_Term. */
   void AddResidualTerm(const double* fineTrunc, double* fineRes);
   /*! \brief Coarse Res_TruncError = factor * sum of the fine residuals of the children, momentum zeroed at the
@@ -166,6 +169,13 @@ class CTransitionDevice {
  *        call it outside parallel regions) and uploads. Errors end the run (SU2_MPI::Error).
  */
 std::unique_ptr<CTransitionDevice> MakeTransition(const CGeometry& fine, const CGeometry& coarse, const CConfig& config);
+
+/*!
+ * \brief The transition to the coarse grid, shared by the integrations of the multigrid (made once, kept, owned by
+ *        this module). All the threads of a parallel region call it, one of them makes the transition. Ends the run
+ *        if the device halo exchange of the two grids is not complete.
+ */
+CTransitionDevice& SharedTransition(CGeometry* fine, CGeometry* coarse, CConfig* config);
 
 }  // namespace mg_gpu
 

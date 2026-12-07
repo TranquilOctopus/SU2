@@ -29,7 +29,10 @@
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include <cmath>
+#include <map>
 #include <string>
+
+#include "../../../Common/include/parallelization/omp_structure.hpp"
 
 #include "../../../Common/include/geometry/CGeometry.hpp"
 
@@ -126,6 +129,24 @@ std::unique_ptr<CTransitionDevice> MakeTransition(const CGeometry& fine, const C
 
   return std::unique_ptr<CTransitionDevice>(
       new CTransitionDevice(d, fine.GetDevice(&config), coarse.GetDevice(&config)));
+}
+
+CTransitionDevice& SharedTransition(CGeometry* fine, CGeometry* coarse, CConfig* config) {
+  /*--- Not destroyed at exit: the CUDA context goes away before the statics. ---*/
+  static auto* transitions = new std::map<const CGeometry*, std::unique_ptr<CTransitionDevice>>();
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    auto& tr = (*transitions)[coarse];
+    if (!tr) {
+      tr = MakeTransition(*fine, *coarse, *config);
+      if (!tr->HaloComplete()) {
+        SU2_MPI::Error("The multigrid on the device needs the device halo exchange of the fine and coarse grids, which "
+                       "is not complete for this partition. Set the environment variable SU2_GPU_MG_HOST=1 to keep the "
+                       "coarse levels on the CPU.", CURRENT_FUNCTION);
+      }
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  return *(*transitions)[coarse];
 }
 
 }  // namespace mg_gpu

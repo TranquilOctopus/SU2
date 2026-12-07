@@ -702,6 +702,13 @@ public:
   /*! \brief Device truncation error (forcing term) of this level, a coarse level only. */
   virtual double* MultigridTruncError() { return nullptr; }
 
+  /*!
+   * \brief Device array of the eddy viscosity input of the flow of this level, to be written by the device restriction
+   *        of the turbulence model (from then on the flow does not read the host eddy viscosity of the level). Null
+   *        if the level has no device state yet.
+   */
+  virtual double* MultigridEddyViscosityDevice() { return nullptr; }
+
   /*! \brief Density of the primitives of this level on the device, a stride apart (one value per point). */
   virtual const double* MultigridDensity(size_t& stride) { stride = 1; return nullptr; }
 

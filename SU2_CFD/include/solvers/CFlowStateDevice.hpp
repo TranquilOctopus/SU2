@@ -158,6 +158,9 @@ class CFlowStateDevice {
    */
   void SetTurbulenceInputs(const double* muT, const double* kineticEnergy);
 
+  /*! \brief Device array of the eddy viscosity input (nPoint values), null if the problem has no turbulence model. */
+  double* MuTDevice();
+
   /*!
    * \brief Eddy viscosity of the turbulence model when it is on the device already (CUDA_OFFLOAD= TURBULENCE): a copy
    *        within the device, nothing crosses the bus. The inputs of the host are not read afterwards.
