@@ -489,8 +489,9 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_GG(CGeometry* geometry, con
 
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*--- The device copy of the geometry is that of the finest grid, the coarse multigrid levels use the CPU. ---*/
-  if (config->GetCUDA_Offload(CUDA_OFFLOAD::GRADIENTS) && MGLevel == MESH_0) {
+  /*--- The geometry of each level has its device copy, the coarse levels are on the device only when their flow state
+   *    is (CUDA_OFFLOAD= FLUXES, see UseDeviceEdgeLoop). ---*/
+  if (config->GetCUDA_Offload(CUDA_OFFLOAD::GRADIENTS) && (MGLevel == MESH_0 || UseDeviceState(config))) {
     SetPrimitive_Gradient_GG_Device(geometry, config, reconstruction, comm, commPer);
     return;
   }
@@ -578,8 +579,9 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_LS(CGeometry* geometry, con
   const auto comm = reconstruction? MPI_QUANTITIES::PRIMITIVE_GRAD_REC : MPI_QUANTITIES::PRIMITIVE_GRADIENT;
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*--- The device copy of the geometry is that of the finest grid, the coarse multigrid levels use the CPU. ---*/
-  if (config->GetCUDA_Offload(CUDA_OFFLOAD::GRADIENTS) && MGLevel == MESH_0) {
+  /*--- The geometry of each level has its device copy, the coarse levels are on the device only when their flow state
+   *    is (CUDA_OFFLOAD= FLUXES, see UseDeviceEdgeLoop). ---*/
+  if (config->GetCUDA_Offload(CUDA_OFFLOAD::GRADIENTS) && (MGLevel == MESH_0 || UseDeviceState(config))) {
     SetPrimitive_Gradient_LS_Device(geometry, config, reconstruction, weighted, comm);
     return;
   }
@@ -649,8 +651,8 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Limiter(CGeometry* geometry, const C
   auto& limiter = nodes->GetLimiter_Primitive();
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*--- The device copy of the geometry is that of the finest grid, the coarse multigrid levels use the CPU. ---*/
-  if (config->GetCUDA_Offload(CUDA_OFFLOAD::LIMITERS) && MGLevel == MESH_0) {
+  /*--- As for the gradients (the coarse levels have no limiter in practice, they are first order). ---*/
+  if (config->GetCUDA_Offload(CUDA_OFFLOAD::LIMITERS) && (MGLevel == MESH_0 || UseDeviceState(config))) {
     SetPrimitive_Limiter_Device(geometry, config);
     return;
   }
@@ -1884,7 +1886,7 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
   }
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*--- The edge loop of the finest grid on the GPU (the coarse multigrid levels use the CPU). ---*/
+  /*--- The edge loop on the GPU (the finest grid and the coarse multigrid levels). ---*/
   if (UseDeviceEdgeLoop(config)) {
     EdgeFluxResidualOnDevice(geometry, config);
     return;
@@ -1902,7 +1904,7 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*--- SU2_GPU_CHECK_FLUXES: keep the state of the host that the loop below changes besides the residual and the
    *    matrix, to give the same to the device edge loop that runs after it. ---*/
-  const bool checkDevice = ef_device::CheckFluxesRequested() && (MGLevel == MESH_0) && !ReducerStrategy;
+  const bool checkDevice = ef_device::CheckFluxesRequested() && !ReducerStrategy;
   if (checkDevice) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
       const auto* counters = nodes->NonPhysicalEdgeCounter.data();
@@ -1962,7 +1964,7 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
                                                       ef_device::ClearMode clear, int8_t* counters,
                                                       ef_device::EdgeFluxTiming* timing, bool massFluxToHost,
                                                       bool resident) {
-  if (!edgeNumerics || MGLevel != MESH_0) return false;
+  if (!edgeNumerics) return false;
 
   /*--- What the CPU numerics do, as data. ---*/
   ef::EdgeKernelSetup setup;
@@ -2092,8 +2094,8 @@ void CFVMFlowSolverBase<V, R>::CheckEdgeFluxesDevice(const CGeometry* geometry, 
   const bool ok = EdgeFluxResidualDevice(geometry, config, ef_device::ClearMode::ALL, counters.data());
   if (!ok) {
     if (edgeFluxChecks++ == 0 && rank == MASTER_NODE) {
-      std::cout << "SU2_GPU_CHECK_FLUXES: the device edge loop is not available for this case (it needs the finest "
-                   "grid, ENABLE_CUDA= YES, a numerical scheme with a device kernel and a Jacobian that is not "
+      std::cout << "SU2_GPU_CHECK_FLUXES: the device edge loop is not available for this case (it needs "
+                   "ENABLE_CUDA= YES, a numerical scheme with a device kernel and a Jacobian that is not "
                    "quantized), no check is made."
                 << std::endl;
     }
@@ -2128,7 +2130,8 @@ void CFVMFlowSolverBase<V, R>::CheckEdgeFluxesDevice(const CGeometry* geometry, 
     std::cout << " " << name << " " << d.maxRelBlock << " (global " << d.maxRelGlobal << ", bitwise " << d.nBitwise
               << "/" << d.nTotal << (d.nNonFinite ? ", NON-FINITE" : "") << ");";
   };
-  std::cout << std::scientific << std::setprecision(2) << "SU2_GPU_CHECK_FLUXES rank " << rank << " call "
+  std::cout << std::scientific << std::setprecision(2) << "SU2_GPU_CHECK_FLUXES rank " << rank << " level "
+            << MGLevel << " call "
             << edgeFluxChecks << " (" << nEdges << " edges, " << edgeFluxDevice->NumColors()
             << " colors), max relative differences to the block maximum:";
   print("residual", dRes);
@@ -2225,7 +2228,9 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
   for (const auto iPoint : residualRows) hostResidualRow[iPoint] = 1;
 
   if (rank == MASTER_NODE) {
-    std::cout << "CUDA_OFFLOAD: the flow state of the finest grid lives on the GPU (solution, primitives, time step, "
+    std::cout << "CUDA_OFFLOAD: the flow state of the " << (MGLevel == MESH_0 ? "finest grid" : "multigrid level " +
+                                                                                                    std::to_string(MGLevel))
+              << " lives on the GPU (solution, primitives, time step, "
               << "residual and matrix, update); the host gets the rows of " << flowState->NumStateRows()
               << " boundary points (and their normal neighbors) for the boundary conditions, " << projected.size()
               << " points rewrite their matrix rows on the host." << std::endl;
@@ -2256,8 +2261,10 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
   const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
   const bool center = (config->GetKind_ConvNumScheme_Flow() == SPACE_CENTERED);
   const auto kindCentered = config->GetKind_Centered_Flow();
-  const bool jstFamily = center && (kindCentered == CENTERED::JST || kindCentered == CENTERED::JST_KE ||
-                                    kindCentered == CENTERED::JST_MAT);
+  /*--- The coarse levels have the first order (Lax) centered scheme, with the spectral radius and no sensor. ---*/
+  const bool fineLevel = (MGLevel == MESH_0);
+  const bool jstFamily = fineLevel && center && (kindCentered == CENTERED::JST || kindCentered == CENTERED::JST_KE ||
+                                                 kindCentered == CENTERED::JST_MAT);
   const bool msw = !center && (config->GetKind_Upwind_Flow() == UPWIND::MSW);
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
@@ -2291,17 +2298,20 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
     ErrorCounter = flowState->ComputePrimitives(d.solution.DeviceWrite(), d.solutionOld.DeviceRead(),
                                                 d.primitives.DeviceWrite(), d.velocity2.DeviceWrite());
 
-    if (config->GetComm_Level() == COMM_FULL) {
+    if (fineLevel && config->GetComm_Level() == COMM_FULL) {
       unsigned long tmp = ErrorCounter;
       SU2_MPI::Allreduce(&tmp, &ErrorCounter, 1, MPI_UNSIGNED_LONG, MPI_SUM, SU2_MPI::GetComm());
       config->SetNonphysical_Points(ErrorCounter);
     }
 
     /*--- The data that the numerics of the scheme read besides the primitives (CommonPreprocessing): the spectral
-     *    radius of the centered schemes (not JST_MAT, which scales with the eigenvalues of the edge), the pressure
-     *    sensor of the JST family and of MSW (a different one), and the undivided Laplacian of JST and JST_MAT. ---*/
+     *    radius of the centered schemes (not JST_MAT, which scales with the eigenvalues of the edge, on the finest
+     *    grid), the pressure sensor of the JST family and of MSW (a different one), and the undivided Laplacian of
+     *    JST and JST_MAT. ---*/
     if (!output) {
-      if (center && kindCentered != CENTERED::JST_MAT) flowState->ComputeSpectralRadius(d.primitives.DeviceRead());
+      if (center && (kindCentered != CENTERED::JST_MAT || !fineLevel)) {
+        flowState->ComputeSpectralRadius(d.primitives.DeviceRead());
+      }
       if (jstFamily || msw) flowState->ComputeSensor(d.primitives.DeviceRead(), msw);
       if (jstFamily && kindCentered != CENTERED::JST_KE) {
         flowState->ComputeLaplacian(d.solution.DeviceRead(), d.primitives.DeviceRead());
@@ -2449,8 +2459,10 @@ void CFVMFlowSolverBase<V, R>::PrepareImplicitOnDevice(CGeometry* geometry, CCon
     flowState->SetWallMomentumOldToZero(d.solutionOld.DeviceData());
 
     /*--- Vol/dt in the diagonal, right hand side, initial guess, norms. ---*/
+    /*--- The coarse levels add the truncation error of the multigrid to the residual. ---*/
     deviceNorms = flowState->PrepareImplicitSystem(Jacobian.DeviceBlockArrays().d, LinSysRes.GetDevicePointer(),
-                                                   LinSysSol.GetDevicePointer());
+                                                   LinSysSol.GetDevicePointer(),
+                                                   MGLevel == MESH_0 ? nullptr : flowState->TruncError());
     edgeAssembledOnDevice = false;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
@@ -2522,7 +2534,8 @@ void CFVMFlowSolverBase<V, R>::DeviceExplicitIteration(CGeometry* geometry, CCon
 
     const double alpha = (scheme == RUNGE_KUTTA_EXPLICIT) ? SU2_TYPE::GetValue(config->Get_Alpha_RKStep(iRKStep)) : 1.0;
     deviceNorms = flowState->ExplicitUpdate(d.solution.DeviceWrite(), d.solutionOld.DeviceRead(),
-                                            LinSysRes.GetDevicePointer(), alpha);
+                                            LinSysRes.GetDevicePointer(), alpha,
+                                            MGLevel == MESH_0 ? nullptr : flowState->TruncError());
     edgeResidualPending = false;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
@@ -2585,6 +2598,56 @@ template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::SolutionModifiedOnHost() {
   if (!flowState) return;
   SU2_OMP_SAFE_GLOBAL_ACCESS(deviceData->solution.HostModified();)
+}
+
+/*--- The multigrid cycle on the device (CMultiGridIntegration::MultiGrid_Cycle): the transfer operators work on the
+ *    device arrays of the levels. All of these are called by one thread (inside a safe global access). ---*/
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::PrepareDeviceMultigrid(CGeometry* geometry, CSolver** solvers, CConfig* config) {
+  InitDeviceState(geometry, config, solvers);
+}
+
+template <class V, ENUM_REGIME R>
+const double* CFVMFlowSolverBase<V, R>::MultigridSolutionRead() {
+  deviceData->solution.ToDevice();
+  return deviceData->solution.DeviceRead();
+}
+
+template <class V, ENUM_REGIME R>
+double* CFVMFlowSolverBase<V, R>::MultigridSolutionWrite() {
+  deviceData->solution.ToDevice();
+  return deviceData->solution.DeviceWrite();
+}
+
+template <class V, ENUM_REGIME R>
+double* CFVMFlowSolverBase<V, R>::MultigridSolutionOldWrite() {
+  deviceData->solutionOld.ToDevice();
+  return deviceData->solutionOld.DeviceWrite();
+}
+
+template <class V, ENUM_REGIME R>
+double* CFVMFlowSolverBase<V, R>::MultigridResidual(bool complete) {
+  /*--- After an explicit evaluation of the residual, the device has the edges and the host the rows of the boundary
+   *    points with the contributions of the boundary conditions: the rows are joined. ---*/
+  if (complete && edgeResidualPending) {
+    flowState->UploadResidualRows(&LinSysRes[0], LinSysRes.GetDevicePointer());
+    edgeResidualPending = false;
+  }
+  return LinSysRes.GetDevicePointer();
+}
+
+template <class V, ENUM_REGIME R>
+double* CFVMFlowSolverBase<V, R>::MultigridTruncError() {
+  return flowState->TruncError();
+}
+
+template <class V, ENUM_REGIME R>
+const double* CFVMFlowSolverBase<V, R>::MultigridDensity(size_t& stride) {
+  auto& prim = deviceData->primitives;
+  prim.ToDevice();
+  stride = nodes->GetPrimitive().cols();
+  return prim.DeviceRead() + prim_idx.Density();
 }
 #endif
 

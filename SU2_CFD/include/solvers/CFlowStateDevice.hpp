@@ -229,8 +229,18 @@ class CFlowStateDevice {
    * \param[in,out] diagonal - Device diagonal blocks of the matrix, nPoint blocks of nVar x nVar.
    * \param[in,out] residual - Device residual, replaced by the right hand side.
    * \param[out] increment - Device vector of the solution of the linear system, set to zero.
+   * \param[in,out] truncError - Device truncation error of the multigrid (TruncError(), coarse grids only, nullptr on
+   *            the finest grid): the right hand side is -(residual + truncation error), and where the time step is
+   *            zero it is set to zero, as the CPU does.
    */
-  ResidualNorms PrepareImplicitSystem(double* diagonal, double* residual, double* increment);
+  ResidualNorms PrepareImplicitSystem(double* diagonal, double* residual, double* increment,
+                                      double* truncError = nullptr);
+
+  /*!
+   * \brief Device array (nPoint x nVar, zero at first) with the truncation error of the multigrid (the forcing term
+   *        of the coarse grids), allocated by the first call.
+   */
+  double* TruncError();
 
   /*!
    * \brief Under-relaxation factor of every domain point (CEulerSolver::ComputeUnderRelaxationFactor), update of the
@@ -248,8 +258,10 @@ class CFlowStateDevice {
    * \param[in] solutionOld - Device old solution (the strong boundary conditions have been applied to it).
    * \param[in] residual - Device residual, with the contributions of the boundary conditions.
    * \param[in] alpha - Coefficient of the Runge-Kutta stage (1 for the explicit Euler scheme).
+   * \param[in] truncError - Device truncation error of the multigrid (coarse grids), added to the residual, or nullptr.
    */
-  ResidualNorms ExplicitUpdate(double* solution, const double* solutionOld, const double* residual, double alpha);
+  ResidualNorms ExplicitUpdate(double* solution, const double* solutionOld, const double* residual, double alpha,
+                               const double* truncError = nullptr);
 
   /*! \brief Rows of the old solution of the projected points, to the host and back (the symmetry planes and Euler
    *         walls read and modify them). */

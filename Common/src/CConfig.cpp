@@ -6013,7 +6013,9 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
   }
 
   /*--- Offloading of the flux and the Jacobian of the edges of the compressible flow solvers to the GPU. The device
-   * edge loop replaces the CPU one on the finest grid (the coarse multigrid levels keep using the CPU), the boundary
+   * edge loop replaces the CPU one on the finest grid and on the coarse multigrid levels (each level keeps its flow
+   * state on the device, the transfers of the cycle run there too; the environment variable SU2_GPU_MG_HOST=1 keeps
+   * the coarse levels on the CPU), the boundary
    * conditions, the time step and the other terms stay on the CPU and are joined with the device matrix and residual
    * (see CFVMFlowSolverBase::EdgeFluxResidual). It writes the residual and the Jacobian into the arrays of the GPU
    * linear solver, so everything that would make the host read, or write off-diagonal blocks of, the host matrix is
@@ -6106,6 +6108,10 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       reason = "OUTLIER_MITIGATION_PARAM is not supported.";
     } else if (GetGrid_Movement()) {
       reason = "grid movement is not supported.";
+    } else if (MGOptions.MG_Smooth_Output && GetnMGLevels() > 0 && std::getenv("SU2_GPU_MG_HOST") == nullptr) {
+      reason = "MG_SMOOTH_OUTPUT= YES is not supported with MGLEVEL > 0 (the norm of the smoothed correction of the "
+               "multigrid is not computed on the GPU), set the environment variable SU2_GPU_MG_HOST=1 to keep the "
+               "coarse levels on the CPU.";
     }
     if (!reason.empty()) {
       SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) is not available: " + reason, CURRENT_FUNCTION);

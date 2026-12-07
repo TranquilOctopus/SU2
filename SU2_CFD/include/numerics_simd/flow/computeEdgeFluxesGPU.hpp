@@ -209,6 +209,23 @@ inline bool CheckFluxesRequested() {
 }
 
 /*!
+ * \brief Whether the coarse multigrid levels keep running on the host (environment variable SU2_GPU_MG_HOST set to
+ *        something other than empty or 0, read once): the behaviour before the coarse levels were put on the device,
+ *        the finest grid exchanges its solution and residual with the host in every cycle. SU2_GPU_CHECK_MG (the check
+ *        of the transfer kernels against the host functions) and SU2_GPU_CHECK_FLUXES imply it.
+ */
+inline bool MultigridHostRequested() {
+  static const bool requested = [] {
+    auto set = [](const char* name) {
+      const char* env = std::getenv(name);
+      return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
+    };
+    return set("SU2_GPU_MG_HOST") || set("SU2_GPU_CHECK_MG") || set("SU2_GPU_CHECK_FLUXES");
+  }();
+  return requested;
+}
+
+/*!
  * \brief Whether the kernels of the check are also timed (environment variable SU2_GPU_EDGE_TIMING, as above).
  */
 inline bool EdgeTimingRequested() {

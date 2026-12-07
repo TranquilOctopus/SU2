@@ -130,8 +130,9 @@ class CTransitionDevice {
 
   /*! \brief Coarse solution from the fine solution (domain points), no-slip wall momentum set to
    *         density * 0, Euler wall projection, halo exchange. Mirrors SetRestricted_Solution.
-   *  \param[in] coarseDensity - Primitive density of the coarse points (one per point). */
-  void RestrictSolution(const double* fineSol, const double* coarseDensity, double* coarseSol);
+   *  \param[in] coarseDensity - Primitive density of the coarse points (one every densityStride values). */
+  void RestrictSolution(const double* fineSol, const double* coarseDensity, double* coarseSol,
+                        size_t densityStride = 1);
   /*! \brief fine LinSysRes += fine Res_TruncError at the domain points. Mirrors SetResidual_Term. */
   void AddResidualTerm(const double* fineTrunc, double* fineRes);
   /*! \brief Coarse Res_TruncError = factor * sum of the fine residuals of the children, momentum zeroed at the

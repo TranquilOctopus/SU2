@@ -27,13 +27,39 @@
 
 #include "../../include/integration/CMultiGridIntegration.hpp"
 #include "../../include/integration/CMultiGridDeviceCheck.hpp"
+#include "../../include/solvers/CMultigridDevice.hpp"
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 #include "../../../Common/include/toolboxes/printing_toolbox.hpp"
 #include "../../../Common/include/toolboxes/CMGProfile.hpp"
 #include <algorithm>
+#include <map>
+#include <memory>
 
 
 namespace {
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+/*!\cond PRIVATE
+ *  The device transfer operators of the transitions of the multigrid, made at the first cycle and kept (they belong to
+ *  the grids). All the threads call it, the transition is made by one of them. Not destroyed at exit, the CUDA
+ *  context goes away before the statics. \endcond */
+mg_gpu::CTransitionDevice& DeviceTransition(CGeometry* fine, CGeometry* coarse, CConfig* config) {
+  static auto* transitions = new std::map<const CGeometry*, std::unique_ptr<mg_gpu::CTransitionDevice>>();
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    auto& tr = (*transitions)[coarse];
+    if (!tr) {
+      tr = mg_gpu::MakeTransition(*fine, *coarse, *config);
+      if (!tr->HaloComplete()) {
+        SU2_MPI::Error("The multigrid on the device needs the device halo exchange of the fine and coarse grids, which "
+                       "is not complete for this partition. Set the environment variable SU2_GPU_MG_HOST=1 to keep the "
+                       "coarse levels on the host.", CURRENT_FUNCTION);
+      }
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  return *(*transitions)[coarse];
+}
+#endif
 
 /*!\cond PRIVATE
  *  Moves both damping factors from the cross-cycle EMA ratio: below LO scale up,
@@ -630,6 +656,23 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
     CSolver* solver_coarse = solver_container_coarse[Solver_Position];
     CNumerics** numerics_coarse = numerics_container[iZone][iInst][iMesh+1][Solver_Position];
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+    /*--- CUDA_OFFLOAD= FLUXES: when the flow state of both levels is on the device so are the transfer operators, the
+     *    solution and the residual do not go to the host. ---*/
+    const bool deviceCycle = (Solver_Position == FLOW_SOL) && solver_fine->MultigridOnDevice(config) &&
+                             solver_coarse->MultigridOnDevice(config);
+    mg_gpu::CTransitionDevice* tr = nullptr;
+    if (deviceCycle) {
+      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+        solver_coarse->PrepareDeviceMultigrid(geometry_coarse, solver_container_coarse, config);
+      }
+      END_SU2_OMP_SAFE_GLOBAL_ACCESS
+      tr = &DeviceTransition(geometry_fine, geometry_coarse, config);
+    }
+#else
+    constexpr bool deviceCycle = false;
+#endif
+
     /*--- Debug check of the device transfer kernels, does nothing unless SU2_GPU_CHECK_MG is set. ---*/
     mgcheck::Checker chk(Solver_Position == FLOW_SOL, solver_fine, solver_coarse, geometry_fine, geometry_coarse,
                          config, iMesh);
@@ -652,8 +695,9 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
       Space_Integration(geometry_fine, solver_container_fine, numerics_fine, config, iMesh, NO_RK_ITER, RunTime_EqSystem);
     }
 
-    /*--- The restriction reads the residual of the fine grid on the host (CUDA_OFFLOAD= FLUXES). ---*/
-    {
+    /*--- The restriction reads the residual of the fine grid on the host (CUDA_OFFLOAD= FLUXES), unless the cycle runs
+     *    on the device. ---*/
+    if (!deviceCycle) {
       mgprof::Scope profScope(mgprof::SYNC, iMesh);
       solver_fine->SyncHostResidual();
     }
@@ -664,7 +708,18 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
-    {
+    if (deviceCycle) {
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+      mgprof::Scope profScope(mgprof::T_FORCING, iMesh);
+      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+        /*--- The residual of the device with the boundary rows that the host conditions modified, plus the
+         *    truncation error (it is zero on the finest grid). ---*/
+        double* residual = solver_fine->MultigridResidual(true);
+        if (iMesh > MESH_0) tr->AddResidualTerm(solver_fine->MultigridTruncError(), residual);
+      }
+      END_SU2_OMP_SAFE_GLOBAL_ACCESS
+#endif
+    } else {
       mgprof::Scope profScope(mgprof::T_FORCING, iMesh);
       chk.Pre(mgcheck::Op::RESIDUAL_TERM);
       SetResidual_Term(geometry_fine, solver_fine);
@@ -674,12 +729,23 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
     /*--- Compute $r_(k+1) = F_(k+1)(I^(k+1)_k u_k)$ ---*/
 
     /*--- The restriction reads the solution of the fine grid on the host (CUDA_OFFLOAD= FLUXES). ---*/
-    {
+    if (!deviceCycle) {
       mgprof::Scope profScope(mgprof::SYNC, iMesh);
       solver_fine->SyncHostSolution();
     }
 
-    {
+    if (deviceCycle) {
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+      mgprof::Scope profScope(mgprof::T_RESTRICT, iMesh);
+      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+        size_t densityStride = 1;
+        const double* density = solver_coarse->MultigridDensity(densityStride);
+        tr->RestrictSolution(solver_fine->MultigridSolutionRead(), density, solver_coarse->MultigridSolutionWrite(),
+                             densityStride);
+      }
+      END_SU2_OMP_SAFE_GLOBAL_ACCESS
+#endif
+    } else {
       mgprof::Scope profScope(mgprof::T_RESTRICT, iMesh);
       chk.Pre(mgcheck::Op::RESTRICT);
       SetRestricted_Solution(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
@@ -699,7 +765,16 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
 
     /*--- Compute $P_(k+1) = I^(k+1)_k(r_k) - r_(k+1) ---*/
 
-    {
+    if (deviceCycle) {
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+      mgprof::Scope profScope(mgprof::T_FORCING, iMesh);
+      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+        tr->ForcingTerm(SU2_TYPE::GetValue(config->GetDamp_Res_Restric()), solver_fine->MultigridResidual(false),
+                        solver_coarse->MultigridResidual(true), solver_coarse->MultigridTruncError());
+      }
+      END_SU2_OMP_SAFE_GLOBAL_ACCESS
+#endif
+    } else {
       mgprof::Scope profScope(mgprof::T_FORCING, iMesh);
       chk.Pre(mgcheck::Op::FORCING);
       SetForcing_Term(solver_fine, solver_coarse, geometry_fine, geometry_coarse, config, iMesh+1);
@@ -729,32 +804,64 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
     /*--- Compute prolongated solution, and smooth the correction $u^(new)_k = u_k +
           Smooth(I^k_(k+1)(u_(k+1)-I^(k+1)_k u_k))$ ---*/
 
-    {
-      mgprof::Scope profScope(mgprof::T_PROLONG, iMesh);
-      chk.Pre(mgcheck::Op::PROLONG);
-      GetProlongated_Correction(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
-      chk.Post(mgcheck::Op::PROLONG);
-    }
-
     const auto& mgOpts = config->GetMGOptions();
-    {
-      mgprof::Scope profScope(mgprof::T_SMOOTH, iMesh);
-      chk.Pre(mgcheck::Op::SMOOTH);
-      SmoothProlongated_Correction(RunTime_EqSystem, solver_fine, geometry_fine, mgOpts.MG_CorrecSmooth[iMesh], mgOpts.MG_Smooth_Coeff, config, iMesh);
-      chk.Post(mgcheck::Op::SMOOTH, SU2_TYPE::GetValue(mgOpts.MG_Smooth_Coeff), mgOpts.MG_CorrecSmooth[iMesh]);
-    }
 
-    {
-      mgprof::Scope profScope(mgprof::T_SETCORR, iMesh);
-      chk.Pre(mgcheck::Op::SETCORR);
-      SetProlongated_Correction(solver_fine, geometry_fine, config, iMesh);
-      chk.Post(mgcheck::Op::SETCORR, SU2_TYPE::GetValue(config->GetDamp_Correc_Prolong()));
-    }
+    if (deviceCycle) {
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+      {
+        mgprof::Scope profScope(mgprof::T_PROLONG, iMesh);
+        BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+          tr->ProlongCorrection(solver_fine->MultigridSolutionRead(), solver_coarse->MultigridSolutionRead(),
+                                solver_coarse->MultigridSolutionOldWrite(), solver_fine->MultigridResidual(false));
+        }
+        END_SU2_OMP_SAFE_GLOBAL_ACCESS
+      }
+      {
+        mgprof::Scope profScope(mgprof::T_SMOOTH, iMesh);
+        BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+          if (mgOpts.MG_CorrecSmooth[iMesh] > 0) {
+            tr->SmoothCorrection(mgOpts.MG_CorrecSmooth[iMesh], SU2_TYPE::GetValue(mgOpts.MG_Smooth_Coeff),
+                                 solver_fine->MultigridResidual(false));
+          }
+        }
+        END_SU2_OMP_SAFE_GLOBAL_ACCESS
+      }
+      {
+        mgprof::Scope profScope(mgprof::T_SETCORR, iMesh);
+        BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+          tr->SetCorrection(SU2_TYPE::GetValue(config->GetDamp_Correc_Prolong()), solver_fine->MultigridResidual(false),
+                            solver_fine->MultigridSolutionWrite());
+        }
+        END_SU2_OMP_SAFE_GLOBAL_ACCESS
+      }
+#endif
+    } else {
+      {
+        mgprof::Scope profScope(mgprof::T_PROLONG, iMesh);
+        chk.Pre(mgcheck::Op::PROLONG);
+        GetProlongated_Correction(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
+        chk.Post(mgcheck::Op::PROLONG);
+      }
 
-    /*--- The correction was added to the solution on the host (CUDA_OFFLOAD= FLUXES). ---*/
-    {
-      mgprof::Scope profScope(mgprof::SYNC, iMesh);
-      solver_fine->SolutionModifiedOnHost();
+      {
+        mgprof::Scope profScope(mgprof::T_SMOOTH, iMesh);
+        chk.Pre(mgcheck::Op::SMOOTH);
+        SmoothProlongated_Correction(RunTime_EqSystem, solver_fine, geometry_fine, mgOpts.MG_CorrecSmooth[iMesh], mgOpts.MG_Smooth_Coeff, config, iMesh);
+        chk.Post(mgcheck::Op::SMOOTH, SU2_TYPE::GetValue(mgOpts.MG_Smooth_Coeff), mgOpts.MG_CorrecSmooth[iMesh]);
+      }
+
+      {
+        mgprof::Scope profScope(mgprof::T_SETCORR, iMesh);
+        chk.Pre(mgcheck::Op::SETCORR);
+        SetProlongated_Correction(solver_fine, geometry_fine, config, iMesh);
+        chk.Post(mgcheck::Op::SETCORR, SU2_TYPE::GetValue(config->GetDamp_Correc_Prolong()));
+      }
+
+      /*--- The correction was added to the solution on the host (CUDA_OFFLOAD= FLUXES). ---*/
+      {
+        mgprof::Scope profScope(mgprof::SYNC, iMesh);
+        solver_fine->SolutionModifiedOnHost();
+      }
     }
 
     /*--- Solution post-smoothing in the prolongated grid. ---*/

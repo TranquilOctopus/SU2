@@ -676,6 +676,36 @@ public:
   virtual const double* GetEdgeMassFluxDevice() { return nullptr; }
 
   /*!
+   * \brief CUDA_OFFLOAD= (FLUXES), multigrid: whether the flow state of this level (finest or coarse) lives on the
+   *        device and the multigrid cycle may run its transfer operators there (see CMultiGridIntegration).
+   */
+  virtual bool MultigridOnDevice(const CConfig* config) const { return false; }
+
+  /*! \brief Creates the device flow state of this level (once), before the first transfer to or from it. */
+  virtual void PrepareDeviceMultigrid(CGeometry* geometry, CSolver** solvers, CConfig* config) {}
+
+  /*! \brief Device solution of this level, for reading. */
+  virtual const double* MultigridSolutionRead() { return nullptr; }
+
+  /*! \brief Device solution of this level, for writing (the device copy becomes the current one). */
+  virtual double* MultigridSolutionWrite() { return nullptr; }
+
+  /*! \brief Device old solution of this level, for writing. */
+  virtual double* MultigridSolutionOldWrite() { return nullptr; }
+
+  /*!
+   * \brief Device residual of this level. With complete = true the rows that the host boundary conditions modified
+   *        are uploaded first (after an explicit evaluation of the residual), so the array is the full residual.
+   */
+  virtual double* MultigridResidual(bool complete) { return nullptr; }
+
+  /*! \brief Device truncation error (forcing term) of this level, a coarse level only. */
+  virtual double* MultigridTruncError() { return nullptr; }
+
+  /*! \brief Density of the primitives of this level on the device, a stride apart (one value per point). */
+  virtual const double* MultigridDensity(size_t& stride) { stride = 1; return nullptr; }
+
+  /*!
    * \brief CUDA_OFFLOAD= (..., TURBULENCE): the eddy viscosity of all the points on the device, when the turbulence
    *        model keeps it there (the flow state reads it without an upload), null if the host one is the current one.
    */

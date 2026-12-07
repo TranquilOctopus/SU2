@@ -395,11 +395,14 @@ class CFVMFlowSolverBase : public CSolver {
   void EdgeFluxResidualOnDevice(const CGeometry* geometry, CConfig* config);
 
   /*!
-   * \brief Whether the edge loop of this solver runs on the device (CUDA_OFFLOAD= FLUXES, finest grid). It does not
-   *        with SU2_GPU_CHECK_FLUXES: the check needs the CPU loop, and the run continues with its result.
+   * \brief Whether the edge loop of this solver runs on the device (CUDA_OFFLOAD= FLUXES, the finest grid and the
+   *        coarse multigrid levels, which keep their own device flow state; SU2_GPU_MG_HOST keeps the coarse levels
+   *        on the host). It does not with SU2_GPU_CHECK_FLUXES: the check needs the CPU loop, and the run continues
+   *        with its result.
    */
   bool UseDeviceEdgeLoop(const CConfig* config) const {
-    return config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES) && (MGLevel == MESH_0) && !ef_device::CheckFluxesRequested();
+    return config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES) && !ef_device::CheckFluxesRequested() &&
+           (MGLevel == MESH_0 || !ef_device::MultigridHostRequested());
   }
 
   /*!
@@ -476,6 +479,18 @@ class CFVMFlowSolverBase : public CSolver {
   CFlowDeviceData* GetFlowDeviceData() override { return deviceData.get(); }
   flow_gpu::CFlowStateDevice* GetFlowStateDevice() override { return flowState.get(); }
   const double* GetEdgeMassFluxDevice() override { return edgeFluxDevice ? edgeFluxDevice->MassFluxDevice() : nullptr; }
+
+  /*--- The multigrid cycle on the device: the transfer operators read and write the device arrays of the levels. ---*/
+  bool MultigridOnDevice(const CConfig* config) const override {
+    return UseDeviceState(config) && !config->GetContinuous_Adjoint();
+  }
+  void PrepareDeviceMultigrid(CGeometry* geometry, CSolver** solvers, CConfig* config) override;
+  const double* MultigridSolutionRead() override;
+  double* MultigridSolutionWrite() override;
+  double* MultigridSolutionOldWrite() override;
+  double* MultigridResidual(bool complete) override;
+  double* MultigridTruncError() override;
+  const double* MultigridDensity(size_t& stride) override;
 #endif
 
   /*!

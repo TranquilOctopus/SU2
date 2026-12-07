@@ -123,7 +123,7 @@ class DevArray {
 
 __global__ void RestrictKernel(size_t nDomain, size_t nVar, size_t nDim, const unsigned long* cOuter,
                                const unsigned long* cIdx, const double* volF, const double* volC, const double* fine,
-                               const uint8_t* wall, const double* rho, double* coarse) {
+                               const uint8_t* wall, const double* rho, size_t rhoStride, double* coarse) {
   const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (c >= nDomain) return;
   double acc[MAXV];
@@ -137,7 +137,7 @@ __global__ void RestrictKernel(size_t nDomain, size_t nVar, size_t nDim, const u
   }
   /*--- No-slip wall: Solution(c, 1 + d) = density * 0.0. ---*/
   if (wall[c]) {
-    for (size_t d = 0; d < nDim; ++d) acc[1 + d] = __dmul_rn(rho[c], 0.0);
+    for (size_t d = 0; d < nDim; ++d) acc[1 + d] = __dmul_rn(rho[c * rhoStride], 0.0);
   }
   for (size_t v = 0; v < nVar; ++v) coarse[c * nVar + v] = acc[v];
 }
@@ -336,12 +336,13 @@ size_t CTransitionDevice::GetnVar() const { return impl->nVar; }
 bool CTransitionDevice::HaloComplete() const { return impl->haloOk; }
 size_t CTransitionDevice::GetBytes() const { return impl->bytes; }
 
-void CTransitionDevice::RestrictSolution(const double* fineSol, const double* coarseDensity, double* coarseSol) {
+void CTransitionDevice::RestrictSolution(const double* fineSol, const double* coarseDensity, double* coarseSol,
+                                         size_t densityStride) {
   auto& m = *impl;
   if (m.nCoarseDomain > 0) {
     RestrictKernel<<<Blocks(m.nCoarseDomain), BLOCK_SIZE>>>(
         m.nCoarseDomain, m.nVar, m.nDim, m.childOuter.get(), m.childIdx.get(), m.fineGeo.GetGeomView().volume,
-        m.coarseGeo.GetGeomView().volume, fineSol, m.wall.get(), coarseDensity, coarseSol);
+        m.coarseGeo.GetGeomView().volume, fineSol, m.wall.get(), coarseDensity, densityStride, coarseSol);
     gpuErrChk(cudaPeekAtLastError());
   }
   m.ProjectEulerWalls(coarseSol);
