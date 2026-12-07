@@ -164,6 +164,9 @@ void Checker::Pre(Op op) {
     if (first) {
       first = false;
       RankOf() = SU2_MPI::GetRank();
+      /*--- The table has to be built before Report is registered: handlers and destructors of statics run in the
+       *    reverse order of their registration. ---*/
+      Table();
       std::atexit(Report);
     }
     auto& st = States()[geoCoarse];

@@ -54,7 +54,8 @@ if get_option('enable-cuda')
                           'SU2_CFD/numerics_simd_gpu.cpp',
                           'SU2_CFD/numerics_sa_gpu.cpp',
                           'SU2_CFD/turb_sa_gpu.cpp',
-                          'SU2_CFD/flow_state_gpu.cpp'])
+                          'SU2_CFD/flow_state_gpu.cpp',
+                          'SU2_CFD/mg_device_gpu.cpp'])
   su2_cuda_test_args = ['-DSU2_GPU_CHECK_STALE']
   foreach arg : su2_cpp_args
     if arg.startswith('-D') or arg.startswith('-U')

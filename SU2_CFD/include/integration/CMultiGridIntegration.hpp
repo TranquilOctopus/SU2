@@ -66,6 +66,8 @@ public:
   unsigned long GetLevelStartIter() const override { return mg_ramp_level_start_iter; }
 
 private:
+  friend struct CMultiGridIntegrationTestAccess;
+
   /*!
    * \brief Perform a Full-Approximation Storage (FAS) Multigrid.
    * \param[in] geometry - Geometrical definition of the problem.
