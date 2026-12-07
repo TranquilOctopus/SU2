@@ -1,7 +1,7 @@
 /*!
- * ile CMultigridDeviceBuild.cpp
- * rief Host side construction of the device transition data of the multigrid, see CMultigridDevice.hpp.
- * ersion 8.6.0 "Harrier"
+ * \file CMultigridDeviceBuild.cpp
+ * \brief Host side construction of the device transition data of the multigrid, see CMultigridDevice.hpp.
+ * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
  *

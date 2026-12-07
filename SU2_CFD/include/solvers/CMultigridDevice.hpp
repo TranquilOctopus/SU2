@@ -1,7 +1,7 @@
 /*!
- * ile CMultigridDevice.hpp
- * rief Device copy of the agglomeration of a multigrid transition and the kernels of its transfer operators.
- * ersion 8.6.0 "Harrier"
+ * \file CMultigridDevice.hpp
+ * \brief Device copy of the agglomeration of a multigrid transition and the kernels of its transfer operators.
+ * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
  *

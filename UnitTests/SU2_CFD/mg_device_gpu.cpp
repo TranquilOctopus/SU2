@@ -1,7 +1,7 @@
 /*!
- * ile mg_device_gpu.cpp
- * rief Unit tests of the device multigrid transfer operators against the CPU functions.
- * ersion 8.6.0 "Harrier"
+ * \file mg_device_gpu.cpp
+ * \brief Unit tests of the device multigrid transfer operators against the CPU functions.
+ * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
  *

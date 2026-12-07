@@ -1,7 +1,7 @@
 /*!
- * ile CMultiGridDeviceCheck.hpp
- * rief Debug check of the device multigrid transfer kernels against the CPU functions (SU2_GPU_CHECK_MG).
- * ersion 8.6.0 "Harrier"
+ * \file CMultiGridDeviceCheck.hpp
+ * \brief Debug check of the device multigrid transfer kernels against the CPU functions (SU2_GPU_CHECK_MG).
+ * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
  *

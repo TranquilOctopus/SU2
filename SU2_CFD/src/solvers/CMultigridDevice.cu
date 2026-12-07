@@ -1,7 +1,7 @@
 /*!
- * ile CMultigridDevice.cu
- * rief Device kernels of the transfer operators of the multigrid, see CMultigridDevice.hpp.
- * ersion 8.6.0 "Harrier"
+ * \file CMultigridDevice.cu
+ * \brief Device kernels of the transfer operators of the multigrid, see CMultigridDevice.hpp.
+ * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
  *

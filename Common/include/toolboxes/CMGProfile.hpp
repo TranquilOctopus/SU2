@@ -84,7 +84,7 @@ inline int Flags() {
   return flags;
 }
 
-/*! rief Whether this thread records: the master thread of a run with the profile on. */
+/*! \brief Whether this thread records: the master thread of a run with the profile on. */
 inline bool Recording() { return Flags() != 0 && omp_get_thread_num() == 0; }
 
 /*! \brief Level the scopes without an explicit level are charged to (-1 outside of the multigrid cycle). */
