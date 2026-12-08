@@ -239,6 +239,14 @@ __global__ void PrepareSystemKernel(size_t nPoint, size_t nPointDomain, const do
   }
 }
 
+/*--- The solution rows of a list of points, compact. ---*/
+template <unsigned nVar>
+__global__ void GatherRowsKernel(size_t n, const unsigned long* point, const double* solution, double* rows) {
+  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  for (unsigned v = 0; v < nVar; ++v) rows[k * nVar + v] = solution[point[k] * nVar + v];
+}
+
 template <unsigned nVar>
 struct Limits {
   double lower[nVar], upper[nVar];
@@ -250,12 +258,12 @@ struct Limits {
 template <unsigned nVar, bool Conservative>
 __global__ void UpdateKernel(size_t nPointDomain, bool underRelaxation, double allowableRatio, double eps,
                              Limits<nVar> limits, const double* density, double* solution, const double* solutionOld,
-                             const double* increment, double* relaxation) {
+                             const double* increment, double* relaxation, size_t densityStride) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nPointDomain) return;
 
   double rho = 1.0;
-  if (Conservative) rho = density[i];
+  if (Conservative) rho = density[i * densityStride];
 
   double relax = 1.0;
   if (underRelaxation) {
@@ -658,15 +666,37 @@ void CScalarTurbDevice<nVar>::UpdateSolution(const double* increment, const Upda
     if (options.density != nullptr) {
       UpdateKernel<nVar, true><<<blocks, BLOCK_SIZE>>>(s.nPointDomain, options.underRelaxation, options.allowableRatio,
                                                        EPS, limits, options.density, s.solution.Get(),
-                                                       s.solutionOld.Get(), increment, s.underRelax.Get());
+                                                       s.solutionOld.Get(), increment, s.underRelax.Get(),
+                                                       options.densityStride);
     } else {
       UpdateKernel<nVar, false><<<blocks, BLOCK_SIZE>>>(s.nPointDomain, options.underRelaxation, options.allowableRatio,
                                                         EPS, limits, nullptr, s.solution.Get(), s.solutionOld.Get(),
-                                                        increment, s.underRelax.Get());
+                                                        increment, s.underRelax.Get(), 1);
     }
     gpuErrChk(cudaGetLastError());
   }
   s.geometry.GetHalo().Exchange(s.solution.Get(), nVar, nVar);
+}
+
+template <unsigned nVar>
+void CScalarTurbDevice<nVar>::SetHostRows(size_t n, const unsigned long* points) {
+  auto& s = *impl;
+  s.nRows = n;
+  if (n == 0) return;
+  s.rowPoint.Upload(points, n);
+  s.rowBuffer.Reserve(n * nVar);
+}
+
+template <unsigned nVar>
+void CScalarTurbDevice<nVar>::DownloadHostRows(double* compact) {
+  auto& s = *impl;
+  if (s.nRows == 0) return;
+  GatherRowsKernel<nVar><<<NumBlocks(s.nRows), BLOCK_SIZE>>>(s.nRows, s.rowPoint.Get(), s.solution.Get(),
+                                                             s.rowBuffer.Get());
+  gpuErrChk(cudaGetLastError());
+  DownloadArray(compact, s.rowBuffer.Get(), s.nRows * nVar * sizeof(double));
+  s.counters.rowsDown += s.nRows * nVar * sizeof(double);
+  s.bytesDown += s.nRows * nVar * sizeof(double);
 }
 
 template class CScalarTurbDevice<1>;

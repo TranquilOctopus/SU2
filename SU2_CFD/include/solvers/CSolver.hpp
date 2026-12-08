@@ -709,6 +709,12 @@ public:
    */
   virtual double* MultigridEddyViscosityDevice() { return nullptr; }
 
+  /*!
+   * \brief As MultigridEddyViscosityDevice, for the turbulent kinetic energy input of the primitives of this level
+   *        (SST). Null if the level has none.
+   */
+  virtual double* MultigridKineticEnergyDevice() { return nullptr; }
+
   /*! \brief Density of the primitives of this level on the device, a stride apart (one value per point). */
   virtual const double* MultigridDensity(size_t& stride) { stride = 1; return nullptr; }
 
@@ -717,6 +723,13 @@ public:
    *        model keeps it there (the flow state reads it without an upload), null if the host one is the current one.
    */
   virtual const double* GetEddyViscosityDevice() const { return nullptr; }
+
+  /*!
+   * \brief CUDA_OFFLOAD= (..., TURBULENCE): the turbulent kinetic energy (the first variable) of all the points on the
+   *        device, when the turbulence model keeps its solution there and the flow reads it (SST), null otherwise.
+   * \param[out] stride - Distance between the values of two points (the number of variables of the model).
+   */
+  virtual const double* GetKineticEnergyDevice(size_t& stride) const { stride = 1; return nullptr; }
 #endif
 
   /*!

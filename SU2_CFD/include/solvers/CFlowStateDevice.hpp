@@ -169,6 +169,17 @@ class CFlowStateDevice {
   void SetTurbulenceInputsDevice(const double* deviceMuT);
 
   /*!
+   * \brief As above, with the turbulent kinetic energy (SST) read from a device array of the solution of the model:
+   *        the first of every kineticEnergyStride values, a copy within the device (nothing if the setup has no
+   *        kinetic energy).
+   */
+  void SetTurbulenceInputsDevice(const double* deviceMuT, const double* deviceKineticEnergy,
+                                 size_t kineticEnergyStride);
+
+  /*! \brief Device array of the kinetic energy input (nPoint values), null if the problem has none (not SST). */
+  double* KineticEnergyDevice();
+
+  /*!
    * \brief The first width entries of every row of a device array of rows of rowLength values (the gradient of the
    *        primitives) of the stateRows points to the host array, which has the layout of the device one. The other
    *        entries of the rows of the host are not touched.

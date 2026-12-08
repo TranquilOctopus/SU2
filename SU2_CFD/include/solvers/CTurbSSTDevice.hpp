@@ -144,6 +144,30 @@ class CTurbSSTDevice : public turb_gpu::CScalarTurbDevice<2> {
    */
   void ComputeEddyViscosity(const FlowInputs& flow);
 
+  /*!
+   * \brief The flux of the vertices of a marker (AddGhostMarker) against the ghost state, added to the residual and to
+   *        the diagonal of the interior points (CScalarSolver::BoundaryFluxResidual with CScalarFlux_SST and the
+   *        convective, one sided options), and the bounded scalar correction of CScalarSolver::BoundedScalarBCFlux if
+   *        the options ask for it. An outlet takes k and omega of the interior point (Neumann).
+   * \param[in] edge - Options and constants of the flux (ScalarFluxOptions::BoundaryConvective).
+   */
+  void ApplyGhostFlux(size_t marker, const FlowInputs& flow, const EdgeInputs& edge,
+                      const ef_device::AssemblyTargets& targets);
+
+  /*!
+   * \brief Declares the domain points of a smooth no-slip wall marker (isothermal or heat flux), once.
+   * \param[in] nearestDistance - Distance of every point to its nearest neighbour (CVertex::GetNearestNeighborDistance).
+   * \return The index of the marker for ApplyWall.
+   */
+  size_t AddSSTWallMarker(size_t nPoint, const unsigned long* point, const double* nearestDistance);
+
+  /*!
+   * \brief The strong boundary condition of a smooth wall (CTurbSSTSolver::BC_HeatFlux_Wall): k = 0 and omega = 60 mu /
+   *        (rho beta_1 d^2) with the density and laminar viscosity of the flow at the point, in the solution and in the
+   *        old solution, the residual zero and, if implicit, both rows of the matrix deleted.
+   */
+  void ApplySSTWall(size_t marker, const FlowInputs& flow, const ef_device::AssemblyTargets& targets, bool implicit);
+
  private:
   struct SSTImpl;
   std::unique_ptr<SSTImpl> sst;

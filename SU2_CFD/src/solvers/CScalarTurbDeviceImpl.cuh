@@ -128,6 +128,9 @@ struct CScalarTurbDevice<nVar>::Impl {
   detail::DevBuf<double> partialSum, partialMax;
   detail::DevBuf<unsigned long> partialIdx;
   std::vector<double> shadowCflTurb, shadowCflFlow;
+  detail::DevBuf<unsigned long> rowPoint;   /*!< Points whose solution rows the host reads (SetHostRows). */
+  detail::DevBuf<double> rowBuffer;
+  size_t nRows = 0;
   TransferCounters counters;
 
   struct GhostMarker {

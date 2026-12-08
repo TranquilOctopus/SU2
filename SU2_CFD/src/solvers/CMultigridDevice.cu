@@ -169,6 +169,23 @@ __global__ void EddyViscosityKernel(size_t nDomain, const unsigned long* cOuter,
   coarse[c] = wall[c] ? 0.0 : acc;
 }
 
+/*--- The restriction of one variable of the solution (CSolver::MultigridRestriction: one division per coarse point,
+ *    w = volume * scale, acc = fma(w, fine, acc)), read from every stride-th value of the fine array. ---*/
+__global__ void KineticEnergyKernel(size_t nDomain, const unsigned long* cOuter, const unsigned long* cIdx,
+                                    const double* volF, const double* volC, const double* fine, size_t fineStride,
+                                    double* coarse) {
+  const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= nDomain) return;
+  double acc = 0.0;
+  const double scale = __ddiv_rn(1.0, volC[c]);
+  for (unsigned long k = cOuter[c]; k < cOuter[c + 1]; ++k) {
+    const size_t f = cIdx[k];
+    const double w = __dmul_rn(volF[f], scale);
+    acc = __fma_rn(w, fine[f * fineStride], acc);
+  }
+  coarse[c] = acc;
+}
+
 __global__ void ResidualTermKernel(size_t nDomain, size_t nVar, const double* trunc, double* res) {
   const size_t p = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (p >= nDomain) return;
@@ -372,6 +389,17 @@ void CTransitionDevice::RestrictEddyViscosity(const double* fineMuT, double* coa
     gpuErrChk(cudaPeekAtLastError());
   }
   if (m.haloOk) m.coarseGeo.GetHalo().Exchange(coarseMuT, 1, 1);
+}
+
+void CTransitionDevice::RestrictKineticEnergy(const double* fineSolution, size_t fineStride, double* coarseKineticEnergy) {
+  auto& m = *impl;
+  if (m.nCoarseDomain > 0) {
+    KineticEnergyKernel<<<Blocks(m.nCoarseDomain), BLOCK_SIZE>>>(
+        m.nCoarseDomain, m.childOuter.get(), m.childIdx.get(), m.fineGeo.GetGeomView().volume,
+        m.coarseGeo.GetGeomView().volume, fineSolution, fineStride, coarseKineticEnergy);
+    gpuErrChk(cudaPeekAtLastError());
+  }
+  if (m.haloOk) m.coarseGeo.GetHalo().Exchange(coarseKineticEnergy, 1, 1);
 }
 
 void CTransitionDevice::AddResidualTerm(const double* fineTrunc, double* fineRes) {

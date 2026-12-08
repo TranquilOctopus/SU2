@@ -145,15 +145,24 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
         coarseOnDevice = coarseOnDevice && solver_container[iZone][iInst][iMesh][FLOW_SOL]->MultigridOnDevice(config[iZone]);
       }
       /*--- Every coarse flow state has to exist (the multigrid cycle makes them). ---*/
-      std::vector<double*> coarseMuT(nMG + 1, nullptr);
+      std::vector<double*> coarseMuT(nMG + 1, nullptr), coarseKe(nMG + 1, nullptr);
+      /*--- SST: the flow states of the coarse levels also read the turbulent kinetic energy (the first variable of the
+       *    restricted solution). ---*/
+      size_t fineKeStride = 1;
+      const double* fineKe = solvers_fine[Solver_Position]->GetKineticEnergyDevice(fineKeStride);
       if (coarseOnDevice) {
         BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
           for (unsigned short iMesh = 1; iMesh <= nMG; iMesh++) {
             coarseMuT[iMesh] = solver_container[iZone][iInst][iMesh][FLOW_SOL]->MultigridEddyViscosityDevice();
+            if (fineKe != nullptr) {
+              coarseKe[iMesh] = solver_container[iZone][iInst][iMesh][FLOW_SOL]->MultigridKineticEnergyDevice();
+            }
           }
         }
         END_SU2_OMP_SAFE_GLOBAL_ACCESS
-        for (unsigned short iMesh = 1; iMesh <= nMG; iMesh++) coarseOnDevice = coarseOnDevice && (coarseMuT[iMesh] != nullptr);
+        for (unsigned short iMesh = 1; iMesh <= nMG; iMesh++) {
+          coarseOnDevice = coarseOnDevice && (coarseMuT[iMesh] != nullptr) && (fineKe == nullptr || coarseKe[iMesh] != nullptr);
+        }
       }
       if (coarseOnDevice) {
         std::vector<mg_gpu::CTransitionDevice*> transitions(nMG + 1, nullptr);
@@ -163,9 +172,16 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
         }
         BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
           const double* fineMuT = solvers_fine[Solver_Position]->GetEddyViscosityDevice();
+          const double* fineK = fineKe;
+          size_t kStride = fineKeStride;
           for (unsigned short iMesh = 0; iMesh < nMG; iMesh++) {
             transitions[iMesh]->RestrictEddyViscosity(fineMuT, coarseMuT[iMesh + 1]);
             fineMuT = coarseMuT[iMesh + 1];
+            if (fineK != nullptr) {
+              transitions[iMesh]->RestrictKineticEnergy(fineK, kStride, coarseKe[iMesh + 1]);
+              fineK = coarseKe[iMesh + 1];
+              kStride = 1;
+            }
           }
         }
         END_SU2_OMP_SAFE_GLOBAL_ACCESS

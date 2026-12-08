@@ -6134,32 +6134,48 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     }
   }
 
-  /*--- Offloading of the Spalart-Allmaras model of the compressible RANS solver to the GPU. The model runs device
-   * resident on the finest grid (gradient, limiter, edge fluxes, source, boundary conditions, linear system, update,
-   * eddy viscosity), the coarse multigrid levels keep the CPU path. It reads and writes the flow state that FLUXES
-   * keeps on the device, so FLUXES is required. What the device code does not do is an error: there is no silent
-   * fallback to the CPU. SA_OPTIONS= QCR2000 is not one of them: it only changes the viscous stress of the flow
-   * (ef::addQCR, in the flux kernel of the flow), the SA equation does not read it. ---*/
+  /*--- Offloading of the Spalart-Allmaras and of the Menter SST model of the compressible RANS solver to the GPU. The
+   * model runs device resident on the finest grid (gradient, limiter, edge fluxes, source, boundary conditions, linear
+   * system, update, eddy viscosity), the coarse multigrid levels keep the CPU path and get the eddy viscosity (and for
+   * SST the turbulent kinetic energy) restricted on the device. It reads and writes the flow state that FLUXES keeps on
+   * the device, so FLUXES is required. What the device code does not do is an error: there is no silent fallback to
+   * the CPU. SA_OPTIONS= QCR2000 is not one of them: it only changes the viscous stress of the flow (ef::addQCR, in
+   * the flux kernel of the flow), the SA equation does not read it. For SST the options V2003m and V1994m (with or
+   * without SUSTAINING) and DIMENSIONLESS_LIMIT are supported. ---*/
 
   if (GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE)) {
     string reason;
     const auto sa = GetSAParsedOptions();
+    const auto sst = GetSSTParsedOptions();
+    const bool modelSA = (Kind_Turb_Model == TURB_MODEL::SA), modelSST = (Kind_Turb_Model == TURB_MODEL::SST);
 
     if (!GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) {
       reason = "it requires CUDA_OFFLOAD= (GRADIENTS, LIMITERS, FLUXES, TURBULENCE), because the model reads and "
                "writes the flow state that FLUXES keeps on the GPU.";
     } else if (Kind_Solver != MAIN_SOLVER::RANS) {
       reason = "only the compressible RANS solver is supported (SOLVER= RANS).";
-    } else if (Kind_Turb_Model != TURB_MODEL::SA) {
-      reason = "only the Spalart-Allmaras model is supported (KIND_TURB_MODEL= SA), not SST or any other model.";
-    } else if (sa.version == SA_OPTIONS::EDW) {
+    } else if (!modelSA && !modelSST) {
+      reason = "only the Spalart-Allmaras (KIND_TURB_MODEL= SA) and the Menter SST (KIND_TURB_MODEL= SST) models are "
+               "supported.";
+    } else if (modelSA && sa.version == SA_OPTIONS::EDW) {
       reason = "the Edwards modification of SA (SA_OPTIONS= EDWARDS) is not supported.";
-    } else if (sa.comp) {
+    } else if (modelSA && sa.comp) {
       reason = "the compressibility correction of SA (SA_OPTIONS= COMPRESSIBILITY) is not supported.";
-    } else if (sa.rot) {
+    } else if (modelSA && sa.rot) {
       reason = "the rotation correction of SA (SA_OPTIONS= ROTATION) is not supported.";
-    } else if (sa.bc) {
+    } else if (modelSA && sa.bc) {
       reason = "the Bas-Cakmakcioglu transition model of SA (SA_OPTIONS= BCM) is not supported.";
+    } else if (modelSST && sst.production == SST_OPTIONS::V) {
+      reason = "the vorticity production of SST (SST_OPTIONS= VORTICITY) is not supported.";
+    } else if (modelSST && sst.production == SST_OPTIONS::KL) {
+      reason = "the Kato-Launder production of SST (SST_OPTIONS= KATO-LAUNDER) is not supported.";
+    } else if (modelSST && (sst.production == SST_OPTIONS::COMP_Wilcox || sst.production == SST_OPTIONS::COMP_Sarkar)) {
+      reason = "the compressibility corrections of SST (SST_OPTIONS= COMPRESSIBILITY-WILCOX or -SARKAR) are not "
+               "supported.";
+    } else if (modelSST && (sst.production == SST_OPTIONS::UQ || sst.uq)) {
+      reason = "the uncertainty quantification of SST (SST_OPTIONS= UQ) is not supported.";
+    } else if (modelSST && (GetBoolTurbomachinery() || GetBoolMixingPlaneInterface() || nMarker_Fluid_InterfaceBound > 0)) {
+      reason = "SST with turbomachinery, mixing planes or fluid interfaces is not supported.";
     } else if (Kind_HybridRANSLES != NO_HYBRIDRANSLES || SBSParam.StochasticBackscatter) {
       reason = "hybrid RANS/LES (DES, SA_EDDES, stochastic backscatter) is not supported.";
     } else if (Kind_Trans_Model != TURB_TRANS_MODEL::NONE) {

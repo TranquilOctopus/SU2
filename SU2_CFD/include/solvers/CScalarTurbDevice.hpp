@@ -102,6 +102,7 @@ struct TransferCounters {
   size_t cflUp = 0;            /*!< \brief Local CFL numbers (only when they changed). */
   size_t scalarsDown = 0;      /*!< \brief Partial results of the residual norms. */
   size_t stagedUp = 0;         /*!< \brief Flow data staged from the host (only without the flow device state). */
+  size_t rowsDown = 0;         /*!< \brief Solution rows of the boundary points (host boundary conditions of the flow). */
 };
 
 /*! \brief Staging buffers of host data that is not on the device, see CScalarTurbDevice::Stage. */
@@ -130,6 +131,7 @@ struct UpdateOptions {
   /*! \brief Density of the points (device array) for the conservative variables (SST: the transported variable is
    *         rho * solution), null for the others. */
   const double* density = nullptr;
+  size_t densityStride = 1;       /*!< \brief Distance between the densities of two points (a column of the primitives). */
 
   UpdateOptions() {
     lower.fill(std::numeric_limits<double>::lowest());
@@ -213,6 +215,15 @@ class CScalarTurbDevice {
 
   /*! \brief Copy of nPoint rows of the host solution to the device. */
   void UploadSolution(const double* host);
+
+  /*!
+   * \brief Declares the points whose solution rows the host reads every iteration (the boundary points: the boundary
+   *        conditions of the flow read the turbulent kinetic energy there), once.
+   */
+  void SetHostRows(size_t n, const unsigned long* points);
+
+  /*! \brief The solution rows of the points of SetHostRows to the host, compact (n x nVar values). */
+  void DownloadHostRows(double* compact);
 
   /*! \brief Copy of nPoint rows of the solution, of nPoint values of the eddy viscosity of the device, to the host. */
   void DownloadSolution(double* host);

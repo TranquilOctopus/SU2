@@ -182,6 +182,108 @@ __global__ void EdgeKernel(EdgeArgs a, const uint32_t* __restrict__ colorEdges, 
 }
 
 /*============================================================================================================
+ * Boundary conditions.
+ *============================================================================================================*/
+
+struct GhostArgs {
+  ScalarFluxOptions opt;
+  sf::ScalarFluxParams params;
+  turb_gpu::GhostKind kind;
+  size_t nVertex, nPrim;
+  const unsigned long* point;
+  const double* normal;      /*!< \brief nDim per vertex, outward. */
+  const double* ghostPrim;   /*!< \brief nPrim per vertex. */
+  const double* ghostSol;    /*!< \brief NVAR per vertex (far field, inlet). */
+  sf::ScalarNodesView scalar;
+  sf::FlowNodesView flow;
+  ef::MatrixView<su2double> coord, gridVel;
+  double* residual;
+  double* diagonal;
+};
+
+/*
+ * One thread per vertex of a marker: the flux between the interior point and a ghost state (the flat views of one row
+ * each: the ghost has no row in the matrix), the function of CScalarSolver::BoundaryFluxResidual. A point is once in a
+ * marker, so there are no races, and the markers are launched in the order of the CPU loop (a corner point of two
+ * markers receives the contributions in the same order). The convective flux alone is evaluated, which reads neither
+ * the blending function nor the gradient.
+ */
+template <size_t nDim, class Indices>
+__global__ void GhostKernel(GhostArgs a) {
+  const size_t v = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (v >= a.nVertex) return;
+  const unsigned long iPoint = a.point[v];
+
+  using Scheme = CScalarFlux_SST<double, Indices, nDim, NVAR>;
+  const Indices idx(nDim, 0);
+  const Scheme flux(a.params, idx);
+
+  /*--- The ghost state: a single row. An outlet copies k and omega of the interior point (Neumann). ---*/
+  double ghostValue[NVAR];
+  for (unsigned k = 0; k < NVAR; ++k) {
+    ghostValue[k] = (a.kind == turb_gpu::GhostKind::OUTLET) ? a.scalar.solution(iPoint, k) : a.ghostSol[v * NVAR + k];
+  }
+  sf::ScalarNodesView ghostScalar;
+  ghostScalar.solution = {ghostValue, NVAR};
+  sf::FlowNodesView ghostFlow;
+  ghostFlow.primitives = {a.ghostPrim + v * a.nPrim, a.nPrim};
+
+  const EdgeSide<sf::ScalarNodesView> side_i{a.scalar, &a.flow, a.coord, a.gridVel};
+  const EdgeSide<sf::ScalarNodesView> side_j{ghostScalar, &ghostFlow, a.coord, a.gridVel};
+
+  const ef::MatrixView<su2double> normals{a.normal, nDim};
+  const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(v), normals);
+
+  /*--- Bounded scalar: mass flux of the boundary (CScalarSolver::BoundedScalarBCFlux), added to the residual and the
+   *    diagonal before the flux. ---*/
+  double massFlux = 0.0;
+  if (a.opt.boundedScalar) {
+    const double density = a.flow.primitives(iPoint, idx.Density());
+    double dotProduct = 0.0;
+    for (size_t iDim = 0; iDim < nDim; ++iDim) dotProduct += ghostFlow.primitives(0, idx.Velocity() + iDim) * normal(iDim);
+    massFlux = density * dotProduct;
+    for (unsigned k = 0; k < NVAR; ++k) a.residual[iPoint * NVAR + k] += a.scalar.solution(iPoint, k) * (-massFlux);
+    if (a.opt.implicit) {
+      for (unsigned k = 0; k < NVAR; ++k) a.diagonal[iPoint * NVAR * NVAR + k * (NVAR + 1)] += -massFlux;
+    }
+  }
+
+  const auto res = flux.template ComputeFlux<gg::NoPreacc>(a.opt, iPoint, side_i, 0ul, side_j, normal, massFlux);
+
+  for (unsigned k = 0; k < NVAR; ++k) a.residual[iPoint * NVAR + k] += res.flux_i(k);
+  if (a.opt.implicit) {
+    for (unsigned r = 0; r < NVAR; ++r) {
+      for (unsigned c = 0; c < NVAR; ++c) a.diagonal[iPoint * NVAR * NVAR + r * NVAR + c] += res.jac_ii(r, c);
+    }
+  }
+}
+
+template <size_t nDim, class Indices>
+void LaunchGhost(const GhostArgs& a) {
+  if (a.nVertex == 0) return;
+  GhostKernel<nDim, Indices><<<NumBlocks(a.nVertex), BLOCK_SIZE>>>(a);
+  gpuErrChk(cudaGetLastError());
+}
+
+/*--- The values of the strong smooth wall condition: k = 0, omega = 60 mu / (rho beta_1 d^2) in the solution and in the
+ *    old solution (the expression of CTurbSSTSolver::BC_HeatFlux_Wall, pow(d, 2) is d * d). ---*/
+__global__ void WallValuesKernel(size_t n, const unsigned long* point, const double* nearest, PrimIdx idx,
+                                 const double* prim, size_t primLd, double beta1, double* solution,
+                                 double* solutionOld) {
+  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  const unsigned long p = point[k];
+  const double density = prim[p * primLd + idx.density];
+  const double laminarViscosity = prim[p * primLd + idx.laminarViscosity];
+  const double d = nearest[k];
+  const double omega = 60.0 * laminarViscosity / (density * beta1 * (d * d));
+  solutionOld[p * NVAR] = 0.0;
+  solutionOld[p * NVAR + 1] = omega;
+  solution[p * NVAR] = 0.0;
+  solution[p * NVAR + 1] = omega;
+}
+
+/*============================================================================================================
  * Source.
  *============================================================================================================*/
 
@@ -230,6 +332,8 @@ __global__ void SourceKernel(SourceArgs a) {
 struct CTurbSSTDevice::SSTImpl {
   Setup setup;
   DevBuf<double> F1, F2, CDkw;
+  /*--- Per wall marker (the index of the base class): the nearest neighbour distance of its points. ---*/
+  std::vector<std::unique_ptr<DevBuf<double>>> wallNearest;
 };
 
 namespace {
@@ -356,6 +460,69 @@ void CTurbSSTDevice::ComputeSourceResidual(const FlowInputs& flow, bool implicit
     gpuErrChk(cudaGetLastError());
     gpuErrChk(cudaDeviceSynchronize());
   });
+}
+
+void CTurbSSTDevice::ApplyGhostFlux(size_t iMarker, const FlowInputs& flow, const EdgeInputs& edge,
+                                    const ef_device::AssemblyTargets& targets) {
+  auto& s = *impl;
+  auto& m = *s.ghosts.at(iMarker);
+  if (m.n == 0) return;
+  if (edge.opt.dynamicGrid) throw std::runtime_error("CTurbSSTDevice::ApplyGhostFlux: dynamic grids have no kernel.");
+
+  const auto geom = s.geometry.GetGeomView();
+  GhostArgs a;
+  a.opt = edge.opt;
+  a.params = edge.params;
+  a.kind = m.kind;
+  a.nVertex = m.n;
+  a.nPrim = m.nPrim;
+  a.point = m.point.Get();
+  a.normal = m.normal.Get();
+  a.ghostPrim = m.prim.Get();
+  a.ghostSol = m.sol.Get();
+  a.scalar.solution = {s.solution.Get(), NVAR};
+  a.flow = s.FlowView(flow);
+  a.flow.primitives = flow.primitives;
+  a.coord = {geom.coord, geom.coordLd};
+  a.gridVel = {};
+  a.residual = targets.residual;
+  a.diagonal = targets.diagonal;
+
+  const bool inc = sst->setup.incompressible;
+  if (s.nDim == 2) {
+    if (inc) {
+      LaunchGhost<2, CIncEulerVariable::CIndices<unsigned short>>(a);
+    } else {
+      LaunchGhost<2, CEulerVariable::CIndices<unsigned short>>(a);
+    }
+  } else {
+    if (inc) {
+      LaunchGhost<3, CIncEulerVariable::CIndices<unsigned short>>(a);
+    } else {
+      LaunchGhost<3, CEulerVariable::CIndices<unsigned short>>(a);
+    }
+  }
+}
+
+size_t CTurbSSTDevice::AddSSTWallMarker(size_t nPoint, const unsigned long* point, const double* nearestDistance) {
+  const size_t index = Base::AddWallMarker(nPoint, point);
+  if (sst->wallNearest.size() <= index) sst->wallNearest.resize(index + 1);
+  sst->wallNearest[index].reset(new DevBuf<double>);
+  if (nPoint > 0) sst->wallNearest[index]->Upload(nearestDistance, nPoint);
+  return index;
+}
+
+void CTurbSSTDevice::ApplySSTWall(size_t iMarker, const FlowInputs& flow, const ef_device::AssemblyTargets& targets,
+                                  bool implicit) {
+  auto& s = *impl;
+  const size_t n = s.walls.at(iMarker)->n;
+  if (n == 0) return;
+  WallValuesKernel<<<NumBlocks(n), BLOCK_SIZE>>>(n, s.walls[iMarker]->point.Get(), sst->wallNearest.at(iMarker)->Get(),
+                                                 s.idx, flow.primitives.ptr, flow.primitives.ld,
+                                                 sst->setup.source.beta_1, s.solution.Get(), s.solutionOld.Get());
+  gpuErrChk(cudaGetLastError());
+  /*--- The residual of the points is zero and the two rows of the matrix are deleted. ---*/
+  Base::ApplyWall(iMarker, targets, implicit, false);
 }
 
 void CTurbSSTDevice::ComputeSourceOnly(const FlowInputs& flow, std::vector<double>& residual,

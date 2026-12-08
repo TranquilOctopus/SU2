@@ -872,6 +872,32 @@ void CFlowStateDevice::SetTurbulenceInputsDevice(const double* deviceMuT) {
   s.muTShadow.clear();
 }
 
+namespace {
+/*--- Every stride-th value of a device array to a contiguous one (the first variable of a model of several). ---*/
+__global__ void StridedCopyKernel(size_t n, const double* source, size_t stride, double* target) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) target[i] = source[i * stride];
+}
+}  // namespace
+
+void CFlowStateDevice::SetTurbulenceInputsDevice(const double* deviceMuT, const double* deviceKineticEnergy,
+                                                 size_t kineticEnergyStride) {
+  auto& s = *impl;
+  SetTurbulenceInputsDevice(deviceMuT);
+  if (s.kineticEnergy.size() == 0 || deviceKineticEnergy == nullptr || s.nPoint == 0) return;
+  StridedCopyKernel<<<Blocks(s.nPoint), BLOCK_SIZE>>>(s.nPoint, deviceKineticEnergy, kineticEnergyStride,
+                                                      s.kineticEnergy.get());
+  gpuErrChk(cudaGetLastError());
+  s.keShadow.clear();
+}
+
+double* CFlowStateDevice::KineticEnergyDevice() {
+  auto& s = *impl;
+  if (s.kineticEnergy.size() == 0) return nullptr;
+  s.keShadow.clear();
+  return s.kineticEnergy.get();
+}
+
 void CFlowStateDevice::DownloadGradientRows(const double* gradient, double* hostGradient, size_t rowLength,
                                             size_t width) {
   auto& s = *impl;

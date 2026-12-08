@@ -79,6 +79,57 @@ private:
   /*! \brief SU2_GPU_CHECK_TURB, after Postprocessing: the gradient, the blending functions, the cross diffusion and the
    *         eddy viscosity of the device against the host ones. */
   void CheckPostprocessingDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the iteration of the model on the device. The device holds the solution, the
+   *    old solution, the residual and the matrix, the host copies of the solution and of the eddy viscosity are
+   *    brought back only when something reads them (the multigrid restriction, the output), except the solution
+   *    rows of the boundary points, which the boundary conditions of the flow read (turbulent kinetic energy). ---*/
+
+  bool deviceRun = false;              /*!< \brief Whether this solver runs its iteration on the device. */
+  bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
+  bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
+  bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
+  bool hostResidualStale = false;      /*!< \brief The device residual (right hand side of the last system) is newer. */
+  CSolver* deviceFlowSolver = nullptr; /*!< \brief The flow solver of the finest grid (for the output sync). */
+  turb_gpu::FlowInputs deviceFlow;     /*!< \brief Flow data of the iteration that is running (device views). */
+  turb_gpu::EdgeInputs deviceEdge;     /*!< \brief Constants of the interior edge flux of the iteration. */
+  std::vector<long> deviceGhostSlot;   /*!< \brief Per marker: its ghost marker of the device (-1 if none). */
+  std::vector<long> deviceWallSlot;    /*!< \brief Per marker: its wall marker of the device (-1 if none). */
+  std::vector<std::vector<unsigned long>> deviceGhostVertex; /*!< \brief Per marker: the vertices that contribute. */
+  std::vector<double> ghostPrimStage, ghostSolStage; /*!< \brief Host staging of the ghost states. */
+  std::vector<size_t> reportedKindUp, reportedKindDown; /*!< \brief Totals at the last report, by kind. */
+  std::vector<unsigned long> hostRowPoints; /*!< \brief The boundary points whose solution the host keeps current. */
+  std::vector<double> hostRowStage;    /*!< \brief Host staging of their solution rows. */
+
+  /*! \brief Decides, once, whether the iteration runs on the device (CUDA_OFFLOAD= TURBULENCE, finest grid), and
+   *         ends the run if the problem is not one the device can solve. One thread. */
+  void DecideDeviceRun(CGeometry* geometry, CConfig* config);
+
+  /*! \brief Targets of the assembly: the device residual and matrix of the linear system. */
+  ef_device::AssemblyTargets DeviceTargets();
+
+  /*! \brief Creates the device state, uploads the host solution and blending function (first time). One thread. */
+  void StartDeviceRun(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! \brief CTurbSSTSolver::Preprocessing on the device: gradients, limiter, flow data, local CFL, vorticity. */
+  void DevicePreprocessing(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! \brief CTurbSSTSolver::Postprocessing on the device: gradient of the new solution, blending functions, eddy
+   *         viscosity. */
+  void DevicePostprocessing(CGeometry* geometry, CConfig* config);
+
+  /*! \brief Far field, inlet and outlet: the flux against the ghost state, as BoundaryFluxResidual does. */
+  void DeviceGhostBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short val_marker,
+                           turb_gpu::GhostKind kind);
+
+  /*! \brief The strong boundary condition of the smooth walls. */
+  void DeviceWallBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short val_marker);
+
+  /*! \brief CScalarSolver::ImplicitEuler_Iteration on the device: system, norms, linear solve, update. */
+  void DeviceImplicitIteration(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! \brief The solution rows of the boundary points to the host (the boundary conditions of the flow read them). */
+  void SyncHostBoundaryRows();
 #endif
 
   /*!
@@ -123,6 +174,33 @@ public:
    * \brief Destructor of the class.
    */
   ~CTurbSSTSolver() = default;
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the steps of the iteration that differ from the CPU solver. ---*/
+  void Set_OldSolution() override;
+  void SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iMesh,
+                    unsigned long Iteration) override;
+  void ImplicitEuler_Iteration(CGeometry* geometry, CSolver** solver_container, CConfig* config) override;
+
+  /*! \brief Brings the solution, the eddy viscosity (and the vorticity and strain rate of the flow) to the host. */
+  void SyncHostFlowState(const CConfig* config) override;
+
+  /*! \brief Brings the solution and the eddy viscosity to the host (the multigrid restriction), if they are stale. */
+  void SyncHostSolution() override;
+
+  const double* GetEddyViscosityDevice() const override {
+    return (deviceRun && deviceMuTValid && deviceSST) ? deviceSST->EddyViscosityData() : nullptr;
+  }
+
+  /*! \brief The turbulent kinetic energy is the first of the two variables of the solution on the device. */
+  const double* GetKineticEnergyDevice(size_t& stride) const override {
+    stride = 2;
+    return (deviceRun && deviceMuTValid && deviceSST) ? deviceSST->Solution() : nullptr;
+  }
+
+  /*! \brief CUDA_OFFLOAD_VERBOSE: the bytes of the model that crossed the bus in this iteration, by kind. */
+  void ReportDeviceTransfers(const CConfig* config, unsigned long iter) override;
+#endif
 
   /*!
    * \brief Restart residual and compute gradients.

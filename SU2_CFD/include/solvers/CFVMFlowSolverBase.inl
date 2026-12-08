@@ -2280,8 +2280,15 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
     if (deviceMuTRestricted) {
       /*--- Restricted from the finer level on the device (MultigridEddyViscosityDevice). ---*/
     } else if (deviceEddyViscosity != nullptr) {
-      /*--- The turbulence model keeps its eddy viscosity on the device: a copy within the device, no upload. ---*/
-      flowState->SetTurbulenceInputsDevice(deviceEddyViscosity);
+      /*--- The turbulence model keeps its eddy viscosity (and, for SST, its turbulent kinetic energy) on the device:
+       *    a copy within the device, no upload. ---*/
+      size_t keStride = 1;
+      const double* deviceKe = deviceKineticEnergy ? solvers[TURB_SOL]->GetKineticEnergyDevice(keStride) : nullptr;
+      if (deviceKineticEnergy && deviceKe == nullptr) {
+        SU2_MPI::Error("CUDA_OFFLOAD= (TURBULENCE): the turbulence model does not provide the turbulent kinetic energy "
+                       "on the device.", CURRENT_FUNCTION);
+      }
+      flowState->SetTurbulenceInputsDevice(deviceEddyViscosity, deviceKe, keStride);
     } else if (deviceTurbulent && solvers[TURB_SOL] != nullptr) {
       const auto* turbNodes = solvers[TURB_SOL]->GetNodes();
       deviceMuT.resize(nPoint);
@@ -2652,6 +2659,12 @@ double* CFVMFlowSolverBase<V, R>::MultigridEddyViscosityDevice() {
   double* ptr = flowState->MuTDevice();
   if (ptr != nullptr) deviceMuTRestricted = true;
   return ptr;
+}
+
+template <class V, ENUM_REGIME R>
+double* CFVMFlowSolverBase<V, R>::MultigridKineticEnergyDevice() {
+  if (!flowState || !deviceTurbulent || !deviceKineticEnergy) return nullptr;
+  return flowState->KineticEnergyDevice();
 }
 
 template <class V, ENUM_REGIME R>

@@ -493,6 +493,7 @@ class CFVMFlowSolverBase : public CSolver {
   double* MultigridResidual(bool complete) override;
   double* MultigridTruncError() override;
   double* MultigridEddyViscosityDevice() override;
+  double* MultigridKineticEnergyDevice() override;
   const double* MultigridDensity(size_t& stride) override;
 #endif
 

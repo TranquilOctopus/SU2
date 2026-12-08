@@ -136,6 +136,10 @@ class CTransitionDevice {
   /*! \brief Coarse eddy viscosity from the fine one: area weighted sum of the children, zero at the coarse no-slip
    *         walls, halo exchange. Mirrors CSingleGridIntegration::SetRestricted_EddyVisc. */
   void RestrictEddyViscosity(const double* fineMuT, double* coarseMuT);
+  /*! \brief Coarse turbulent kinetic energy (the first variable of the SST solution) from the fine one, which is
+   *         every fineStride-th value of a device array: volume weighted sum of the children as
+   *         CSolver::MultigridRestriction does it (no wall condition), halo exchange. */
+  void RestrictKineticEnergy(const double* fineSolution, size_t fineStride, double* coarseKineticEnergy);
   /*! \brief fine LinSysRes += fine Res_TruncError at the domain points. Mirrors SetResidual_Term. */
   void AddResidualTerm(const double* fineTrunc, double* fineRes);
   /*! \brief Coarse Res_TruncError = factor * sum of the fine residuals of the children, momentum zeroed at the
