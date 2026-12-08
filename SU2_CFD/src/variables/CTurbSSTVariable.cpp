@@ -27,6 +27,7 @@
 
 
 #include "../../include/variables/CTurbSSTVariable.hpp"
+#include "../../include/numerics/turbulent/turb_sst_functions.hpp"
 
 
 CTurbSSTVariable::CTurbSSTVariable(su2double kine, su2double omega, su2double mut, unsigned long npoint, unsigned long ndim, unsigned long nvar, const su2double* constants, CConfig *config)
@@ -55,34 +56,17 @@ CTurbSSTVariable::CTurbSSTVariable(su2double kine, su2double omega, su2double mu
 
 void CTurbSSTVariable::SetBlendingFunc(unsigned long iPoint, su2double val_viscosity,
                                        su2double val_dist, su2double val_density, TURB_TRANS_MODEL trans_model) {
-  su2double arg2, arg2A, arg2B, arg1;
-
   AD::StartPreacc();
   AD::SetPreaccIn(val_viscosity);  AD::SetPreaccIn(val_dist);
   AD::SetPreaccIn(val_density);
   AD::SetPreaccIn(Solution[iPoint], nVar);
   AD::SetPreaccIn(Gradient[iPoint], nVar, nDim);
 
-  /*--- Cross diffusion ---*/
+  /*--- Cross diffusion, F1 and F2 (the same function runs on the device). ---*/
 
-  CDkw(iPoint) = 0.0;
-  for (unsigned long iDim = 0; iDim < nDim; iDim++)
-    CDkw(iPoint) += Gradient(iPoint,0,iDim)*Gradient(iPoint,1,iDim);
-  CDkw(iPoint) *= 2.0*val_density*sigma_om2/Solution(iPoint,1);
-  CDkw(iPoint) = max(CDkw(iPoint), pow(10.0, -prod_lim_const));
-
-  /*--- F1 ---*/
-
-  arg2A = sqrt(Solution(iPoint,0))/(beta_star*Solution(iPoint,1)*val_dist+EPS*EPS);
-  arg2B = 500.0*val_viscosity / (val_density*val_dist*val_dist*Solution(iPoint,1)+EPS*EPS);
-  arg2 = max(arg2A, arg2B);
-  arg1 = min(arg2, 4.0*val_density*sigma_om2*Solution(iPoint,0) / (CDkw(iPoint)*val_dist*val_dist+EPS*EPS));
-  F1(iPoint) = tanh(pow(arg1, 4.0));
-
-  /*--- F2 ---*/
-
-  arg2 = max(2.0*arg2A, arg2B);
-  F2(iPoint) = tanh(pow(arg2, 2.0));
+  SSTBlendingFunctions(nDim, &Gradient(iPoint, 0, 0), &Gradient(iPoint, 1, 0), Solution(iPoint, 0),
+                       Solution(iPoint, 1), val_viscosity, val_dist, val_density, sigma_om2, beta_star,
+                       prod_lim_const, F1(iPoint), F2(iPoint), CDkw(iPoint));
 
   /*--- LM model for F1 ---*/
   if (trans_model == TURB_TRANS_MODEL::LM) {

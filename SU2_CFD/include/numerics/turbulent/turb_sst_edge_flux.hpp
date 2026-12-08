@@ -47,7 +47,15 @@ class CScalarFlux_SST
 
   using Base = CUpwScalarBase<Double, CScalarFlux_SST, FlowIndices, nDim, nVar>;
   using Int = typename Base::Int;
-  using Base::Base;
+
+  explicit CScalarFlux_SST(const CConfig& config) : Base(config) {}
+
+  /*!
+   * \brief Constructor from plain data, for the device. The constants of the model are fixed (see below).
+   * \param[in] p - Parameters of the discretization of the scalars.
+   * \param[in] idx - Flow indices.
+   */
+  SU2_HOST_DEVICE CScalarFlux_SST(const sf::ScalarFluxParams& p, const FlowIndices& idx) : Base(p, idx) {}
 
  private:
   /*--- Fixed regardless of SST_OPTIONS::version: only the production-limiter and source-term
@@ -72,9 +80,10 @@ class CScalarFlux_SST
   };
 
   template <class VariableType>
-  FORCEINLINE CCoefficients coefficients(const FlowIndices& idx, Int iPoint, const EdgeSide<VariableType>& side_i,
-                                         Int jPoint, const EdgeSide<VariableType>& side_j,
-                                         const CPair<Double>& rho) const {
+  SU2_HOST_DEVICE FORCEINLINE CCoefficients coefficients(const FlowIndices& idx, Int iPoint,
+                                                         const EdgeSide<VariableType>& side_i, Int jPoint,
+                                                         const EdgeSide<VariableType>& side_j,
+                                                         const CPair<Double>& rho) const {
     const Double mu_i = gatherVariables(iPoint, side_i.flowNodes->GetPrimitive(), idx.LaminarViscosity());
     const Double mu_j = gatherVariables(jPoint, side_j.flowNodes->GetPrimitive(), idx.LaminarViscosity());
     const Double muT_i = gatherVariables(iPoint, side_i.flowNodes->GetPrimitive(), idx.EddyViscosity());
@@ -131,8 +140,9 @@ class CScalarFlux_SST
    *       jac_ij and jac_jj.
    */
   template <size_t Size>
-  FORCEINLINE void coefficientJacobians(const ScalarFluxOptions& opt, const CCoefficients& D,
-                                        const Vector<Double, Size>& projGrad, EdgeResidual<Double, nVar>& res) const {
+  SU2_HOST_DEVICE FORCEINLINE void coefficientJacobians(const ScalarFluxOptions& opt, const CCoefficients& D,
+                                                        const Vector<Double, Size>& projGrad,
+                                                        EdgeResidual<Double, nVar>& res) const {
     const Double denom = pow(D.omega_i + D.omega_j, 2.0);
     const Double E_i = 2.0 * D.lambda_ij * D.omega_i / denom * projGrad(0);
     const Double E_j = 2.0 * D.lambda_ij * D.omega_j / denom * projGrad(0);

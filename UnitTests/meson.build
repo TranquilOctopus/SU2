@@ -55,6 +55,7 @@ if get_option('enable-cuda')
                           'SU2_CFD/limiters_gpu.cpp',
                           'SU2_CFD/numerics_simd_gpu.cpp',
                           'SU2_CFD/numerics_sa_gpu.cpp',
+                          'SU2_CFD/numerics_sst_gpu.cpp',
                           'SU2_CFD/turb_sa_gpu.cpp',
                           'SU2_CFD/flow_state_gpu.cpp',
                           'SU2_CFD/mg_device_gpu.cpp'])

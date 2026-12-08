@@ -28,6 +28,7 @@
 
 #include "../../../../Common/include/toolboxes/geometry_toolbox.hpp"
 #include "../scalar/scalar_sources.hpp"
+#include "turb_sst_functions.hpp"
 
 /*!
  * \class CSAVariables
@@ -836,6 +837,9 @@ class CSourcePieceWise_TurbSST final : public CNumerics {
   /*--- Ambient values for SST-SUST. ---*/
   const su2double kAmb, omegaAmb;
 
+  /*--- Constants of the source for the function that the device shares (see SSTSourceResidual). ---*/
+  const SSTSourceConstants sourceConstants;
+
   su2double F1_i, F2_i, CDkw_i;
   su2double Residual[2];
   su2double* Jacobian_i[2];
@@ -918,7 +922,9 @@ class CSourcePieceWise_TurbSST final : public CNumerics {
         alfa_2(constants[9]),
         prod_lim_const(constants[10]),
         kAmb(val_kine_Inf),
-        omegaAmb(val_omega_Inf) {
+        omegaAmb(val_omega_Inf),
+        sourceConstants{constants[4], constants[5], constants[6], constants[7], constants[8], constants[9],
+                        constants[10], val_kine_Inf, val_omega_Inf} {
     /*--- "Allocate" the Jacobian using the static buffer. ---*/
     Jacobian_i[0] = Jacobian_Buffer;
     Jacobian_i[1] = Jacobian_Buffer + 2;
@@ -972,6 +978,21 @@ class CSourcePieceWise_TurbSST final : public CNumerics {
     Density_i = V_i[idx.Density()];
     Laminar_Viscosity_i = V_i[idx.LaminarViscosity()];
     Eddy_Viscosity_i = V_i[idx.EddyViscosity()];
+
+    /*--- The base model (production from the strain rate, no transition model, not axisymmetric) is the function
+     * that the device runs. The variants of the production, the compressibility corrections, the UQ methodology, the
+     * transition model and the axisymmetric terms are below. ---*/
+    if (sstParsedOptions.production == SST_OPTIONS::NONE && !axisymmetric &&
+        config->GetKind_Trans_Model() != TURB_TRANS_MODEL::LM) {
+      SSTSourceResidual(sourceConstants, sstParsedOptions.version == SST_OPTIONS::V1994, sstParsedOptions.sust,
+                        Density_i, Eddy_Viscosity_i, ScalarVar_i[0], ScalarVar_i[1], F1_i, StrainMag_i, dist_i,
+                        Volume, Residual, Jacobian_Buffer);
+
+      AD::SetPreaccOut(Residual, nVar);
+      AD::EndPreacc();
+
+      return ResidualType<>(Residual, Jacobian_i, nullptr);
+    }
 
     Residual[0] = 0.0;
     Residual[1] = 0.0;

@@ -208,7 +208,8 @@ su2_cfd_src += files(['limiters/CLimiterDetails.cpp'])
 # computeLimitersGPU.cu (limiters). edgeFluxDeviceCheck.cu is the proof that the numerics of the compressible flow
 # edge fluxes (numerics_simd/flow) compile for the device, and what the unit tests run on it, it is not used by the
 # solver yet. saDeviceCheck.cu is the same for the Spalart-Allmaras numerics (scalar edge flux, source, eddy
-# viscosity, vorticity and strain rate).
+# viscosity, vorticity and strain rate), and sstDeviceCheck.cu for the Menter SST numerics (scalar edge flux,
+# blending functions, eddy viscosity and source).
 su2_cfd_cuda_src = []
 su2_cfd_cuda_args = []
 if get_option('enable-cuda')
@@ -217,6 +218,7 @@ if get_option('enable-cuda')
                              'limiters/computeLimitersGPU.cu',
                              'numerics_simd/edgeFluxDeviceCheck.cu',
                              'numerics/turbulent/saDeviceCheck.cu',
+                             'numerics/turbulent/sstDeviceCheck.cu',
                              'numerics_simd/computeEdgeFluxesGPU.cu',
                              'solvers/CFlowStateDevice.cu',
                              'solvers/CMultigridDevice.cu',

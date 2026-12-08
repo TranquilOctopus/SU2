@@ -62,11 +62,13 @@ struct ScalarNodesView {
   ef::Matrix3View<su2double> gradient;       /*!< \brief Gradient (diffusion). */
   ef::Matrix3View<su2double> gradRecon;      /*!< \brief Gradient used for reconstruction. */
   ef::MatrixView<su2double> limiter;
+  ef::VectorView<su2double> f1;              /*!< \brief First blending function (SST). */
 
   SU2_HOST_DEVICE const ef::MatrixView<su2double>& GetSolution() const { return solution; }
   SU2_HOST_DEVICE const ef::Matrix3View<su2double>& GetGradient() const { return gradient; }
   SU2_HOST_DEVICE const ef::Matrix3View<su2double>& GetGradient_Reconstruction() const { return gradRecon; }
   SU2_HOST_DEVICE const ef::MatrixView<su2double>& GetLimiter() const { return limiter; }
+  SU2_HOST_DEVICE const ef::VectorView<su2double>& GetF1blending() const { return f1; }
 };
 
 /*!
