@@ -225,7 +225,7 @@ void Report(const std::vector<Entry>& entries, int rank, const std::string& stag
   for (const auto& e : entries) {
     std::cout << " " << e.name << " " << e.domain.Rel();
     if (e.halo.nTotal > 0) std::cout << " [" << e.halo.Rel() << "]";
-    std::cout << " (bitwise " << e.domain.nBitwise << "/" << e.domain.nTotal << ")";
+    std::cout << " (bitwise " << e.domain.nBitwise << "/" << e.domain.nTotal << ", field max " << e.domain.fieldMax << ")";
     if (e.domain.nNonFinite + e.halo.nNonFinite) std::cout << " NON-FINITE";
     std::cout << ";";
   }
