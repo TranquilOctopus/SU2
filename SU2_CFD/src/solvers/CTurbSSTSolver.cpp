@@ -293,6 +293,16 @@ void CTurbSSTSolver::Postprocessing(CGeometry *geometry, CSolver **solver_contai
   }
 
   AD::EndNoSharedReading();
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- SU2_GPU_CHECK_TURB: the gradient, the blending functions and the eddy viscosity of the device against these. ---*/
+  if (turb_gpu::CheckTurbRequested() && (iMesh == MESH_0) && (geometry->GetnPoint() == nPoint)) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      CheckPostprocessingDevice(geometry, solver_container, config);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
 }
 
 void CTurbSSTSolver::Upwind_Residual(CGeometry* geometry, CSolver** solver_container, CNumerics**,
@@ -305,6 +315,16 @@ void CTurbSSTSolver::Upwind_Residual(CGeometry* geometry, CSolver** solver_conta
   DispatchScheme<CScalarFlux_SST, 2>(config, [&](auto tag) {
     EdgeFluxResidual<typename decltype(tag)::type>(geometry, solver_container, config, opt);
   });
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- SU2_GPU_CHECK_TURB: the edge fluxes of the device against the ones of the host. ---*/
+  if (turb_gpu::CheckTurbRequested() && (iMesh == MESH_0)) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      CheckEdgeResidualDevice(geometry, solver_container, config);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
 }
 
 void CTurbSSTSolver::BoundaryFlux(CGeometry* geometry, CSolver** solver_container, CConfig* config,
@@ -407,6 +427,16 @@ void CTurbSSTSolver::Source_Residual(CGeometry *geometry, CSolver **solver_conta
   if (config->GetPyCustomSource()) {
     CustomSourceResidual(geometry, solver_container, numerics_container, config, iMesh);
   }
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- SU2_GPU_CHECK_TURB: the edge fluxes and the source of the device against the ones of the host. ---*/
+  if (turb_gpu::CheckTurbRequested() && (iMesh == MESH_0)) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      CheckResidualDevice(geometry, solver_container, config);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
 
 }
 

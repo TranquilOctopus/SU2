@@ -27,6 +27,10 @@
 
 #pragma once
 
+#include <memory>
+#include <string>
+
+#include "CTurbSSTDevice.hpp"
 #include "CTurbSolver.hpp"
 
 /*!
@@ -39,6 +43,43 @@ class CTurbSSTSolver final : public CTurbSolver {
 private:
   su2double constants[11] = {0.0}; /*!< \brief Constants for the model. */
   SST_ParsedOptions sstParsedOptions;
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*!< rief Kernels and state of the SST model on the device (finest grid), created by the first call of
+   * ResidualOnDevice (or of the SU2_GPU_CHECK_TURB check). */
+  std::unique_ptr<sst_gpu::CTurbSSTDevice> deviceSST;
+
+  /*!< rief SU2_GPU_CHECK_TURB: number of checks made, and whether the reason for not checking was printed. */
+  unsigned long turbChecks = 0;
+  bool turbCheckReported = false;
+
+  /*!
+   * rief Whether the kernels of the device can run this problem, and if not why (what the kernels do not have).
+   */
+  bool DeviceSupported(const CGeometry* geometry, const CConfig* config, std::string& why) const;
+
+  /*! rief Creates deviceSST (maps, colours, geometry arrays), once. */
+  void InitDeviceSST(const CGeometry* geometry, const CConfig* config);
+
+  /*!
+   * rief Gradients, limiter, vorticity, edge fluxes (and the source if withSource) and time step of the current host
+   *        state, evaluated on the device into the device copies of the residual and the matrix.
+   * eturn False if the problem has no kernels.
+   */
+  bool ResidualOnDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config, bool withSource);
+
+  /*! rief SU2_GPU_CHECK_TURB, after the edge loop: the gradients, the limiter, the vorticity, and the edge residual and
+   *         matrix blocks of the device against the host ones. */
+  void CheckEdgeResidualDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! rief SU2_GPU_CHECK_TURB, after the source: the residual and diagonal with the source, the source alone, the time
+   *         step and Vol/dt. */
+  void CheckResidualDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! rief SU2_GPU_CHECK_TURB, after Postprocessing: the gradient, the blending functions, the cross diffusion and the
+   *         eddy viscosity of the device against the host ones. */
+  void CheckPostprocessingDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+#endif
 
   /*!
    * \brief Compute nu tilde from the wall functions.

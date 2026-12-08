@@ -17,6 +17,9 @@
  *          (device resident: the solution, the old solution, the boundary conditions, the right hand side and norms
  *          of the linear system, the clipped and under-relaxed update, the halo exchange and the eddy viscosity). It is
  *          also used by the unit tests and by the SU2_GPU_CHECK_TURB debug comparison of CTurbSASolver.
+ *
+ *          The model independent part (state, system, update, transfers) is turb_gpu::CScalarTurbDevice<1>, which the
+ *          SST model (sst_gpu::CTurbSSTDevice, two equations) shares.
  * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
@@ -49,18 +52,25 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <memory>
 #include <vector>
 
-#include "../../../Common/include/geometry/CGeometryDevice.hpp"
-#include "../numerics/scalar/scalar_edge_data.hpp"
-#include "../numerics/scalar/scalar_edge_flux.hpp"
+#include "CScalarTurbDevice.hpp"
 #include "../numerics/turbulent/turb_sa_edge_flux.hpp"
-#include "../numerics_simd/flow/computeEdgeFluxesGPU.hpp"
 
 namespace sa_gpu {
+
+/*--- The types that the model independent part defines (the names that the solver and the tests have always used). ---*/
+using turb_gpu::CheckTurbRequested;
+using turb_gpu::DownloadArray;
+using turb_gpu::EdgeInputs;
+using turb_gpu::FlowInputs;
+using turb_gpu::GhostKind;
+using turb_gpu::KernelTimes;
+using turb_gpu::ResidualNorm;
+using turb_gpu::Slot;
+using turb_gpu::TransferCounters;
+using turb_gpu::TurbTimingRequested;
 
 /*! \brief Variants of the SA source that have a kernel (the policies of CSourceBase_TurbSA). */
 enum class Variant { BASELINE, NEGATIVE, EDWARDS };
@@ -77,63 +87,13 @@ struct Setup {
 };
 
 /*!
- * \brief Data of the flow that the kernels read, views of DEVICE arrays (the layouts of the host containers: see
- *        ef::makeMatrixView and ef::makeMatrix3View).
- */
-struct FlowInputs {
-  ef::MatrixView<su2double> primitives;   /*!< \brief Primitive variables of all the points. */
-  ef::Matrix3View<su2double> gradPrim;    /*!< \brief Gradient of the primitives (viscous): velocity gradient. */
-  ef::Matrix3View<su2double> gradRecon;   /*!< \brief Reconstruction gradient (only if the velocity is reconstructed). */
-  ef::MatrixView<su2double> limiter;      /*!< \brief Limiter of the primitives (only with a point limiter of the flow). */
-  unsigned short nPrimVarGrad = 0;        /*!< \brief Number of primitives that have a gradient. */
-  const double* edgeMassFlux = nullptr;   /*!< \brief Mass flux of the edges (only for the bounded scalar). */
-  const double* deltaTime = nullptr;      /*!< \brief Time step of the flow (all points). */
-};
-
-/*! \brief Flags and constants of one evaluation of the edge flux (those of CTurbSASolver::Upwind_Residual). */
-struct EdgeInputs {
-  ScalarFluxOptions opt;           /*!< \brief Interior options, see ScalarFluxOptions::Interior. */
-  sf::ScalarFluxParams params;     /*!< \brief Discretization (limiter of the scalar already resolved: NONE when frozen). */
-};
-
-/*! \brief Boundaries whose flux is that of the interior point against a ghost state (CTurbSASolver::BC_Far_Field,
- *         BC_Inlet and BC_Outlet): convective only, one sided. */
-enum class GhostKind { FAR_FIELD, INLET, OUTLET };
-
-/*! \brief Residual norm of the right hand side of the system (one equation): the sum of squares and the maximum of the
- *         absolute value over the domain points of this rank, and the first point where the maximum is. */
-struct ResidualNorm {
-  double sumSquares = 0.0, maximum = 0.0;
-  unsigned long point = 0;
-};
-
-/*! \brief Bytes copied between the host and the device by CTurbSADevice, by kind. */
-struct TransferCounters {
-  size_t solutionUp = 0;       /*!< \brief Solution of the host (first iteration, restarts, checks). */
-  size_t solutionDown = 0;     /*!< \brief Solution (multigrid restriction, output). */
-  size_t eddyViscosityDown = 0;/*!< \brief Eddy viscosity (multigrid restriction, output). */
-  size_t vorticityDown = 0;    /*!< \brief Vorticity and strain rate (output). */
-  size_t boundaryUp = 0;       /*!< \brief Flow primitives and nu tilde of the ghost states of the boundaries. */
-  size_t cflUp = 0;            /*!< \brief Local CFL numbers (only when they changed). */
-  size_t scalarsDown = 0;      /*!< \brief Partial results of the residual norms. */
-  size_t stagedUp = 0;         /*!< \brief Flow data staged from the host (only without the flow device state). */
-};
-
-/*! \brief Staging buffers of host data that is not on the device, see CTurbSADevice::Stage. */
-enum class Slot { PRIMITIVES, GRAD_PRIM, GRAD_RECON, LIMITER, MASS_FLUX, DELTA_TIME, NUM_SLOTS };
-
-/*! \brief Milliseconds of the kernels of the last calls (CUDA events), see CTurbSADevice::SetTiming. */
-struct KernelTimes {
-  float vorticityStrain = 0.0f, edge = 0.0f, source = 0.0f, eddyViscosity = 0.0f, timeStep = 0.0f, diagonal = 0.0f;
-  std::vector<float> perColor;  /*!< \brief Milliseconds of each colour of the last edge sweep. */
-};
-
-/*!
  * \class CTurbSADevice
  * \brief See the description of the file. One object per finest grid and rank. Not thread safe: call from one thread.
  */
-class CTurbSADevice {
+class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
  public:
+  using Base = turb_gpu::CScalarTurbDevice<1>;
+
   /*!
    * \param[in] geometry - Device copy of the finest grid (volumes, edge normals, coordinates).
    * \param[in] setup - Model and problem.
@@ -151,67 +111,19 @@ class CTurbSADevice {
                 const unsigned long* node1, const uint32_t* edgeToLower, const std::vector<ef_device::EdgeColor>& colors,
                 const double* wallDistance, const double* roughness, bool separateReconGradient);
   ~CTurbSADevice();
-  CTurbSADevice(const CTurbSADevice&) = delete;
-  CTurbSADevice& operator=(const CTurbSADevice&) = delete;
 
   const Setup& GetSetup() const;
-  size_t NumColors() const;
-  bool ColoringRebuilt() const;
 
-  /*--- Device arrays of the state (nPoint rows, all the points): the solution nu tilde, its gradient (point, variable,
-   *    dimension: ld = nDim) and the one used for reconstruction (the same array unless it is separate), the limiter,
-   *    and the results of the kernels. ---*/
-  double* Solution();
-  double* Gradient();
-  double* GradRecon();
-  double* Limiter();
-  const double* Vorticity() const;      /*!< \brief 3 values per point. */
-  const double* StrainMag() const;
-  const double* EddyViscosity() const;
-  const double* DeltaTime() const;      /*!< \brief Time step of the SA equation (domain points). */
   const double* SourceDistance() const; /*!< \brief Wall distance plus 0.03 times the roughness. */
-
-  /*! \brief Copy of nPoint values of the host solution to the device. */
-  void UploadSolution(const double* host);
-
-  /*! \brief Copy of nPoint values of the solution, of the eddy viscosity of the device, to the host. */
-  void DownloadSolution(double* host);
-  void DownloadEddyViscosity(double* host);
-
-  /*! \brief Vorticity (3 values per point) and strain rate (1) of all the points to the host. */
-  void DownloadVorticityStrain(double* vorticity, double* strain);
-
-  /*! \brief Old solution (the one the update is relative to), device array of nPoint values. */
-  double* SolutionOld();
-
-  /*! \brief The old solution is the current one (CVariable::Set_OldSolution). */
-  void SetOldSolution();
-
-  /*!
-   * \brief Local CFL numbers of the SA equation and of the flow (host, nPoint values each), copied to the device (only
-   *        if they differ from the ones copied before).
-   */
-  void SetLocalCFL(const double* turb, const double* flow);
 
   /*!
    * \brief Declares a boundary marker whose flux is evaluated against a ghost state (see GhostKind), once.
-   * \param[in] kind - Which boundary condition.
-   * \param[in] nVertex - Number of vertices that contribute (the domain points of the marker).
-   * \param[in] point - The point of every vertex.
-   * \param[in] outwardNormal - Normal of every vertex pointing out of the domain (nVertex x nDim values).
-   * \param[in] nPrim - Number of flow primitives per vertex of the ghost state (the row of the flow primitives).
    * \param[in] constantSolution - nu tilde of the ghost state if it is the same for every vertex and every iteration
    *            (far field).
-   * \return The index of the marker for the other calls.
+   * \return The index of the marker for the other calls. See CScalarTurbDevice::AddGhostMarker.
    */
   size_t AddGhostMarker(GhostKind kind, size_t nVertex, const unsigned long* point, const double* outwardNormal,
                         size_t nPrim, double constantSolution);
-
-  /*!
-   * \brief The ghost state of the vertices of a marker for this iteration: the flow primitives (nVertex x nPrim) and,
-   *        for an inlet, nu tilde (nVertex values, null otherwise). Copied only if they changed since the last call.
-   */
-  void SetGhostState(size_t marker, const double* primitives, const double* solution);
 
   /*!
    * \brief The flux of the vertices of a marker against the ghost state, added to the residual and to the diagonal of
@@ -223,22 +135,7 @@ class CTurbSADevice {
   void ApplyGhostFlux(size_t marker, const FlowInputs& flow, const EdgeInputs& edge,
                       const ef_device::AssemblyTargets& targets);
 
-  /*! \brief Declares the domain points of a no-slip wall marker (isothermal or heat flux), returns its index. */
-  size_t AddWallMarker(size_t nPoint, const unsigned long* point);
-
-  /*!
-   * \brief The strong boundary condition of a smooth wall (CTurbSASolver::BC_HeatFlux_Wall): nu tilde of the old
-   *        solution and the residual of the points are zero, and, if implicit, the row of the matrix is deleted (the
-   *        diagonal is one, the off-diagonal blocks of the row are zero).
-   */
-  void ApplyWall(size_t marker, const ef_device::AssemblyTargets& targets, bool implicit);
-
-  /*!
-   * \brief Right hand side -(residual), zero initial guess, Vol/dt on the diagonal (where the time step is zero the
-   *        diagonal is one and the residual zero) and the norm of the right hand side of the domain points
-   *        (CScalarSolver::PrepareImplicitIteration). The rows of the halo points are set to zero. The sum of squares is
-   *        in a fixed order (the same for every run); the reduction over the ranks is up to the caller.
-   */
+  /*! \brief Residual norm of the right hand side of the system, see CScalarTurbDevice::PrepareImplicitSystem. */
   ResidualNorm PrepareImplicitSystem(double* diagonal, double* residual, double* increment);
 
   /*!
@@ -250,28 +147,8 @@ class CTurbSADevice {
    */
   void UpdateSolution(const double* increment, bool underRelaxation, double allowableRatio, double lower);
 
-  /*! \brief Under-relaxation factors of the last update (domain points). */
-  const double* UnderRelaxation() const;
-
-  /*! \brief Eddy viscosity of all the points (device array), for the flow state to read. */
-  double* EddyViscosityData();
-
-  /*! \brief Bytes by kind, see TransferCounters. */
-  const TransferCounters& Transfers() const;
-
-  /*! \brief Copy of n values to the staging buffer of a slot (it grows when needed), returns the device pointer. */
-  const double* Stage(Slot slot, const double* host, size_t n);
-
-  /*! \brief Whether to time the kernels with CUDA events (adds synchronizations between the launches). */
-  void SetTiming(bool on);
-  const KernelTimes& Times() const;
-
-  /*! \brief Bytes copied host to device and device to host since the creation. */
+  /*! \brief Bytes copied host to device since the creation. */
   size_t BytesUploaded() const;
-  size_t BytesDownloaded() const;
-
-  /*! \brief Vorticity (3 values) and strain rate magnitude of all the points from the velocity gradient of the flow. */
-  void ComputeVorticityStrain(const FlowInputs& flow);
 
   /*!
    * \brief Flux and Jacobians of every edge, assembled into the residual and the matrix (see the description of the file).
@@ -291,45 +168,10 @@ class CTurbSADevice {
   /*! \brief Eddy viscosity of all the points from the solution and the density and laminar viscosity of the flow. */
   void ComputeEddyViscosity(const FlowInputs& flow);
 
-  /*! \brief Local time step of the domain points: local CFL of the SA equation / that of the flow * flow time step. */
-  void ComputeTimeStep(const FlowInputs& flow);
-
-  /*!
-   * \brief Adds Vol/dt to the diagonal of the domain points (CScalarSolver::PrepareImplicitIteration), where the time
-   *        step is zero the diagonal is set to 1 and the residual to 0.
-   */
-  void AddVolumeOverTimeStep(double* diagonal, double* residual);
-
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl;
+  struct SAImpl;
+  std::unique_ptr<SAImpl> sa;
 };
-
-/*! \brief Copy of device memory to the host (synchronous). */
-void DownloadArray(void* host, const void* device, size_t bytes);
-
-/*!
- * \brief Whether the comparison of the device kernels with the CPU solver is requested (environment variable
- *        SU2_GPU_CHECK_TURB set to something other than empty or 0, read once). With the check on, the CPU SA solver runs
- *        as usual, then the kernels run on the same state and the results are compared with the host ones. The run
- *        continues with the CPU result.
- */
-inline bool CheckTurbRequested() {
-  static const bool requested = [] {
-    const char* env = std::getenv("SU2_GPU_CHECK_TURB");
-    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return requested;
-}
-
-/*! \brief Whether the kernels of the check are also timed (environment variable SU2_GPU_TURB_TIMING, as above). */
-inline bool TurbTimingRequested() {
-  static const bool requested = [] {
-    const char* env = std::getenv("SU2_GPU_TURB_TIMING");
-    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return requested;
-}
 
 }  // namespace sa_gpu
 
