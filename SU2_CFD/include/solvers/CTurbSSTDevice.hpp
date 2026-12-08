@@ -137,7 +137,7 @@ class CTurbSSTDevice : public turb_gpu::CScalarTurbDevice<2> {
   void ComputeSourceResidual(const FlowInputs& flow, bool implicit, const ef_device::AssemblyTargets& targets);
 
   /*!
-   * rief Source and its Jacobian of the domain points alone (zeroed temporaries), returned on the host with the sign
+   * \brief Source and its Jacobian of the domain points alone (zeroed temporaries), returned on the host with the sign
    *        of the source itself (used by the checks).
    */
   void ComputeSourceOnly(const FlowInputs& flow, std::vector<double>& residual, std::vector<double>& jacobian);
