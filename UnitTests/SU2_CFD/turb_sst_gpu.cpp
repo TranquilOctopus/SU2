@@ -415,7 +415,7 @@ sst_gpu::Setup MakeSetup(unsigned nDim, bool v1994, bool sust) {
   const su2double alfa2 = v1994 ? kConstants[5] / kConstants[6] - kConstants[3] * 0.41 * 0.41 / std::sqrt(kConstants[6])
                                 : kConstants[9];
   setup.source = SSTSourceConstants{kConstants[4], kConstants[5], kConstants[6], kConstants[7], alfa1, alfa2,
-                                    v1994 ? 20.0 : 10.0, 1e-3, 50.0};
+                                    kConstants[10], 1e-3, 50.0};
   return setup;
 }
 
