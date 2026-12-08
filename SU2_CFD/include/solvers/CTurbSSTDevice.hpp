@@ -7,15 +7,11 @@
  *        Vol/dt diagonal.
  * \details Every kernel does what the CPU code of CTurbSSTVariable::SetBlendingFunc, CTurbSSTSolver::Postprocessing,
  *          CScalarSolver::EdgeFluxResidual (CScalarFlux_SST::ComputeFlux) and CTurbSSTSolver::Source_Residual do, with
- *          the same functions (turb_sst_functions.hpp, turb_sst_edge_flux.hpp), one edge (or point) per thread. The
- *          edges are assembled colour by colour into the device residual (nPoint x 2) and the device blocks (2 x 2, row
- *          major) of the matrix of the SST solver, with the convention of the CPU update (CSysMatrix::SetBlocks with
- *          four independent blocks): D(i) += jac_ii, D(j) += jac_jj, U(edge) = jac_ij, L(edge) = jac_ji. The
- *          gradients of k and omega and their limiter use the kernels of the flow (ls_gpu::ComputeFieldGradient,
- *          lim_gpu::ComputeFieldLimiter) with two variables. The model options that have a kernel are the base source
- *          (strain production) of version 1994 or 2003 of the model, with or without the sustaining terms
- *          (DIMENSIONLESS_LIMIT only changes the clipping limits of the update, see CScalarTurbDevice::UpdateSolution).
- *          The model independent part is turb_gpu::CScalarTurbDevice<2>.
+ *          the same shared functions, one edge (or point) per thread. Edges are assembled colour by colour into the
+ *          device residual (nPoint x 2) and the 2 x 2 blocks (row major) with the convention of CSysMatrix::SetBlocks:
+ *          D(i) += jac_ii, D(j) += jac_jj, U(edge) = jac_ij, L(edge) = jac_ji. Gradients and limiters of k and omega
+ *          use the kernels of the flow with two variables. Options with a kernel: V1994m and V2003m, with or without
+ *          SUSTAINING (DIMENSIONLESS_LIMIT only changes the clipping limits). Base class: turb_gpu::CScalarTurbDevice<2>.
  * \note In this step (6.2 of the GPU port) the class is used by the unit tests and by the SU2_GPU_CHECK_TURB debug
  *       comparison of CTurbSSTSolver; the solver does not run its iteration on the device yet.
  * \version 8.6.0 "Harrier"
