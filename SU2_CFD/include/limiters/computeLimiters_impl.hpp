@@ -41,6 +41,8 @@ inline auto makeLimiterGeomView(const CGeometry& geometry) {
   gg::GeomView<su2double, CCompressedSparsePatternUL::IndexType, CCompressedSparsePatternL::IndexType> view;
   const auto* nodes = geometry.nodes;
   const auto& points = nodes->GetPoints();
+  /*--- Dry runs (-d) have no connectivity: do not read it, there are no points to loop over (as upstream). ---*/
+  if (points.empty()) return view;
   view.nbrOuter = points.outerPtr();
   view.nbrIdx = points.innerIdx();
   const auto& coord = nodes->GetCoord();
