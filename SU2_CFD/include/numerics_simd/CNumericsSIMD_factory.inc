@@ -1,7 +1,31 @@
-/*!
+﻿/*!
  * \file CNumericsSIMD_factory.inc
- * \brief The factory of the SIMD numerics, included once inside the namespace of each implementation of the
- *        classes (see CNumericsSIMD.cpp), the class names below resolve to the ones of that namespace.
+ * \brief The factory of the SIMD numerics, included once inside the namespace of each implementation of the classes
+ * (see CNumericsSIMD.cpp), the class names below resolve to the ones of that namespace.
+ * \note This should be the only cpp for this family of classes
+ * (which are all templates). All compilation takes place here.
+ * \author P. Gomes
+ * \version 8.6.0 "Harrier"
+ *
+ * SU2 Project Website: https://su2code.github.io
+ *
+ * The SU2 Project is maintained by the SU2 Foundation
+ * (http://su2foundation.org)
+ *
+ * Copyright 2012-2026, SU2 Contributors (cf. AUTHORS.md)
+ *
+ * SU2 is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * SU2 is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
  */
 
 /*!
