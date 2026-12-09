@@ -89,13 +89,60 @@ void computeGradientsGreenGaussDomain(CGeometry& geometry, const CConfig& config
 
   static constexpr size_t MAXNVAR = 20;
 
-  const auto geomView = makeGreenGaussGeomView(geometry);
-
   /*--- For each (non-halo) volume integrate over its faces (edges). ---*/
+
+  /*--- The per-point body below is the one of the upstream CPU implementation, verbatim: the code that the GPU shares
+   *    (gg::greenGaussPoint, same operations in the same order) is not called here, because moving the body into
+   *    another function changes how the compiler (-ffast-math) contracts and reassociates the sums, and the CPU
+   *    results must be bit-for-bit those of upstream SU2. ---*/
 
   SU2_OMP_FOR_DYN(chunkSize)
   for (size_t iPoint = 0; iPoint < nPointDomain; ++iPoint) {
-    gg::greenGaussPoint<nDim, su2double, AdPreacc>(iPoint, geomView, field, varBegin, varEnd, gradient);
+    auto nodes = geometry.nodes;
+
+    /*--- Cannot preaccumulate if hybrid parallel due to shared reading. ---*/
+    if (omp_get_num_threads() == 1) AD::StartPreacc();
+    AD::SetPreaccIn(nodes->GetVolume(iPoint));
+    AD::SetPreaccIn(nodes->GetPeriodicVolume(iPoint));
+
+    for (size_t iVar = varBegin; iVar < varEnd; ++iVar) AD::SetPreaccIn(field(iPoint, iVar));
+
+    /*--- Clear the gradient. --*/
+
+    for (size_t iVar = varBegin; iVar < varEnd; ++iVar)
+      for (size_t iDim = 0; iDim < nDim; ++iDim) gradient(iPoint, iVar, iDim) = 0.0;
+
+    /*--- Handle averaging and division by volume in one constant. ---*/
+
+    su2double halfOnVol = 0.5 / (nodes->GetVolume(iPoint) + nodes->GetPeriodicVolume(iPoint));
+
+    /*--- Add a contribution due to each neighbor. ---*/
+
+    for (size_t iNeigh = 0; iNeigh < nodes->GetnPoint(iPoint); ++iNeigh) {
+      size_t iEdge = nodes->GetEdge(iPoint, iNeigh);
+      size_t jPoint = nodes->GetPoint(iPoint, iNeigh);
+
+      /*--- Determine if edge points inwards or outwards of iPoint.
+       *    If inwards we need to flip the area vector. ---*/
+
+      su2double dir = (iPoint < jPoint) ? 1.0 : -1.0;
+      su2double weight = dir * halfOnVol;
+
+      const auto area = geometry.edges->GetNormal(iEdge);
+      AD::SetPreaccIn(area, nDim);
+
+      for (size_t iVar = varBegin; iVar < varEnd; ++iVar) {
+        AD::SetPreaccIn(field(jPoint, iVar));
+        su2double flux = weight * (field(iPoint, iVar) + field(jPoint, iVar));
+
+        for (size_t iDim = 0; iDim < nDim; ++iDim) gradient(iPoint, iVar, iDim) += flux * area[iDim];
+      }
+    }
+
+    for (size_t iVar = varBegin; iVar < varEnd; ++iVar)
+      for (size_t iDim = 0; iDim < nDim; ++iDim) AD::SetPreaccOut(gradient(iPoint, iVar, iDim));
+
+    AD::EndPreacc();
   }
   END_SU2_OMP_FOR
 

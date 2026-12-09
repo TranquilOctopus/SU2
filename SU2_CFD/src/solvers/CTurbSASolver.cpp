@@ -275,6 +275,8 @@ void CTurbSASolver::Preprocessing(CGeometry *geometry, CSolver **solver_containe
 void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iMesh) {
   SU2_ZONE_SCOPED
 
+  const su2double cv1_3 = 7.1*7.1*7.1, cR1 = 0.5, rough_const = 0.03;
+
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the eddy viscosity on the device, from the new solution and the density and
    *    laminar viscosity of the flow; the flow state reads it there at its next preprocessing (the same lag as on the
@@ -302,11 +304,24 @@ void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_contain
     const su2double rho = solver_container[FLOW_SOL]->GetNodes()->GetDensity(iPoint);
     const su2double mu = solver_container[FLOW_SOL]->GetNodes()->GetLaminarViscosity(iPoint);
 
+    /*--- Eddy viscosity: the CPU code is the upstream one, verbatim: the function that the device shares (same operations in the same order) is not called here, because moving the body into another function changes how the compiler (-ffast-math) contracts and reassociates the sums, and the CPU results must be bit-for-bit those of upstream SU2. ---*/
+    const su2double nu = mu/rho;
     const su2double nu_hat = nodes->GetSolution(iPoint,0);
     const su2double roughness = geometry->nodes->GetRoughnessHeight(iPoint);
-    const su2double wallDistance = geometry->nodes->GetWall_Distance(iPoint);
+    const su2double dist = geometry->nodes->GetWall_Distance(iPoint) + rough_const * roughness;
 
-    nodes->SetmuT(iPoint, SAEddyViscosity(neg_spalart_allmaras, rho, mu, nu_hat, roughness, wallDistance));
+    su2double Ji = nu_hat/nu;
+    if (roughness > 1.0e-10)
+      Ji += cR1*roughness/(dist+EPS);
+
+    const su2double Ji_3 = Ji*Ji*Ji;
+    const su2double fv1  = Ji_3/(Ji_3+cv1_3);
+
+    su2double muT = rho*fv1*nu_hat;
+
+    if (neg_spalart_allmaras && nu_hat < 0) muT = 0.0;
+
+    nodes->SetmuT(iPoint,muT);
 
   }
   END_SU2_OMP_FOR

@@ -377,15 +377,78 @@ class CSourceBase_TurbSA : public CNumerics {
 
     if (dist_i > 1e-10) {
 
+      /*--- The computation of the variables below is the upstream CPU code, verbatim. The function that the device
+       * runs (SAComputeVariables, same operations in the same order) is not called here, because moving the body
+       * into another function changes how the compiler (-ffast-math) contracts and reassociates the sums, and the
+       * CPU results must be bit-for-bit those of upstream SU2. ---*/
+
+      var.dist_i_2 = pow(dist_i, 2);
       const su2double nu = laminar_viscosity / density;
+      var.inv_k2_d2 = 1.0 / (var.k2 * var.dist_i_2);
 
-      const bool stochasticLES =
-          config->GetSBSParam().StochasticBackscatter && lesMode_i > config->GetSBSParam().stochFdThreshold;
+      /*--- Modified values for roughness, roughness_i = 0 for smooth walls and Ji remains the same.
+       * Ref: Aupoix, B. and Spalart, P. R., "Extensions of the Spalart-Allmaras Turbulence Model to Account for Wall
+       * Roughness," International Journal of Heat and Fluid Flow, Vol. 24, 2003, pp. 454-462.
+       * See https://turbmodels.larc.nasa.gov/spalart.html#sarough for detailed explanation. ---*/
+      var.Ji = ScalarVar_i[0] / nu + var.cr1 * (roughness_i / (dist_i + EPS));
+      var.d_Ji = 1.0 / nu;
 
-      /*--- Everything up to the intermittency is computed by the function that the device runs. ---*/
-      SAComputeVariables<Omega, ft2, ModVort, rFunc>(options.rot, stochasticLES, ScalarVar_i[0], nu, dist_i,
-                                                     roughness_i, StrainMag_i, Vorticity_i, nDim,
-                                                     PrimVar_Grad_i + idx.Velocity(), ScalarVar_Grad_i[0], var);
+      const su2double Ji_2 = pow(var.Ji, 2);
+      const su2double Ji_3 = Ji_2 * var.Ji;
+
+      if (config->GetSBSParam().StochasticBackscatter && lesMode_i > config->GetSBSParam().stochFdThreshold) {
+        var.fv1 = 1.0;
+        var.d_fv1 = 0.0;
+      } else {
+        var.fv1 = Ji_3 / (Ji_3 + var.cv1_3);
+        var.d_fv1 = 3 * Ji_2 * var.cv1_3 / (nu * pow(Ji_3 + var.cv1_3, 2));
+      }
+
+      /*--- Using a modified relation so as to not change the Shat that depends on fv2.
+       * From NASA turb modeling resource and 2003 paper. ---*/
+      if (config->GetSBSParam().StochasticBackscatter && lesMode_i > config->GetSBSParam().stochFdThreshold) {
+        var.fv2 = 0.0;
+        var.d_fv2 = 0.0;
+      } else {
+        var.fv2 = 1 - ScalarVar_i[0] / (nu + ScalarVar_i[0] * var.fv1);
+        var.d_fv2 = -(1 / nu - Ji_2 * var.d_fv1) / pow(1 + var.Ji * var.fv1, 2);
+      }
+
+      /*--- Evaluate Omega with a rotational correction term. ---*/
+
+      Omega::get(Vorticity_i, nDim, PrimVar_Grad_i + idx.Velocity(), var);
+
+      /*--- Compute modified vorticity ---*/
+      ModVort::get(ScalarVar_i[0], nu, var);
+      var.inv_Shat = 1.0 / var.Shat;
+      var.Prod = var.Shat;
+
+      /*--- Dacles-Mariani et. al. rotation correction ("-R"). ---*/
+      if (options.rot) {
+        var.Prod += var.CRot * min(0.0, StrainMag_i - var.Omega);
+        /*--- Do not allow negative production for SA-neg. ---*/
+        if (ScalarVar_i[0] < 0) var.Prod = abs(var.Prod);
+      }
+
+      /*--- Compute ft2 term ---*/
+      ft2::get(var);
+
+      /*--- Compute auxiliary function r ---*/
+      rFunc::get(ScalarVar_i[0], var);
+
+      if (config->GetSBSParam().StochasticBackscatter && lesMode_i > config->GetSBSParam().stochFdThreshold) {
+        var.fw = 0.0;
+        var.d_fw = 0.0;
+      } else {
+        var.g = var.r + var.cw2 * (pow(var.r, 6) - var.r);
+        var.g_6 = pow(var.g, 6);
+        var.glim = pow((1 + var.cw3_6) / (var.g_6 + var.cw3_6), 1.0 / 6.0);
+        var.fw = var.g * var.glim;
+        var.d_g = var.d_r * (1 + var.cw2 * (6 * pow(var.r, 5) - 1));
+        var.d_fw = var.d_g * var.glim * (1 - var.g_6 / (var.g_6 + var.cw3_6));
+      }
+
+      var.norm2_Grad = GeometryToolbox::SquaredNorm(nDim, ScalarVar_Grad_i[0]);
 
       if (options.bc) {
         /*--- BC transition model (2020 revision). This should only be used with SA-noft2.
@@ -978,21 +1041,6 @@ class CSourcePieceWise_TurbSST final : public CNumerics {
     Density_i = V_i[idx.Density()];
     Laminar_Viscosity_i = V_i[idx.LaminarViscosity()];
     Eddy_Viscosity_i = V_i[idx.EddyViscosity()];
-
-    /*--- The base model (production from the strain rate, no transition model, not axisymmetric) is the function
-     * that the device runs. The variants of the production, the compressibility corrections, the UQ methodology, the
-     * transition model and the axisymmetric terms are below. ---*/
-    if (sstParsedOptions.production == SST_OPTIONS::NONE && !axisymmetric &&
-        config->GetKind_Trans_Model() != TURB_TRANS_MODEL::LM) {
-      SSTSourceResidual(sourceConstants, sstParsedOptions.version == SST_OPTIONS::V1994, sstParsedOptions.sust,
-                        Density_i, Eddy_Viscosity_i, ScalarVar_i[0], ScalarVar_i[1], F1_i, StrainMag_i, dist_i,
-                        Volume, Residual, Jacobian_Buffer);
-
-      AD::SetPreaccOut(Residual, nVar);
-      AD::EndPreacc();
-
-      return ResidualType<>(Residual, Jacobian_i, nullptr);
-    }
 
     Residual[0] = 0.0;
     Residual[1] = 0.0;

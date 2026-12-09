@@ -269,6 +269,8 @@ void CTurbSSTSolver::Postprocessing(CGeometry *geometry, CSolver **solver_contai
 
     const su2double dist = geometry->nodes->GetWall_Distance(iPoint);
 
+    const su2double VorticityMag = max(GeometryToolbox::Norm(3, flowNodes->GetVorticity(iPoint)), 1e-12);
+    const su2double StrainMag = max(flowNodes->GetStrainMag(iPoint), 1e-12);
     nodes->SetBlendingFunc(iPoint, mu, dist, rho, config->GetKind_Trans_Model());
 
     const su2double F2 = nodes->GetF2blending(iPoint);
@@ -278,8 +280,9 @@ void CTurbSSTSolver::Postprocessing(CGeometry *geometry, CSolver **solver_contai
     const su2double kine = nodes->GetSolution(iPoint,0);
     const su2double omega = nodes->GetSolution(iPoint,1);
 
-    const su2double muT = SSTEddyViscosity(sstParsedOptions.version == SST_OPTIONS::V1994, rho, a1, kine, omega,
-                                           flowNodes->GetVorticity(iPoint), flowNodes->GetStrainMag(iPoint), F2);
+    /*--- Eddy viscosity: the CPU code is the upstream one, verbatim: the function that the device shares (same operations in the same order) is not called here, because moving the body into another function changes how the compiler (-ffast-math) contracts and reassociates the sums, and the CPU results must be bit-for-bit those of upstream SU2. ---*/
+    const auto& eddy_visc_var = sstParsedOptions.version == SST_OPTIONS::V1994 ? VorticityMag : StrainMag;
+    const su2double muT = max(0.0, rho * a1 * kine / max(a1 * omega, eddy_visc_var * F2));
 
     nodes->SetmuT(iPoint, muT);
 

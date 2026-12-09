@@ -975,9 +975,21 @@ void CFVMFlowSolverBase<V, R>::ComputeVorticityAndStrainMag(const CConfig& confi
     const auto VelocityGradient = nodes->GetVelocityGradient(iPoint);
     auto Vorticity = nodes->GetVorticity(iPoint);
 
+    /*--- Vorticity and strain: the upstream CPU code, verbatim. The functions that the device shares
+     * (ComputeVorticityAtPoint, ComputeStrainMagAtPoint, same operations in the same order) are not called here,
+     * because moving the body into other functions changes how the compiler (-ffast-math) contracts and
+     * reassociates the sums, and the CPU results must be bit-for-bit those of upstream SU2. ---*/
+
     /*--- Vorticity ---*/
 
-    ComputeVorticityAtPoint(nDim, VelocityGradient, Vorticity);
+    Vorticity[0] = 0.0;
+    Vorticity[1] = 0.0;
+    Vorticity[2] = VelocityGradient(1,0)-VelocityGradient(0,1);
+
+    if (nDim == 3) {
+      Vorticity[0] = VelocityGradient(2,1)-VelocityGradient(1,2);
+      Vorticity[1] = -(VelocityGradient(2,0)-VelocityGradient(0,2));
+    }
 
     /*--- Strain Magnitude ---*/
 
@@ -987,7 +999,27 @@ void CFVMFlowSolverBase<V, R>::ComputeVorticityAndStrainMag(const CConfig& confi
     AD::SetPreaccIn(VelocityGradient, nDim, nDim);
     AD::SetPreaccIn(vy, y);
 
-    ComputeStrainMagAtPoint(nDim, config.GetAxisymmetric(), VelocityGradient, vy, y, StrainMag(iPoint));
+    StrainMag(iPoint) = 0.0;
+
+    /*--- Add diagonal part ---*/
+
+    for (unsigned long iDim = 0; iDim < nDim; iDim++) {
+      StrainMag(iPoint) += pow(VelocityGradient(iDim, iDim), 2);
+    }
+    if (config.GetAxisymmetric() && y > EPS) {
+      StrainMag(iPoint) += pow(vy / y, 2);
+    }
+
+    /*--- Add off diagonals ---*/
+
+    StrainMag(iPoint) += 2.0*pow(0.5*(VelocityGradient(0,1) + VelocityGradient(1,0)), 2);
+
+    if (nDim == 3) {
+      StrainMag(iPoint) += 2.0*pow(0.5*(VelocityGradient(0,2) + VelocityGradient(2,0)), 2);
+      StrainMag(iPoint) += 2.0*pow(0.5*(VelocityGradient(1,2) + VelocityGradient(2,1)), 2);
+    }
+
+    StrainMag(iPoint) = sqrt(2.0*StrainMag(iPoint));
     AD::SetPreaccOut(StrainMag(iPoint));
     AD::EndPreacc();
 
