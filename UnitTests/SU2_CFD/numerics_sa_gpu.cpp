@@ -268,11 +268,11 @@ void WriteResult(std::vector<double>& out, size_t iEdge, const EdgeResidual<su2d
 /*--- The path of the solver: the variable classes of the host. ---*/
 template <size_t nDim>
 std::vector<double> RunHost(const EdgeFixture<nDim>& f, const ScalarFluxOptions& opt, const sf::ScalarFluxParams& params,
-                            const SAEdgeParams& sa) {
-  using Scheme = CScalarFlux_SA<su2double, Indices, nDim, 1>;
+                            const sgpu::SAEdgeParams& sa) {
+  using Scheme = sgpu::CScalarFlux_SA<su2double, Indices, nDim, 1>;
   const Scheme flux(params, Indices(nDim, 0), sa);
 
-  const EdgeSide<CTurbSAVariable> side{*f.turb, f.flow.get(), CMatrixView<const su2double>(f.coord),
+  const sgpu::EdgeSide<CTurbSAVariable> side{*f.turb, f.flow.get(), CMatrixView<const su2double>(f.coord),
                                        CMatrixView<const su2double>(f.gridVel)};
 
   std::vector<double> out(6 * f.nEdge, 0.0);
@@ -288,12 +288,12 @@ std::vector<double> RunHost(const EdgeFixture<nDim>& f, const ScalarFluxOptions&
 /*--- Flat views of the same data, on the host, with the type of the device. ---*/
 template <size_t nDim>
 std::vector<double> RunViews(const EdgeFixture<nDim>& f, const ScalarFluxOptions& opt,
-                             const sf::ScalarFluxParams& params, const SAEdgeParams& sa) {
-  using Scheme = CScalarFlux_SA<double, Indices, nDim, 1>;
+                             const sf::ScalarFluxParams& params, const sgpu::SAEdgeParams& sa) {
+  using Scheme = sgpu::CScalarFlux_SA<double, Indices, nDim, 1>;
   const Scheme flux(params, Indices(nDim, 0), sa);
 
   const auto data = f.Data();
-  const EdgeSide<sf::ScalarNodesView> side{data.scalar, &data.flow, data.coord, data.gridVel};
+  const sgpu::EdgeSide<sf::ScalarNodesView> side{data.scalar, &data.flow, data.coord, data.gridVel};
 
   std::vector<double> out(6 * f.nEdge, 0.0);
   for (size_t iEdge = 0; iEdge < f.nEdge; ++iEdge) {
@@ -308,7 +308,7 @@ std::vector<double> RunViews(const EdgeFixture<nDim>& f, const ScalarFluxOptions
 
 template <size_t nDim>
 void CheckEdgeFlux(const std::string& name, const ScalarFluxOptions& opt, const sf::ScalarFluxParams& params,
-                   const SAEdgeParams& sa) {
+                   const sgpu::SAEdgeParams& sa) {
   const size_t nEdge = 160, nPoint = 70;
   EdgeFixture<nDim> f(nEdge, nPoint, 4321 + nDim);
 
@@ -352,7 +352,7 @@ void CheckEdgeFluxAll() {
   p.kappa = 0.25;
   p.umusclRamp = 0.9;
   p.kappaFlow = 0.5;
-  SAEdgeParams sa;
+  sgpu::SAEdgeParams sa;
 
   /*--- SA-neg (frozen Jacobians) and standard SA with the exact Jacobians of the diffusion coefficient. ---*/
   for (auto negative : {true, false}) {

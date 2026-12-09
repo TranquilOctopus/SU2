@@ -50,7 +50,7 @@
 #include <vector>
 
 #include "CScalarTurbDevice.hpp"
-#include "../numerics/turbulent/turb_sst_edge_flux.hpp"
+#include "../numerics/turbulent/turb_sst_edge_flux_gpu.hpp"
 #include "../numerics/turbulent/turb_sst_functions.hpp"
 
 namespace sst_gpu {

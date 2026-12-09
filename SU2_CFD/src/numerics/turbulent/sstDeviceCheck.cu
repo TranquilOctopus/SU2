@@ -83,12 +83,12 @@ __global__ void EdgeFluxKernel(ScalarFluxOptions opt, sf::ScalarFluxParams param
   const size_t iEdge = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (iEdge >= nEdge) return;
 
-  using Scheme = CScalarFlux_SST<double, Indices, nDim, 2>;
+  using Scheme = sgpu::CScalarFlux_SST<double, Indices, nDim, 2>;
   const Indices idx(nDim, 0);
   const Scheme flux(params, idx);
 
   /*--- Both ends of the edge read the same data, as in the interior edge loop of the solver. ---*/
-  const EdgeSide<sf::ScalarNodesView> side{view.scalar, &view.flow, view.coord, view.gridVel};
+  const sgpu::EdgeSide<sf::ScalarNodesView> side{view.scalar, &view.flow, view.coord, view.gridVel};
 
   const unsigned long iPoint = view.edgeNodes[0][iEdge], jPoint = view.edgeNodes[1][iEdge];
   const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(iEdge), view.normal);

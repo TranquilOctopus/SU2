@@ -56,7 +56,7 @@
 #include <vector>
 
 #include "CScalarTurbDevice.hpp"
-#include "../numerics/turbulent/turb_sa_edge_flux.hpp"
+#include "../numerics/turbulent/turb_sa_edge_flux_gpu.hpp"
 
 namespace sa_gpu {
 
@@ -83,7 +83,7 @@ struct Setup {
   Variant variant = Variant::BASELINE;
   bool ft2 = false;               /*!< \brief SA_OPTIONS= WITHFT2. */
   bool rotation = false;          /*!< \brief SA_OPTIONS= ROTATION. */
-  SAEdgeParams sa;                /*!< \brief Negative SA (also the eddy viscosity), accurate Jacobians. */
+  sgpu::SAEdgeParams sa;                /*!< \brief Negative SA (also the eddy viscosity), accurate Jacobians. */
 };
 
 /*!

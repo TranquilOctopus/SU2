@@ -37,8 +37,8 @@
 #include <vector>
 
 #include "../scalar/scalar_edge_data.hpp"
-#include "../scalar/scalar_edge_flux.hpp"
-#include "turb_sa_edge_flux.hpp"
+#include "../scalar/scalar_edge_flux_gpu.hpp"
+#include "turb_sa_edge_flux_gpu.hpp"
 
 namespace sa_device {
 
@@ -82,7 +82,7 @@ struct EdgeFluxData {
  * \return False if the combination of arguments has no kernel.
  */
 bool ComputeSAEdgeFluxes(unsigned nDim, bool incompressible, const ScalarFluxOptions& opt,
-                         const sf::ScalarFluxParams& params, const SAEdgeParams& sa, const EdgeFluxData& data,
+                         const sf::ScalarFluxParams& params, const sgpu::SAEdgeParams& sa, const EdgeFluxData& data,
                          size_t nEdge, size_t nPoint, std::vector<double>& out);
 
 /*!

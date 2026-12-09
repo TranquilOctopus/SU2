@@ -133,12 +133,12 @@ __global__ void EdgeKernel(EdgeArgs a, const uint32_t* __restrict__ colorEdges, 
   if (k >= nColorEdges) return;
   const size_t iEdge = colorEdges[k];
 
-  using Scheme = CScalarFlux_SST<double, Indices, nDim, NVAR>;
+  using Scheme = sgpu::CScalarFlux_SST<double, Indices, nDim, NVAR>;
   const Indices idx(nDim, 0);
   const Scheme flux(a.params, idx);
 
   /*--- Both ends of the edge read the same data, as in the interior edge loop of the solver. ---*/
-  const EdgeSide<sf::ScalarNodesView> side{a.scalar, &a.flow, a.coord, a.gridVel};
+  const sgpu::EdgeSide<sf::ScalarNodesView> side{a.scalar, &a.flow, a.coord, a.gridVel};
 
   const unsigned long iPoint = a.node0[iEdge], jPoint = a.node1[iEdge];
   const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(iEdge), a.normal);
@@ -214,7 +214,7 @@ __global__ void GhostKernel(GhostArgs a) {
   if (v >= a.nVertex) return;
   const unsigned long iPoint = a.point[v];
 
-  using Scheme = CScalarFlux_SST<double, Indices, nDim, NVAR>;
+  using Scheme = sgpu::CScalarFlux_SST<double, Indices, nDim, NVAR>;
   const Indices idx(nDim, 0);
   const Scheme flux(a.params, idx);
 
@@ -228,8 +228,8 @@ __global__ void GhostKernel(GhostArgs a) {
   sf::FlowNodesView ghostFlow;
   ghostFlow.primitives = {a.ghostPrim + v * a.nPrim, a.nPrim};
 
-  const EdgeSide<sf::ScalarNodesView> side_i{a.scalar, &a.flow, a.coord, a.gridVel};
-  const EdgeSide<sf::ScalarNodesView> side_j{ghostScalar, &ghostFlow, a.coord, a.gridVel};
+  const sgpu::EdgeSide<sf::ScalarNodesView> side_i{a.scalar, &a.flow, a.coord, a.gridVel};
+  const sgpu::EdgeSide<sf::ScalarNodesView> side_j{ghostScalar, &ghostFlow, a.coord, a.gridVel};
 
   const ef::MatrixView<su2double> normals{a.normal, nDim};
   const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(v), normals);

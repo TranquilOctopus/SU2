@@ -625,11 +625,11 @@ struct HostSystem {
 /*--- The path of the solver on the host: the variable classes, the update of CScalarSolver (colour by colour). ---*/
 template <size_t nDim>
 HostSystem AssembleOnHost(const State<nDim>& s, const std::vector<uint32_t>& toLower, const ScalarFluxOptions& opt,
-                          const sf::ScalarFluxParams& params, const SAEdgeParams& sa,
+                          const sf::ScalarFluxParams& params, const sgpu::SAEdgeParams& sa,
                           const std::vector<std::vector<uint32_t>>& colors) {
-  using Scheme = CScalarFlux_SA<su2double, Indices, nDim, 1>;
+  using Scheme = sgpu::CScalarFlux_SA<su2double, Indices, nDim, 1>;
   const Scheme flux(params, Indices(nDim, 0), sa);
-  const EdgeSide<CTurbSAVariable> side{*s.turb, s.flow.get(), CMatrixView<const su2double>(s.geometry.nodes->GetCoord()),
+  const sgpu::EdgeSide<CTurbSAVariable> side{*s.turb, s.flow.get(), CMatrixView<const su2double>(s.geometry.nodes->GetCoord()),
                                        CMatrixView<const su2double>()};
 
   HostSystem h;
@@ -879,7 +879,7 @@ void CheckGhost(CGeometry& geometry, const CConfig& config, sa_gpu::GhostKind ki
   device.ApplyGhostFlux(marker, flow.inputs, edge, targets);
 
   /*--- The host. ---*/
-  using Scheme = CScalarFlux_SA<su2double, Indices, nDim, 1>;
+  using Scheme = sgpu::CScalarFlux_SA<su2double, Indices, nDim, 1>;
   const Scheme flux(edge.params, idx, setup.sa);
   CTurbSAVariable ghostTurb(1e-5, 0.0, n, nDim, 1, s.config.get());
   const su2double velocity[3] = {1.0, 0.0, 0.0};
@@ -892,8 +892,8 @@ void CheckGhost(CGeometry& geometry, const CConfig& config, sa_gpu::GhostKind ki
     ghostTurb.GetSolution()(k, 0) = value;
   }
   const CMatrixView<const su2double> coord(s.geometry.nodes->GetCoord());
-  const EdgeSide<CTurbSAVariable> side_i{*s.turb, s.flow.get(), coord, CMatrixView<const su2double>()};
-  const EdgeSide<CTurbSAVariable> side_j{ghostTurb, &ghostFlow, coord, CMatrixView<const su2double>()};
+  const sgpu::EdgeSide<CTurbSAVariable> side_i{*s.turb, s.flow.get(), coord, CMatrixView<const su2double>()};
+  const sgpu::EdgeSide<CTurbSAVariable> side_j{ghostTurb, &ghostFlow, coord, CMatrixView<const su2double>()};
 
   std::vector<double> hRes = res0, hDiag = diag0;
   for (size_t k = 0; k < n; ++k) {

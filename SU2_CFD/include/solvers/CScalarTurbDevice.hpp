@@ -56,7 +56,7 @@
 
 #include "../../../Common/include/geometry/CGeometryDevice.hpp"
 #include "../numerics/scalar/scalar_edge_data.hpp"
-#include "../numerics/scalar/scalar_edge_flux.hpp"
+#include "../numerics/scalar/scalar_edge_flux_gpu.hpp"
 #include "../numerics_simd/flow/computeEdgeFluxesGPU.hpp"
 
 namespace turb_gpu {

@@ -219,7 +219,7 @@ bool CTurbSSTSolver::ResidualOnDevice(CGeometry* geometry, CSolver** solver_cont
   using Indices = CEulerVariable::CIndices<unsigned short>;
   turb_gpu::EdgeInputs edge;
   edge.opt = ScalarFluxOptions::Interior(*config, config->GetBounded_Turb(), config->GetUse_Accurate_Turb_Jacobians());
-  edge.params = CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
+  edge.params = sgpu::CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
 
   /*--- Preprocessing: gradients and limiter of k and omega, as CScalarSolver::CommonPreprocessing. ---*/
   const bool limiter = (config->GetKind_SlopeLimit() != LIMITER::NONE) && (config->GetInnerIter() <= config->GetLimiterIter());
@@ -402,7 +402,7 @@ void CTurbSSTSolver::CheckResidualDevice(CGeometry* geometry, CSolver** solver_c
   {
     std::vector<double> devRes, devJac;
     using Indices = CEulerVariable::CIndices<unsigned short>;
-    const auto params = CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
+    const auto params = sgpu::CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
     device.ComputeSourceOnly(turb_gpu::MakeFlowInputs(device, flowSolver, config, params, false), devRes, devJac);
 
     std::vector<double> hostRes(2 * nPointDomain_), hostJac(4 * nPointDomain_);
@@ -481,7 +481,7 @@ void CTurbSSTSolver::CheckPostprocessingDevice(CGeometry* geometry, CSolver** so
                                device.Solution(), 2, device.Gradient(), 2, -1);
 
   using Indices = CEulerVariable::CIndices<unsigned short>;
-  const auto params = CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
+  const auto params = sgpu::CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
   const auto flow = turb_gpu::MakeFlowInputs(device, flowSolver, config, params, false);
   device.ComputeVorticityStrain(flow);
   device.ComputeBlending(flow);
@@ -611,7 +611,7 @@ void CTurbSSTSolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_c
   /*--- The constants of the iteration, as the CPU builds them for the edge loop. ---*/
   using Indices = CEulerVariable::CIndices<unsigned short>;
   deviceEdge.opt = ScalarFluxOptions::Interior(*config, config->GetBounded_Turb(), config->GetUse_Accurate_Turb_Jacobians());
-  deviceEdge.params = CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
+  deviceEdge.params = sgpu::CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
 
   /*--- Gradients and limiter of k and omega, as CScalarSolver::CommonPreprocessing. ---*/
   const bool limiter = (config->GetKind_SlopeLimit() != LIMITER::NONE) && (config->GetInnerIter() <= config->GetLimiterIter());
@@ -648,7 +648,7 @@ void CTurbSSTSolver::DevicePostprocessing(CGeometry* geometry, CConfig* config) 
                                device.Solution(), 2, device.Gradient(), 2, -1);
 
   using Indices = CEulerVariable::CIndices<unsigned short>;
-  const auto params = CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
+  const auto params = sgpu::CScalarFlux_SST<su2double, Indices, 2, 2>::ParamsFromConfig(*config);
   const auto flow = turb_gpu::MakeFlowInputs(device, deviceFlowSolver, config, params, true);
   device.ComputeBlending(flow);
   device.ComputeEddyViscosity(flow);

@@ -328,10 +328,10 @@ void WriteResult(std::vector<double>& out, size_t iEdge, const EdgeResidual<su2d
 template <size_t nDim>
 std::vector<double> RunHost(const EdgeFixture<nDim>& f, const ScalarFluxOptions& opt,
                             const sf::ScalarFluxParams& params) {
-  using Scheme = CScalarFlux_SST<su2double, Indices, nDim, 2>;
+  using Scheme = sgpu::CScalarFlux_SST<su2double, Indices, nDim, 2>;
   const Scheme flux(params, Indices(nDim, 0));
 
-  const EdgeSide<CTurbSSTVariable> side{*f.turb, f.flow.get(), CMatrixView<const su2double>(f.coord),
+  const sgpu::EdgeSide<CTurbSSTVariable> side{*f.turb, f.flow.get(), CMatrixView<const su2double>(f.coord),
                                         CMatrixView<const su2double>(f.gridVel)};
 
   std::vector<double> out(20 * f.nEdge, 0.0);
@@ -348,11 +348,11 @@ std::vector<double> RunHost(const EdgeFixture<nDim>& f, const ScalarFluxOptions&
 template <size_t nDim>
 std::vector<double> RunViews(const EdgeFixture<nDim>& f, const ScalarFluxOptions& opt,
                              const sf::ScalarFluxParams& params) {
-  using Scheme = CScalarFlux_SST<double, Indices, nDim, 2>;
+  using Scheme = sgpu::CScalarFlux_SST<double, Indices, nDim, 2>;
   const Scheme flux(params, Indices(nDim, 0));
 
   const auto data = f.Data();
-  const EdgeSide<sf::ScalarNodesView> side{data.scalar, &data.flow, data.coord, data.gridVel};
+  const sgpu::EdgeSide<sf::ScalarNodesView> side{data.scalar, &data.flow, data.coord, data.gridVel};
 
   std::vector<double> out(20 * f.nEdge, 0.0);
   for (size_t iEdge = 0; iEdge < f.nEdge; ++iEdge) {

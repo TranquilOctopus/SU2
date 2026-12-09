@@ -641,9 +641,9 @@ struct HostSystem {
 template <size_t nDim>
 HostSystem AssembleOnHost(const State<nDim>& s, const std::vector<uint32_t>& toLower, const ScalarFluxOptions& opt,
                           const sf::ScalarFluxParams& params, const std::vector<std::vector<uint32_t>>& colors) {
-  using Scheme = CScalarFlux_SST<su2double, Indices, nDim, NV>;
+  using Scheme = sgpu::CScalarFlux_SST<su2double, Indices, nDim, NV>;
   const Scheme flux(params, Indices(nDim, 0));
-  const EdgeSide<CTurbSSTVariable> side{*s.turb, s.flow.get(), CMatrixView<const su2double>(s.geometry.nodes->GetCoord()),
+  const sgpu::EdgeSide<CTurbSSTVariable> side{*s.turb, s.flow.get(), CMatrixView<const su2double>(s.geometry.nodes->GetCoord()),
                                         CMatrixView<const su2double>()};
 
   HostSystem h;

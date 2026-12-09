@@ -100,7 +100,7 @@ void CTurbSASolver::InitDeviceSA(const CGeometry* geometry, const CConfig* confi
   }
   setup.ft2 = options.ft2;
   setup.rotation = options.rot;
-  setup.sa = SAEdgeParams::FromConfig(*config);
+  setup.sa = sgpu::SAEdgeParams::FromConfig(*config);
 
   const size_t nPoint_ = geometry->GetnPoint(), nEdge = geometry->GetnEdge();
 
@@ -190,7 +190,7 @@ bool CTurbSASolver::ResidualOnDevice(CGeometry* geometry, CSolver** solver_conta
   using Indices = CEulerVariable::CIndices<unsigned short>;
   sa_gpu::EdgeInputs edge;
   edge.opt = ScalarFluxOptions::Interior(*config, config->GetBounded_Turb(), config->GetUse_Accurate_Turb_Jacobians());
-  edge.params = CScalarFlux_SA<su2double, Indices, 2, 1>::ParamsFromConfig(*config);
+  edge.params = sgpu::CScalarFlux_SA<su2double, Indices, 2, 1>::ParamsFromConfig(*config);
 
   /*--- Preprocessing: gradients and limiter of nu tilde, as CScalarSolver::CommonPreprocessing. ---*/
   const bool limiter = (config->GetKind_SlopeLimit() != LIMITER::NONE) && (config->GetInnerIter() <= config->GetLimiterIter());
@@ -460,7 +460,7 @@ void CTurbSASolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_co
   /*--- The constants of the iteration, as the CPU builds them for the edge loop. ---*/
   using Indices = CEulerVariable::CIndices<unsigned short>;
   deviceEdge.opt = ScalarFluxOptions::Interior(*config, config->GetBounded_Turb(), config->GetUse_Accurate_Turb_Jacobians());
-  deviceEdge.params = CScalarFlux_SA<su2double, Indices, 2, 1>::ParamsFromConfig(*config);
+  deviceEdge.params = sgpu::CScalarFlux_SA<su2double, Indices, 2, 1>::ParamsFromConfig(*config);
 
   /*--- Gradients and limiter of nu tilde, as CScalarSolver::CommonPreprocessing. ---*/
   const bool limiter = (config->GetKind_SlopeLimit() != LIMITER::NONE) && (config->GetInnerIter() <= config->GetLimiterIter());

@@ -37,9 +37,9 @@
 #include <vector>
 
 #include "../scalar/scalar_edge_data.hpp"
-#include "../scalar/scalar_edge_flux.hpp"
+#include "../scalar/scalar_edge_flux_gpu.hpp"
 #include "saDeviceCheck.hpp"
-#include "turb_sst_edge_flux.hpp"
+#include "turb_sst_edge_flux_gpu.hpp"
 #include "turb_sst_functions.hpp"
 
 namespace sst_device {

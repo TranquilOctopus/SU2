@@ -84,17 +84,17 @@ class DeviceArray {
  *============================================================================================================*/
 
 template <size_t nDim, class Indices>
-__global__ void EdgeFluxKernel(ScalarFluxOptions opt, sf::ScalarFluxParams params, SAEdgeParams sa, EdgeFluxData view,
+__global__ void EdgeFluxKernel(ScalarFluxOptions opt, sf::ScalarFluxParams params, sgpu::SAEdgeParams sa, EdgeFluxData view,
                                size_t nEdge, double* out) {
   const size_t iEdge = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (iEdge >= nEdge) return;
 
-  using Scheme = CScalarFlux_SA<double, Indices, nDim, 1>;
+  using Scheme = sgpu::CScalarFlux_SA<double, Indices, nDim, 1>;
   const Indices idx(nDim, 0);
   const Scheme flux(params, idx, sa);
 
   /*--- Both ends of the edge read the same data, as in the interior edge loop of the solver. ---*/
-  const EdgeSide<sf::ScalarNodesView> side{view.scalar, &view.flow, view.coord, view.gridVel};
+  const sgpu::EdgeSide<sf::ScalarNodesView> side{view.scalar, &view.flow, view.coord, view.gridVel};
 
   const unsigned long iPoint = view.edgeNodes[0][iEdge], jPoint = view.edgeNodes[1][iEdge];
   const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(iEdge), view.normal);
@@ -114,7 +114,7 @@ __global__ void EdgeFluxKernel(ScalarFluxOptions opt, sf::ScalarFluxParams param
 }
 
 template <size_t nDim, class Indices>
-void LaunchEdgeFlux(const ScalarFluxOptions& opt, const sf::ScalarFluxParams& params, const SAEdgeParams& sa,
+void LaunchEdgeFlux(const ScalarFluxOptions& opt, const sf::ScalarFluxParams& params, const sgpu::SAEdgeParams& sa,
                     const EdgeFluxData& dView, size_t nEdge, double* out) {
   EdgeFluxKernel<nDim, Indices><<<NumBlocks(nEdge), BLOCK_SIZE>>>(opt, params, sa, dView, nEdge, out);
   gpuErrChk(cudaGetLastError());
@@ -195,7 +195,7 @@ __global__ void VorticityStrainKernel(unsigned short nDim, bool axisymmetric, si
 }  // namespace
 
 bool ComputeSAEdgeFluxes(unsigned nDim, bool incompressible, const ScalarFluxOptions& opt,
-                         const sf::ScalarFluxParams& params, const SAEdgeParams& sa, const EdgeFluxData& data,
+                         const sf::ScalarFluxParams& params, const sgpu::SAEdgeParams& sa, const EdgeFluxData& data,
                          size_t nEdge, size_t nPoint, std::vector<double>& out) {
   if (nDim != 2 && nDim != 3) return false;
   out.assign(6 * nEdge, 0.0);
