@@ -28,28 +28,22 @@
  */
 
 #include "CNumericsSIMD.hpp"
-#include "flow/convection/upwind.hpp"
-#include "flow/convection/centered.hpp"
-#include "flow/diffusion/viscous_fluxes.hpp"
 #include "flow/upstream/convection/upwind.hpp"
 #include "flow/upstream/convection/centered.hpp"
 #include "flow/upstream/diffusion/viscous_fluxes.hpp"
 
 /*--- Two implementations of the compressible edge fluxes:
  *    - upstream_simd (flow/upstream): the upstream SU2 code, verbatim. It is what the CPU runs, so that the CPU
- *      results are bit-for-bit those of upstream SU2.
+ *      results are bit-for-bit those of upstream SU2. It is the only one compiled in this file: the compiler
+ *      (-ffast-math) contracts and reassociates the sums according to its inlining decisions, which depend on what
+ *      else is in the translation unit (with the other implementation here the discrete adjoint of the FSI airfoil
+ *      test differed from upstream at the level of round-off).
  *    - gen_simd (global classes of flow/convection, flow/diffusion): the scalar-generic code that the CPU and the
- *      device share (ef::upwindEdgeFlux...). It is what runs with CUDA_OFFLOAD= (FLUXES), it gives the data of the
- *      device kernel (GetEdgeKernelSetup). Its arithmetic is restructured with respect to upstream, and the
- *      compiler (-ffast-math) rounds it differently at the level of round-off. ---*/
+ *      device share. It is what runs with CUDA_OFFLOAD= (FLUXES) and lives in CNumericsSIMD_gen.cpp. ---*/
 
 namespace upstream_simd {
 #include "CNumericsSIMD_factory.inc"
 }  // namespace upstream_simd
-
-namespace gen_simd {
-#include "CNumericsSIMD_factory.inc"
-}  // namespace gen_simd
 
 /*!
  * \brief This function instantiates both 2D and 3D versions of the implementation in
@@ -63,11 +57,9 @@ CNumericsSIMD* CNumericsSIMD::CreateNumerics(const CConfig& config, int nDim, in
             "         see https://su2code.github.io/docs_v7/Build-SU2-Linux-MacOS/#compiler-optimizations" << endl;
   }
 #endif
-  const bool device = config.GetCUDA_Offload(CUDA_OFFLOAD::FLUXES);
-  if (nDim == 2) return device ? gen_simd::createNumerics<2>(config, iMesh, turbVars)
-                               : upstream_simd::createNumerics<2>(config, iMesh, turbVars);
-  if (nDim == 3) return device ? gen_simd::createNumerics<3>(config, iMesh, turbVars)
-                               : upstream_simd::createNumerics<3>(config, iMesh, turbVars);
+  if (config.GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) return CreateGenericNumerics(config, nDim, iMesh, turbVars);
+  if (nDim == 2) return upstream_simd::createNumerics<2>(config, iMesh, turbVars);
+  if (nDim == 3) return upstream_simd::createNumerics<3>(config, iMesh, turbVars);
 
   return nullptr;
 }

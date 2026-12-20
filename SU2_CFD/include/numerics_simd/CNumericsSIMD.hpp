@@ -100,4 +100,10 @@ public:
    */
   static CNumericsSIMD* CreateNumerics(const CConfig& config, int nDim, int iMesh, const CVariable* turbVars = nullptr);
 
+  /*!
+   * \brief Factory method of the scalar-generic implementation (shared with the device, CNumericsSIMD_gen.cpp), used
+   *        with CUDA_OFFLOAD= (FLUXES). The arguments are those of CreateNumerics.
+   */
+  static CNumericsSIMD* CreateGenericNumerics(const CConfig& config, int nDim, int iMesh, const CVariable* turbVars);
+
 };
