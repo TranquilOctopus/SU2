@@ -125,4 +125,3 @@ CNumericsSIMD* createNumerics(const CConfig& config, int iMesh, const CVariable*
 
   return obj;
 }
-
