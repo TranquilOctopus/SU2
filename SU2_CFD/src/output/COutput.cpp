@@ -1726,8 +1726,10 @@ void COutput::LoadDataIntoSorter(CConfig* config, CGeometry* geometry, CSolver**
 
   /*--- The flow state of a solver that keeps it on the device (CUDA_OFFLOAD= FLUXES) is brought to the host, and
    * likewise the turbulence model that runs on the device (CUDA_OFFLOAD= TURBULENCE), after the flow.
-   * Only when the device is used: SU2_SOL passes a solver array whose unused entries are not initialized. ---*/
-  if (solver != nullptr && (config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES) || config->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE))) {
+   * Only when the device is used, and never in SU2_SOL: it passes the address of a single CBaselineSolver pointer,
+   * not a solver array, so solver[TURB_SOL] is a read past it (and its state is read from the restart file). ---*/
+  if (solver != nullptr && config->GetKind_SU2() != SU2_COMPONENT::SU2_SOL &&
+      (config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES) || config->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE))) {
     if (solver[FLOW_SOL] != nullptr) solver[FLOW_SOL]->SyncHostFlowState(config);
     if (solver[TURB_SOL] != nullptr) solver[TURB_SOL]->SyncHostFlowState(config);
   }
