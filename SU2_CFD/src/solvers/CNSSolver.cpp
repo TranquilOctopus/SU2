@@ -122,6 +122,14 @@ void CNSSolver::Preprocessing(CGeometry *geometry, CSolver **solver_container, C
   bool hostVorticity = true;
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   hostVorticity = !UseDeviceTurbulence(config);
+  /*--- The eddy viscosity of the SST model reads the vorticity (or the strain rate) of the flow: until the model runs on
+   *    the device, the host computes them from the gradient of the initial or restart solution (CTurbSolver::LoadRestart
+   *    needs them for the eddy viscosity of that solution), which is downloaded for it. ---*/
+  if (!hostVorticity && Output && config->GetKind_Turb_Model() == TURB_MODEL::SST && solver_container != nullptr &&
+      solver_container[TURB_SOL] != nullptr && solver_container[TURB_SOL]->GetEddyViscosityDevice() == nullptr) {
+    SyncHostGradient();
+    hostVorticity = true;
+  }
 #endif
 
   if ((Output && hostVorticity) || config->GetVorticityConfinement()) {

@@ -651,6 +651,13 @@ public:
   virtual void SyncHostSolution() {}
 
   /*!
+   * \brief CUDA_OFFLOAD= (..., TURBULENCE): brings the gradient of the primitive variables to the host, where the
+   *        vorticity and the strain rate are computed from it before the turbulence model runs on the device (the
+   *        eddy viscosity of a restart solution needs them).
+   */
+  virtual void SyncHostGradient() {}
+
+  /*!
    * \brief Completes the residual on the host after an explicit evaluation (the multigrid restriction reads all of it),
    *        see SyncHostFlowState. The solvers whose residual is complete on the host do nothing.
    */

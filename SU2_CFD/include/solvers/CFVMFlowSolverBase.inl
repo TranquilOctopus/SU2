@@ -2636,6 +2636,13 @@ void CFVMFlowSolverBase<V, R>::SyncHostFlowState(const CConfig* config) {
 }
 
 template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::SyncHostGradient() {
+  if (!flowState) return;
+  /*--- The gradient of the primitives that was not downloaded when it was computed (turbulence model on the device). ---*/
+  SU2_OMP_SAFE_GLOBAL_ACCESS(if (deviceData->deferHostCopies) deviceData->gradient[0].ToHost();)
+}
+
+template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::SyncHostSolution() {
   if (!flowState) return;
   SU2_OMP_SAFE_GLOBAL_ACCESS(deviceData->solution.ToHost();)

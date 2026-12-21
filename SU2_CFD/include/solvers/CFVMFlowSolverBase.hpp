@@ -474,6 +474,7 @@ class CFVMFlowSolverBase : public CSolver {
 
   void Set_OldSolution() override;
   void SyncHostFlowState(const CConfig* config) override;
+  void SyncHostGradient() override;
   void SyncHostSolution() override;
   void SyncHostResidual() override;
   void SolutionModifiedOnHost() override;
