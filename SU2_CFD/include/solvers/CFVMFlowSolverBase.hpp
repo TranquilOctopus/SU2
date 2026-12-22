@@ -409,7 +409,7 @@ class CFVMFlowSolverBase : public CSolver {
 
   /*!
    * \brief CUDA_OFFLOAD= (FLUXES): describes the problem to the device kernels (fluid model, constants). Implemented
-   *        by the compressible solvers.
+   *        by the compressible and the density-based incompressible solvers.
    */
   virtual flow_gpu::Setup BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const {
     SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) is not available for this solver.", CURRENT_FUNCTION);

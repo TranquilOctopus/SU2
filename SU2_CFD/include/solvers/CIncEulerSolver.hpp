@@ -59,6 +59,14 @@ protected:
   void CommonPreprocessing(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iMesh,
                            unsigned short iRKStep, unsigned short RunTime_EqSystem, bool Output);
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*!
+   * \brief CUDA_OFFLOAD= (FLUXES): the fluid model, the sources and the constants of the problem, as data for the
+   *        device kernels.
+   */
+  flow_gpu::Setup BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const override;
+#endif
+
   /*!
    * \brief Compute the preconditioner for low-Mach flows.
    * \param[in] iPoint - Index of the grid point

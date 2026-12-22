@@ -6028,7 +6028,8 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     }
   }
 
-  /*--- Offloading of the flux and the Jacobian of the edges of the compressible flow solvers to the GPU. The device
+  /*--- Offloading of the flux and the Jacobian of the edges of the compressible and density-based incompressible flow
+   * solvers to the GPU. The device
    * edge loop replaces the CPU one on the finest grid and on the coarse multigrid levels (each level keeps its flow
    * state on the device, the transfers of the cycle run there too; the environment variable SU2_GPU_MG_HOST=1 keeps
    * the coarse levels on the CPU), the boundary
@@ -6042,6 +6043,12 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     const bool upwind = (Kind_ConvNumScheme_Flow == SPACE_UPWIND);
     const bool centered = (Kind_ConvNumScheme_Flow == SPACE_CENTERED);
     const bool pointLimiter = upwind && MUSCL_Flow && (Kind_SlopeLimit_Flow != LIMITER::NONE);
+    const bool compressible = (Kind_Solver == MAIN_SOLVER::EULER || Kind_Solver == MAIN_SOLVER::NAVIER_STOKES ||
+                               Kind_Solver == MAIN_SOLVER::RANS);
+    const bool incompressible = (Kind_Solver == MAIN_SOLVER::INC_EULER ||
+                                 Kind_Solver == MAIN_SOLVER::INC_NAVIER_STOKES);
+    const bool viscousFlow = (Kind_Solver == MAIN_SOLVER::NAVIER_STOKES || Kind_Solver == MAIN_SOLVER::RANS ||
+                              Kind_Solver == MAIN_SOLVER::INC_NAVIER_STOKES);
 
     /*--- The kernel reads the primitives, the gradients and the limiters from the device. ---*/
     if (!GetCUDA_Offload(CUDA_OFFLOAD::GRADIENTS)) {
@@ -6051,9 +6058,13 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       reason = "it requires CUDA_OFFLOAD= (GRADIENTS, LIMITERS, FLUXES) when the scheme uses a slope limiter "
                "(MUSCL_FLOW= YES and SLOPE_LIMITER_FLOW other than NONE), because the kernel reads the limiter from "
                "the GPU.";
-    } else if (Kind_Solver != MAIN_SOLVER::EULER && Kind_Solver != MAIN_SOLVER::NAVIER_STOKES &&
-               Kind_Solver != MAIN_SOLVER::RANS) {
-      reason = "only the compressible Euler, Navier-Stokes and RANS solvers are supported (SOLVER).";
+    } else if (Kind_Solver == MAIN_SOLVER::INC_RANS) {
+      reason = "the incompressible RANS solver is not supported yet (SOLVER= INC_EULER and INC_NAVIER_STOKES are).";
+    } else if (!compressible && !incompressible) {
+      reason = "only the compressible Euler, Navier-Stokes and RANS and the incompressible Euler and Navier-Stokes "
+               "solvers are supported (SOLVER).";
+    } else if (incompressible && Kind_Incomp_System != INCOMP_SYSTEM::DENSITY_BASED) {
+      reason = "the pressure-based incompressible solver is not supported (KIND_INCOMP_SYSTEM= DENSITY_BASED is).";
     } else if (Kind_TimeIntScheme_Flow != EULER_IMPLICIT && Kind_TimeIntScheme_Flow != EULER_EXPLICIT &&
                Kind_TimeIntScheme_Flow != RUNGE_KUTTA_EXPLICIT) {
       reason = "it needs TIME_DISCRE_FLOW= EULER_IMPLICIT, EULER_EXPLICIT or RUNGE-KUTTA_EXPLICIT (the classical RK4 "
@@ -6063,19 +6074,38 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                "device matrix yet.";
     } else if (NewtonKrylov) {
       reason = "NEWTON_KRYLOV= YES is not supported (it evaluates the residual several times per iteration).";
-    } else if (Kind_FluidModel != STANDARD_AIR && Kind_FluidModel != IDEAL_GAS) {
+    } else if (incompressible && Kind_FluidModel != CONSTANT_DENSITY && Kind_FluidModel != INC_IDEAL_GAS &&
+               Kind_FluidModel != INC_IDEAL_GAS_POLY) {
+      reason = "only the fluid models FLUID_MODEL= CONSTANT_DENSITY, INC_IDEAL_GAS and INC_IDEAL_GAS_POLY are "
+               "supported for the incompressible solvers.";
+    } else if (incompressible && Kind_DensityModel == INC_DENSITYMODEL::FLAMELET) {
+      reason = "the flamelet density model is not supported (INC_DENSITY_MODEL).";
+    } else if (compressible && Kind_FluidModel != STANDARD_AIR && Kind_FluidModel != IDEAL_GAS) {
       reason = "only an ideal gas is supported (FLUID_MODEL= STANDARD_AIR or IDEAL_GAS).";
     } else if (Low_Mach_Corr) {
       reason = "LOW_MACH_CORR= YES is not supported (the CPU does not use the vectorized edge loop with it).";
-    } else if (!((upwind && (Kind_Upwind_Flow == UPWIND::ROE || Kind_Upwind_Flow == UPWIND::MSW)) ||
+    } else if (incompressible && !(upwind && Kind_Upwind_Flow == UPWIND::FDS)) {
+      reason = "only the FDS convective scheme (CONV_NUM_METHOD_FLOW) has a GPU kernel for the incompressible solvers.";
+    } else if (compressible && !((upwind && (Kind_Upwind_Flow == UPWIND::ROE || Kind_Upwind_Flow == UPWIND::MSW)) ||
                  (centered && (Kind_Centered_Flow == CENTERED::JST || Kind_Centered_Flow == CENTERED::JST_KE ||
                                Kind_Centered_Flow == CENTERED::JST_MAT || Kind_Centered_Flow == CENTERED::LAX)))) {
       reason = "only the ROE, MSW, JST, JST_KE, JST_MAT and LAX convective schemes (CONV_NUM_METHOD_FLOW) have a GPU "
                "kernel.";
-    } else if (upwind && Kind_Upwind_Flow == UPWIND::ROE && Kind_RoeLowDiss != NO_ROELOWDISS) {
+    } else if (compressible && upwind && Kind_Upwind_Flow == UPWIND::ROE && Kind_RoeLowDiss != NO_ROELOWDISS) {
       reason = "the low dissipation Roe schemes (ROE_LOW_DISSIPATION) are not supported.";
-    } else if (Axisymmetric || Rotating_Frame || Body_Force || GravityForce || VorticityConfinement || Radiation ||
-               Wind_Gust) {
+    } else if (incompressible && (Axisymmetric || Rotating_Frame || GravityForce || VorticityConfinement || Radiation ||
+                                  Wind_Gust || HeatSource || PyCustomSource)) {
+      reason = "only the body force and Boussinesq sources are supported for the incompressible solvers (not "
+               "axisymmetric, rotating frame, gravity, vorticity confinement, radiation, wind gust, volumetric heat "
+               "source, Python custom source).";
+    } else if (incompressible && Kind_Streamwise_Periodic != ENUM_STREAMWISE_PERIODIC::NONE) {
+      reason = "streamwise periodic flow is not supported.";
+    } else if (incompressible && Multizone_Problem) {
+      reason = "multizone problems are not supported for the incompressible solvers.";
+    } else if (incompressible && SBSParam.StochasticBackscatter) {
+      reason = "STOCHASTIC_BACKSCATTER= YES is not supported.";
+    } else if (compressible && (Axisymmetric || Rotating_Frame || Body_Force || GravityForce || VorticityConfinement ||
+                                Radiation || Wind_Gust)) {
       reason = "source terms are not supported (axisymmetric, rotating frame, body force, gravity, vorticity "
                "confinement, radiation, wind gust).";
     } else if (Wall_Functions) {
@@ -6102,13 +6132,16 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                "numbers of the finest grid on the host).";
     } else if (Low_Mach_Precon) {
       reason = "LOW_MACH_PREC= YES is not supported (the preconditioner of the diagonal is not on the GPU).";
-    } else if ((Kind_Solver == MAIN_SOLVER::NAVIER_STOKES || Kind_Solver == MAIN_SOLVER::RANS) &&
-               Kind_ViscosityModel != VISCOSITYMODEL::CONSTANT && Kind_ViscosityModel != VISCOSITYMODEL::SUTHERLAND) {
-      reason = "only the constant and Sutherland viscosity models are supported (VISCOSITY_MODEL).";
-    } else if ((Kind_Solver == MAIN_SOLVER::NAVIER_STOKES || Kind_Solver == MAIN_SOLVER::RANS) &&
-               Kind_ConductivityModel != CONDUCTIVITYMODEL::CONSTANT &&
-               Kind_ConductivityModel != CONDUCTIVITYMODEL::CONSTANT_PRANDTL) {
-      reason = "only the constant and constant Prandtl conductivity models are supported (CONDUCTIVITY_MODEL).";
+    } else if (viscousFlow && Kind_ViscosityModel != VISCOSITYMODEL::CONSTANT &&
+               Kind_ViscosityModel != VISCOSITYMODEL::SUTHERLAND &&
+               !(incompressible && Kind_ViscosityModel == VISCOSITYMODEL::POLYNOMIAL)) {
+      reason = "only the constant and Sutherland viscosity models (and, for the incompressible solvers, the polynomial "
+               "one) are supported (VISCOSITY_MODEL).";
+    } else if (viscousFlow && Kind_ConductivityModel != CONDUCTIVITYMODEL::CONSTANT &&
+               Kind_ConductivityModel != CONDUCTIVITYMODEL::CONSTANT_PRANDTL &&
+               !(incompressible && Kind_ConductivityModel == CONDUCTIVITYMODEL::POLYNOMIAL)) {
+      reason = "only the constant and constant Prandtl conductivity models (and, for the incompressible solvers, the "
+               "polynomial one) are supported (CONDUCTIVITY_MODEL).";
     } else if (Kind_Trans_Model != TURB_TRANS_MODEL::NONE || Kind_HybridRANSLES != NO_HYBRIDRANSLES) {
       reason = "transition models and hybrid RANS/LES are not supported.";
     } else if (Kind_Species_Model != SPECIES_MODEL::NONE || Weakly_Coupled_Heat) {

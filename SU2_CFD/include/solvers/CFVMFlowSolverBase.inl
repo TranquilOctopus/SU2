@@ -35,6 +35,7 @@
 #include "../limiters/computeLimiters.hpp"
 #include "../numerics/flow/vorticity_strain.hpp"
 #include "../numerics_simd/CNumericsSIMD.hpp"
+#include "../numerics_simd/flow/edge_view_host.hpp"
 #include "CFVMFlowSolverBase.hpp"
 
 template <class V, ENUM_REGIME R>
@@ -2017,14 +2018,45 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
                                                       ef_device::ClearMode clear, int8_t* counters,
                                                       ef_device::EdgeFluxTiming* timing, bool massFluxToHost,
                                                       bool resident) {
-  if (!edgeNumerics) return false;
+  constexpr bool incompressible = (R == ENUM_REGIME::INCOMPRESSIBLE);
 
-  /*--- What the CPU numerics do, as data. ---*/
+  /*--- What the CPU numerics do, as data: the compressible numerics describe themselves, the incompressible ones are
+   *    the FDS scheme with the (corrected on the finest grid) average gradient viscous flux, see CDriver. ---*/
   ef::EdgeKernelSetup setup;
+  ef::IncEdgeSetup incSetup;
   ef::FlowView hostView;
-  if (!edgeNumerics->GetEdgeKernelSetup(setup, hostView, *geometry, *nodes) ||
-      !ef_device::CEdgeFluxDevice::HasKernel(setup)) {
-    return false;
+  /*--- Which of the arrays of the solution the scheme reads. ---*/
+  bool useGradRecon = false, useLimiter = false, useGradPrim = false;
+
+  auto pointLimiter = [](LIMITER kind) { return kind != LIMITER::NONE && kind != LIMITER::VAN_ALBADA_EDGE; };
+
+  if constexpr (incompressible) {
+    incSetup.nDim = nDim;
+    incSetup.energy = config->GetEnergy_Equation();
+    incSetup.variableDensity = config->GetVariable_Density_Model();
+    incSetup.viscous = config->GetViscous();
+    incSetup.correct = (MGLevel == MESH_0);
+    incSetup.muscl = (MGLevel == MESH_0) && config->GetMUSCL_Flow();
+    incSetup.umusclKappa = config->GetMUSCL_Kappa_Flow();
+    incSetup.limiterType = config->GetKind_SlopeLimit_Flow();
+
+    hostView.primitives = ef::makeMatrixView(nodes->GetPrimitive());
+    hostView.gradRecon = ef::makeMatrix3View(nodes->GetGradient_Reconstruction());
+    hostView.gradPrim = ef::makeMatrix3View(nodes->GetGradient_Primitive());
+    hostView.limiter = ef::makeMatrixView(nodes->GetLimiter_Primitive());
+
+    useGradRecon = incSetup.muscl;
+    useLimiter = useGradRecon && pointLimiter(incSetup.limiterType);
+    useGradPrim = incSetup.viscous;
+  } else {
+    if (!edgeNumerics || !edgeNumerics->GetEdgeKernelSetup(setup, hostView, *geometry, *nodes) ||
+        !ef_device::CEdgeFluxDevice::HasKernel(setup)) {
+      return false;
+    }
+    const bool upwind = (setup.scheme == ef::FluxScheme::ROE || setup.scheme == ef::FluxScheme::MSW);
+    useGradRecon = upwind && setup.params.muscl;
+    useLimiter = useGradRecon && pointLimiter(setup.params.limiterType);
+    useGradPrim = setup.viscous;
   }
 
   /*--- Where to assemble to, the device copies of the residual and the matrix of the linear solver. ---*/
@@ -2097,11 +2129,9 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
       deviceView.primitives = {ptr, hostView.primitives.ld};
       hostView.primitives = {};
     }
-    const bool upwind = (setup.scheme == ef::FluxScheme::ROE || setup.scheme == ef::FluxScheme::MSW);
-    const bool pointLimiter = setup.params.limiterType != LIMITER::NONE && setup.params.limiterType != LIMITER::VAN_ALBADA_EDGE;
-    if (!(upwind && setup.params.muscl)) hostView.gradRecon = {};
-    if (!(upwind && setup.params.muscl && pointLimiter)) hostView.limiter = {};
-    if (!setup.viscous) hostView.gradPrim = {};
+    if (!useGradRecon) hostView.gradRecon = {};
+    if (!useLimiter) hostView.limiter = {};
+    if (!useGradPrim) hostView.gradPrim = {};
     if (auto* ptr = gradientOnDevice(hostView.gradRecon.ptr)) {
       deviceView.gradRecon = {ptr, hostView.gradRecon.ld, hostView.gradRecon.inner};
       hostView.gradRecon = {};
@@ -2117,8 +2147,8 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
   }
 
   /*--- Resident mode: the data of the JST scheme is computed on the device, the counters live there. ---*/
-  if (resident && flowState) {
-    edgeFluxDevice->SetResident(true);
+  if (resident && flowState) edgeFluxDevice->SetResident(true);
+  if (!incompressible && resident && flowState) {
     deviceView.lambda = {flowState->Lambda()};
     deviceView.sensor = {flowState->Sensor()};
     deviceView.undivLaplacian = {flowState->Laplacian(), static_cast<size_t>(nVar)};
@@ -2130,6 +2160,16 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
   if (counters != nullptr) hostView.nonPhysCounter = counters;
 
   const su2double umusclRamp = config->GetMUSCLRampValue() * config->GetNewtonKrylovRelaxation();
+
+  if constexpr (incompressible) {
+    /*--- Without the mirrors the arrays that the scheme does not read are not uploaded either. ---*/
+    if (!useGradRecon) hostView.gradRecon = {};
+    if (!useLimiter) hostView.limiter = {};
+    if (!useGradPrim) hostView.gradPrim = {};
+    return edgeFluxDevice->ComputeInc(incSetup, implicit, SU2_TYPE::GetValue(umusclRamp), deviceView, hostView,
+                                      targets, clear, nullptr, timing);
+  }
+
   double* massFlux = (config->GetBounded_Scalar() && (counters == nullptr || massFluxToHost || resident))
                          ? EdgeMassFluxes.data()
                          : nullptr;
@@ -2367,6 +2407,28 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
     ErrorCounter = flowState->ComputePrimitives(d.solution.DeviceWrite(), d.solutionOld.DeviceRead(),
                                                 d.primitives.DeviceWrite(), d.velocity2.DeviceWrite());
 
+    if constexpr (R == ENUM_REGIME::INCOMPRESSIBLE) {
+      /*--- The artificial compressibility factor (SetBeta_Parameter): the finest active grid stores the maximum of the
+       *    velocity for all the levels. ---*/
+      if (MGLevel == config->GetFinestMesh()) {
+        su2double maxVel2 = flowState->MaxVelocity2(d.velocity2.DeviceRead()), globalMaxVel2 = 0.0;
+        SU2_MPI::Allreduce(&maxVel2, &globalMaxVel2, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+        config->SetMax_Vel2(max(1e-10, globalMaxVel2));
+      }
+      const su2double betaInc2 = max(su2double(4.1), config->GetBeta_Factor()) * config->GetMax_Vel2();
+      flowState->SetBetaInc2(d.primitives.DeviceWrite(), SU2_TYPE::GetValue(betaInc2));
+
+      /*--- The pressure range for the mass flow outlet (SetRangePressure, which also takes the maximum of the
+       *    minima over the ranks). ---*/
+      if (fineLevel) {
+        const auto range = flowState->ComputePressureRange(d.primitives.DeviceRead());
+        su2double minP = range.min, maxP = range.max, globalMinP = 0.0, globalMaxP = 0.0;
+        SU2_MPI::Allreduce(&minP, &globalMinP, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+        SU2_MPI::Allreduce(&maxP, &globalMaxP, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+        config->SetRangePressure(globalMinP, globalMaxP);
+      }
+    }
+
     if (fineLevel && config->GetComm_Level() == COMM_FULL) {
       unsigned long tmp = ErrorCounter;
       SU2_MPI::Allreduce(&tmp, &ErrorCounter, 1, MPI_UNSIGNED_LONG, MPI_SUM, SU2_MPI::GetComm());
@@ -2524,6 +2586,12 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
     }
     edgeNonPhysicalCount = edgeFluxDevice->CountNonPhysicalEdges();
 
+    /*--- The sources of the incompressible solver (body force, Boussinesq), which Source_Residual leaves to the
+     *    device, before the boundary conditions as on the CPU. ---*/
+    if constexpr (R == ENUM_REGIME::INCOMPRESSIBLE) {
+      flowState->AddSourceResidual(d.solution.DeviceRead(), d.primitives.DeviceRead(), LinSysRes.GetDevicePointer());
+    }
+
     /*--- What the host boundary conditions read: the state of their points, and the old solution of the points
      *    where the symmetry planes and Euler walls modify it. ---*/
     DownloadBoundaryState();
@@ -2576,7 +2644,8 @@ void CFVMFlowSolverBase<V, R>::PrepareImplicitOnDevice(CGeometry* geometry, CCon
     /*--- The coarse levels add the truncation error of the multigrid to the residual. ---*/
     deviceNorms = flowState->PrepareImplicitSystem(Jacobian.DeviceBlockArrays().d, LinSysRes.GetDevicePointer(),
                                                    LinSysSol.GetDevicePointer(),
-                                                   MGLevel == MESH_0 ? nullptr : flowState->TruncError());
+                                                   MGLevel == MESH_0 ? nullptr : flowState->TruncError(),
+                                                   d.primitives.DeviceRead());
     edgeAssembledOnDevice = false;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
@@ -2650,7 +2719,8 @@ void CFVMFlowSolverBase<V, R>::DeviceExplicitIteration(CGeometry* geometry, CCon
     const double alpha = (scheme == RUNGE_KUTTA_EXPLICIT) ? SU2_TYPE::GetValue(config->Get_Alpha_RKStep(iRKStep)) : 1.0;
     deviceNorms = flowState->ExplicitUpdate(d.solution.DeviceWrite(), d.solutionOld.DeviceRead(),
                                             LinSysRes.GetDevicePointer(), alpha,
-                                            MGLevel == MESH_0 ? nullptr : flowState->TruncError());
+                                            MGLevel == MESH_0 ? nullptr : flowState->TruncError(),
+                                            d.primitives.DeviceRead());
     edgeResidualPending = false;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS

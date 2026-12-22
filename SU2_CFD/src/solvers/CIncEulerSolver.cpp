@@ -1037,9 +1037,114 @@ void CIncEulerSolver::SetReferenceValues(const CConfig& config) {
 
 }
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+flow_gpu::Setup CIncEulerSolver::BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const {
+  flow_gpu::Setup s;
+  s.nDim = nDim;
+  s.incompressible = true;
+  s.viscous = config->GetViscous();
+  s.maxDeltaTime = SU2_TYPE::GetValue(config->GetMax_DeltaTime());
+
+  auto& inc = s.inc;
+  inc.energy = config->GetEnergy_Equation();
+  inc.variableDensity = config->GetVariable_Density_Model();
+  inc.bodyForce = config->GetBody_Force();
+  inc.boussinesq = (config->GetKind_DensityModel() == INC_DENSITYMODEL::BOUSSINESQ);
+  if (inc.bodyForce) {
+    for (auto iDim = 0u; iDim < nDim; ++iDim) {
+      inc.bodyForceVector[iDim] = SU2_TYPE::GetValue(config->GetBody_Force_Vector()[iDim]);
+    }
+  }
+  inc.forceRef = SU2_TYPE::GetValue(config->GetForce_Ref());
+  inc.densityFreeStream = SU2_TYPE::GetValue(config->GetDensity_FreeStreamND());
+  inc.temperatureFreeStream = SU2_TYPE::GetValue(config->GetTemperature_FreeStreamND());
+  inc.thermalExpansion = SU2_TYPE::GetValue(config->GetThermal_Expansion_CoeffND());
+
+  /*--- The values that the constructors of the fluid models of the solver receive. ---*/
+  using Fluid = flow_gpu::IncFluidParams;
+  auto& f = inc.fluid;
+  switch (config->GetKind_FluidModel()) {
+    case CONSTANT_DENSITY: f.model = Fluid::CONSTANT_DENSITY; break;
+    case INC_IDEAL_GAS: f.model = Fluid::IDEAL_GAS; break;
+    case INC_IDEAL_GAS_POLY: f.model = Fluid::IDEAL_GAS_POLYNOMIAL; break;
+    default:
+      SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): this fluid model is not supported.", CURRENT_FUNCTION);
+  }
+  f.density = SU2_TYPE::GetValue(config->GetDensity_FreeStreamND());
+  f.cp = SU2_TYPE::GetValue(config->GetSpecific_Heat_CpND());
+  f.stdRefTemp = SU2_TYPE::GetValue(STD_REF_TEMP / config->GetTemperature_Ref());
+  f.gasConstant = SU2_TYPE::GetValue(config->GetGas_ConstantND());
+  f.pressure = SU2_TYPE::GetValue(config->GetPressure_ThermodynamicND());
+  f.temperatureMin = SU2_TYPE::GetValue(config->GetTemperatureLimits(0));
+  f.temperatureMax = SU2_TYPE::GetValue(config->GetTemperatureLimits(1));
+  if (f.model == Fluid::IDEAL_GAS_POLYNOMIAL) {
+    for (int i = 0; i < Fluid::N_POLY; ++i) f.cpCoeffs[i] = SU2_TYPE::GetValue(config->GetCp_PolyCoeffND(i));
+  }
+
+  if (!s.viscous) return s;
+
+  switch (config->GetKind_ViscosityModel()) {
+    case VISCOSITYMODEL::CONSTANT:
+      f.viscosity = Fluid::CONSTANT_VISCOSITY;
+      f.muConstant = SU2_TYPE::GetValue(config->GetMu_ConstantND(0));
+      break;
+    case VISCOSITYMODEL::SUTHERLAND:
+      f.viscosity = Fluid::SUTHERLAND;
+      f.muRef = SU2_TYPE::GetValue(config->GetMu_RefND(0));
+      f.tRef = SU2_TYPE::GetValue(config->GetMu_Temperature_RefND(0));
+      f.sRef = SU2_TYPE::GetValue(config->GetMu_SND(0));
+      break;
+    case VISCOSITYMODEL::POLYNOMIAL:
+      f.viscosity = Fluid::POLYNOMIAL_VISCOSITY;
+      for (int i = 0; i < Fluid::N_POLY; ++i) f.muCoeffs[i] = SU2_TYPE::GetValue(config->GetMu_PolyCoeffND(i));
+      break;
+    default:
+      SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): this viscosity model is not supported.", CURRENT_FUNCTION);
+  }
+
+  const bool ransModel = (config->GetKind_ConductivityModel_Turb() == CONDUCTIVITYMODEL_TURB::CONSTANT_PRANDTL);
+  f.prandtlTurb = SU2_TYPE::GetValue(config->GetPrandtl_Turb(0));
+  switch (config->GetKind_ConductivityModel()) {
+    case CONDUCTIVITYMODEL::CONSTANT:
+      f.conductivity = ransModel ? Fluid::CONSTANT_CONDUCTIVITY_RANS : Fluid::CONSTANT_CONDUCTIVITY;
+      f.ktConstant = SU2_TYPE::GetValue(config->GetThermal_Conductivity_ConstantND(0));
+      break;
+    case CONDUCTIVITYMODEL::CONSTANT_PRANDTL:
+      f.conductivity = ransModel ? Fluid::CONSTANT_PRANDTL_RANS : Fluid::CONSTANT_PRANDTL;
+      f.prandtlLam = SU2_TYPE::GetValue(config->GetPrandtl_Lam(0));
+      break;
+    case CONDUCTIVITYMODEL::POLYNOMIAL:
+      f.conductivity = ransModel ? Fluid::POLYNOMIAL_CONDUCTIVITY_RANS : Fluid::POLYNOMIAL_CONDUCTIVITY;
+      for (int i = 0; i < Fluid::N_POLY; ++i) f.ktCoeffs[i] = SU2_TYPE::GetValue(config->GetKt_PolyCoeffND(i));
+      break;
+    default:
+      SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): this conductivity model is not supported.", CURRENT_FUNCTION);
+  }
+  return s;
+}
+#endif
+
 void CIncEulerSolver::CommonPreprocessing(CGeometry *geometry, CSolver **solver_container, CConfig *config, unsigned short iMesh,
                                           unsigned short iRKStep, unsigned short RunTime_EqSystem, bool Output) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (FLUXES): primitives, beta and pressure range on the device. The configuration refuses what the
+   *    rest of this routine would do (centered schemes, dual time, pressure-based solver). ---*/
+  if (UseDeviceState(config)) {
+    DeviceCommonPreprocessing(geometry, solver_container, config, Output);
+
+    /*--- The mass flow outlets integrate the primitives of their points on the host. ---*/
+    if (config->GetnMarker_Outlet() != 0) {
+      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+        DownloadBoundaryState();
+        GetOutlet_Properties(geometry, config, iMesh, Output);
+      }
+      END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    }
+    return;
+  }
+#endif
 
   const bool implicit   = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
   const bool center     = (config->GetKind_ConvNumScheme_Flow() == SPACE_CENTERED);
@@ -1231,6 +1336,13 @@ void CIncEulerSolver::SetTime_Step(CGeometry *geometry, CSolver **solver_contain
                                    unsigned short iMesh, unsigned long Iteration) {
   SU2_ZONE_SCOPED
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (UseDeviceState(config)) {
+    DeviceSetTimeStep(config);
+    return;
+  }
+#endif
+
   /*--- Define an object to compute the viscous eigenvalue. ---*/
   struct LambdaVisc {
     const bool energy;
@@ -1408,6 +1520,13 @@ void CIncEulerSolver::Centered_Residual(CGeometry *geometry, CSolver **solver_co
 void CIncEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_container,
                                       CNumerics **numerics_container, CConfig *config, unsigned short iMesh) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (UseDeviceEdgeLoop(config)) {
+    EdgeFluxResidualOnDevice(geometry, config);
+    return;
+  }
+#endif
 
   CNumerics* numerics = numerics_container[CONV_TERM + omp_get_thread_num()*MAX_TERMS];
 
@@ -1598,6 +1717,12 @@ bool CIncEulerSolver::ComputeConsistentExtrapolation(CFluidModel* fluidModel, un
 void CIncEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_container,
                                       CNumerics **numerics_container, CConfig *config, unsigned short iMesh) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- Body force and Boussinesq are added on the device with the edge residual (EdgeFluxResidualOnDevice), the
+   *    configuration refuses the other sources. ---*/
+  if (UseDeviceEdgeLoop(config)) return;
+#endif
 
   /*--- Pick one numerics object per thread. ---*/
   CNumerics* numerics = numerics_container[SOURCE_FIRST_TERM + omp_get_thread_num()*MAX_TERMS];
@@ -2143,6 +2268,16 @@ FORCEINLINE void CIncEulerSolver::Explicit_Iteration(CGeometry *geometry, CSolve
     CFVMFlowSolverBase<CIncEulerVariable, ENUM_REGIME::INCOMPRESSIBLE>::Explicit_Iteration<IntegrationType>(geometry, solver_container, config, iRKStep);
     return;
   }
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (FLUXES): the preconditioned update on the device (classical RK4 is refused). ---*/
+  if constexpr (IntegrationType != CLASSICAL_RK4_EXPLICIT) {
+    if (UseDeviceState(config) && !config->GetContinuous_Adjoint()) {
+      DeviceExplicitIteration(geometry, config, iRKStep, IntegrationType);
+      return;
+    }
+  }
+#endif
 
   struct Precond {
     const CIncEulerSolver* solver;
