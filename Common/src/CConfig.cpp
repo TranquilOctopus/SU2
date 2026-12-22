@@ -6093,11 +6093,14 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                "kernel.";
     } else if (compressible && upwind && Kind_Upwind_Flow == UPWIND::ROE && Kind_RoeLowDiss != NO_ROELOWDISS) {
       reason = "the low dissipation Roe schemes (ROE_LOW_DISSIPATION) are not supported.";
+    } else if (PyCustomSource) {
+      reason = "PYTHON_CUSTOM_SOURCE= YES is not supported (the custom source is added to the residual on the host, "
+               "only the rows of the boundary points reach the device, the interior source would be lost).";
     } else if (incompressible && (Axisymmetric || Rotating_Frame || GravityForce || VorticityConfinement || Radiation ||
-                                  Wind_Gust || HeatSource || PyCustomSource)) {
+                                  Wind_Gust || HeatSource)) {
       reason = "only the body force and Boussinesq sources are supported for the incompressible solvers (not "
                "axisymmetric, rotating frame, gravity, vorticity confinement, radiation, wind gust, volumetric heat "
-               "source, Python custom source).";
+               "source).";
     } else if (incompressible && Kind_Streamwise_Periodic != ENUM_STREAMWISE_PERIODIC::NONE) {
       reason = "streamwise periodic flow is not supported.";
     } else if (incompressible && Multizone_Problem) {
