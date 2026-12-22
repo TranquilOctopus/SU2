@@ -1,15 +1,20 @@
 /*!
  * \file CFlowStateDevice.hpp
- * \brief Device kernels for the flow state of the finest grid of the compressible flow solvers (CUDA_OFFLOAD=
- *        FLUXES): the primitive variables of an ideal gas, the local time step, the spectral radius, pressure
- *        sensor and undivided Laplacian of the JST scheme, the diagonal Vol/dt and the right hand side of the
- *        implicit system with its residual norms, the update of the solution with its under-relaxation, and the
- *        adaption of the local CFL numbers (CFL_ADAPT= YES).
+ * \brief Device kernels for the flow state of the finest grid of the flow solvers (CUDA_OFFLOAD= FLUXES): the
+ *        primitive variables, the local time step, the spectral radius, pressure sensor and undivided Laplacian of
+ *        the JST scheme, the diagonal of the implicit system and its right hand side with its residual norms, the
+ *        update of the solution, and the adaption of the local CFL numbers (CFL_ADAPT= YES).
  * \details Every kernel does what the CPU code of CEulerVariable/CNSVariable::SetPrimVar,
  *          CFVMFlowSolverBase::SetTime_Step_impl, SetMax_Eigenvalue_impl, SetCentered_Dissipation_Sensor_impl,
  *          CEulerSolver::SetUndivided_Laplacian, PrepareImplicitIteration_impl and
  *          CEulerSolver::ComputeUnderRelaxationFactor + CompleteImplicitIteration do, in the same order of the
  *          operations for every point (the sums over the neighbors of a point follow the order of its adjacency).
+ *          With Setup::incompressible the same object serves the density-based incompressible solver
+ *          (CIncEulerSolver / CIncNSSolver, kernels in CFlowStateIncDevice.cu): the primitives are those of
+ *          CIncEulerVariable/CIncNSVariable::SetPrimVar (nDim + 10 columns), the diagonal of the implicit system
+ *          and the explicit update use the preconditioner of CIncEulerSolver::SetPreconditioner, there is no
+ *          under-relaxation, and there are the artificial compressibility parameter, the pressure range and the
+ *          body force and Boussinesq sources. The solution has nDim + 2 variables in both regimes.
  *          The reductions (norms, min/max of the time step) use a fixed partition of the points and a fixed order of
  *          combination, so they give the same result in every run.
  *          The class owns the device arrays that have no host counterpart (spectral radius, sensor, Laplacian, time
@@ -81,10 +86,63 @@ struct FluidParams {
 };
 
 /*!
+ * \brief The fluid model of the incompressible solver as data: CConstantDensity (also with Boussinesq),
+ *        CIncIdealGas or CIncIdealGasPolynomial with their viscosity and conductivity models (non-dimensional values,
+ *        those that the constructors of the CPU classes receive).
+ */
+struct IncFluidParams {
+  static constexpr int N_POLY = 5; /*!< \brief Number of polynomial coefficients (N_POLY_COEFFS). */
+
+  enum Model { CONSTANT_DENSITY = 0, IDEAL_GAS, IDEAL_GAS_POLYNOMIAL };
+  int model = CONSTANT_DENSITY;
+  double density = 1.0;     /*!< \brief Constant density. */
+  double cp = 1.0;          /*!< \brief Specific heat (not for the polynomial model). */
+  double stdRefTemp = 0.0;  /*!< \brief Temperature of zero enthalpy. */
+  double gasConstant = 1.0; /*!< \brief Ideal gases. */
+  double pressure = 1.0;    /*!< \brief Ideal gases: the thermodynamic (operating) pressure. */
+  double cpCoeffs[N_POLY] = {};
+  double temperatureMin = 0.0;    /*!< \brief TEMPERATURE_LIMITS, outside of them the state is not physical. ... */
+  double temperatureMax = 5000.0; /*!< \brief ... The minimum also bounds the Newton iterations (polynomial). */
+
+  enum Viscosity { NO_VISCOSITY = 0, CONSTANT_VISCOSITY, SUTHERLAND, POLYNOMIAL_VISCOSITY };
+  int viscosity = NO_VISCOSITY;
+  double muConstant = 0.0, muRef = 0.0, tRef = 1.0, sRef = 0.0;
+  double muCoeffs[N_POLY] = {};
+
+  /*--- The "RANS" variants add cp * muT / Pr_t of the point, as CIncNSVariable::SetPrimVar gives the eddy viscosity
+   *    to the fluid model before the conductivity is evaluated. ---*/
+  enum Conductivity { NO_CONDUCTIVITY = 0, CONSTANT_CONDUCTIVITY, CONSTANT_CONDUCTIVITY_RANS, CONSTANT_PRANDTL,
+                      CONSTANT_PRANDTL_RANS, POLYNOMIAL_CONDUCTIVITY, POLYNOMIAL_CONDUCTIVITY_RANS };
+  int conductivity = NO_CONDUCTIVITY;
+  double prandtlLam = 0.72, prandtlTurb = 0.9, ktConstant = 0.0;
+  double ktCoeffs[N_POLY] = {};
+};
+
+/*!
+ * \brief What the kernels of the incompressible regime need besides Setup.
+ */
+struct IncSetup {
+  IncFluidParams fluid;
+  bool energy = false;          /*!< \brief CConfig::GetEnergy_Equation. */
+  bool variableDensity = false; /*!< \brief CConfig::GetVariable_Density_Model. */
+  /*--- Sources (AddSourceResidual). ---*/
+  bool bodyForce = false, boussinesq = false;
+  double bodyForceVector[3] = {0.0, 0.0, 0.0};
+  double forceRef = 1.0;              /*!< \brief CConfig::GetForce_Ref. */
+  double densityFreeStream = 1.0;     /*!< \brief CConfig::GetDensity_FreeStreamND. */
+  double temperatureFreeStream = 0.0; /*!< \brief CConfig::GetTemperature_FreeStreamND. */
+  double thermalExpansion = 0.0;      /*!< \brief CConfig::GetThermal_Expansion_CoeffND. */
+};
+
+/*!
  * \brief What the kernels need to know of the problem.
  */
 struct Setup {
-  size_t nDim = 3;                /*!< \brief 2 or 3, the number of variables is nDim + 2, of primitives nDim + 9. */
+  size_t nDim = 3;                /*!< \brief 2 or 3, the number of variables is nDim + 2, of primitives nDim + 9 (compressible)
+                                              or nDim + 10 (incompressible). */
+  bool incompressible = false;    /*!< \brief Which regime; "fluid", "gamma", "prandtlTurb" and "maxUpdateFraction" are
+                                              compressible only, "inc" incompressible only. */
+  IncSetup inc;
   bool viscous = false;           /*!< \brief Navier-Stokes or RANS. */
   bool turbulent = false;         /*!< \brief The eddy viscosity of a turbulence model is an input of the primitives. */
   bool kineticEnergy = false;     /*!< \brief The turbulent kinetic energy is an input of the primitives (SST). */
@@ -105,6 +163,11 @@ inline bool MarkerContributesToSpectralRadius(unsigned short kindBC) {
 /*! \brief Min and max of the local time step before the cap of CConfig::GetMax_DeltaTime (of the domain points). */
 struct TimeStepRange {
   double min = 1.0e30, max = 0.0;
+};
+
+/*! \brief Min and max of the pressure of all the points (of this rank), incompressible. */
+struct PressureRange {
+  double min = 1.0e300, max = -1.0e300;
 };
 
 /*! \brief Min, max and sum of the adapted local CFL numbers of the domain points (of this rank). */
@@ -141,6 +204,8 @@ struct TransferCounters {
  */
 class CFlowStateDevice {
  public:
+  struct Impl; /*!< \brief Defined in the source files of the kernels (CFlowStateDeviceImpl.cuh). */
+
   /*!
    * \param[in] geometry - Device copy of the finest grid.
    * \param[in] setup - Dimension, fluid model and constants.
@@ -203,6 +268,25 @@ class CFlowStateDevice {
    * \return Number of points with a non-physical state.
    */
   unsigned long ComputePrimitives(double* solution, const double* solutionOld, double* primitives, double* velocity2);
+
+  /*!
+   * \brief Incompressible: the largest squared velocity of all the points (halos included) of this rank, at least 0,
+   *        as CIncEulerSolver::SetBeta_Parameter computes it before the reduction over the ranks.
+   */
+  double MaxVelocity2(const double* velocity2);
+
+  /*! \brief Incompressible: the artificial compressibility parameter of all the points, into their primitives. */
+  void SetBetaInc2(double* primitives, double betaInc2);
+
+  /*! \brief Incompressible: min and max of the pressure of all the points (CIncEulerSolver::SetRangePressure). */
+  PressureRange ComputePressureRange(const double* primitives);
+
+  /*!
+   * \brief Incompressible: adds the body force and Boussinesq sources (CSourceIncBodyForce, CSourceBoussinesq) of the
+   *        domain points to the momentum rows of the residual. With both on, the body force is added twice, as the CPU
+   *        does (it uses the body force numerics for the two loops). No Jacobians.
+   */
+  void AddSourceResidual(const double* solution, const double* primitives, double* residual);
 
   /*!
    * \brief Spectral radius of the JST scheme (SetMax_Eigenvalue_impl) of the domain points, and the halo exchange.
@@ -282,9 +366,11 @@ class CFlowStateDevice {
    * \param[in,out] truncError - Device truncation error of the multigrid (TruncError(), coarse grids only, nullptr on
    *            the finest grid): the right hand side is -(residual + truncation error), and where the time step is
    *            zero it is set to zero, as the CPU does.
+   * \param[in] primitives - Incompressible only (required): the term added to the diagonal block is the
+   *            preconditioner of the point times Vol/dt.
    */
   ResidualNorms PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual, double* increment,
-                                      double* truncError = nullptr);
+                                      double* truncError = nullptr, const double* primitives = nullptr);
 
   /*!
    * \brief Device array (nPoint x nVar, zero at first) with the truncation error of the multigrid (the forcing term
@@ -295,7 +381,8 @@ class CFlowStateDevice {
   /*!
    * \brief Under-relaxation factor of every domain point (CEulerSolver::ComputeUnderRelaxationFactor), update of the
    *        solution (CompleteImplicitIteration: CVariable::AddSolution sets solution = old solution + relaxation *
-   *        increment), and halo exchange of the new solution.
+   *        increment), and halo exchange of the new solution. Incompressible: the solver has no under-relaxation, the
+   *        factor is 1 and UnderRelaxation() is not written.
    */
   void UpdateSolution(double* solution, const double* solutionOld, const double* increment);
 
@@ -309,9 +396,11 @@ class CFlowStateDevice {
    * \param[in] residual - Device residual, with the contributions of the boundary conditions.
    * \param[in] alpha - Coefficient of the Runge-Kutta stage (1 for the explicit Euler scheme).
    * \param[in] truncError - Device truncation error of the multigrid (coarse grids), added to the residual, or nullptr.
+   * \param[in] primitives - Incompressible only (required): the residual is multiplied by the inverse preconditioner of
+   *            the point, the norms are those of the product.
    */
   ResidualNorms ExplicitUpdate(double* solution, const double* solutionOld, const double* residual, double alpha,
-                               const double* truncError = nullptr);
+                               const double* truncError = nullptr, const double* primitives = nullptr);
 
   /*! \brief Rows of the old solution of the projected points, to the host and back (the symmetry planes and Euler
    *         walls read and modify them). */
@@ -352,7 +441,6 @@ class CFlowStateDevice {
   size_t NumResidualRows() const;
 
  private:
-  struct Impl;
   std::unique_ptr<Impl> impl;
 };
 
