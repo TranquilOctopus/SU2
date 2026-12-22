@@ -48,6 +48,8 @@
 #include "../../SU2_CFD/include/numerics/turbulent/sstDeviceCheck.hpp"
 #include "../../SU2_CFD/include/numerics/turbulent/turb_sources.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/edge_view_host.hpp"
+#include "../../SU2_CFD/include/numerics/turbulent/turb_sst_edge_flux.hpp"
+#include "../../SU2_CFD/include/variables/CIncNSVariable.hpp"
 #include "../../SU2_CFD/include/variables/CNSVariable.hpp"
 #include "../../SU2_CFD/include/variables/CTurbSSTVariable.hpp"
 
@@ -195,21 +197,26 @@ struct EdgeFixture {
 
   size_t nEdge, nPoint;
   std::unique_ptr<CConfig> config;
-  std::unique_ptr<CNSVariable> flow;
+  std::unique_ptr<CFlowVariable> flow;
   std::unique_ptr<CTurbSSTVariable> turb;
   std::vector<unsigned long> node0, node1;
   su2activematrix normal, coord, gridVel;
   su2activevector massFlux;
 
-  EdgeFixture(size_t nEdge_, size_t nPoint_, unsigned seed) : nEdge(nEdge_), nPoint(nPoint_) {
+  EdgeFixture(size_t nEdge_, size_t nPoint_, unsigned seed, bool inc = false, const std::string& extra = "")
+      : nEdge(nEdge_), nPoint(nPoint_) {
     config = MakeConfig(
-        "SOLVER= RANS\n"
+        std::string(inc ? "SOLVER= INC_RANS\nVISCOSITY_MODEL= CONSTANT_VISCOSITY\n" : "SOLVER= RANS\n") +
         "KIND_TURB_MODEL= SST\n"
         "REYNOLDS_NUMBER= 5e6\n"
         "MUSCL_FLOW= YES\n"
-        "SLOPE_LIMITER_FLOW= VENKATAKRISHNAN\n");
+        "SLOPE_LIMITER_FLOW= VENKATAKRISHNAN\n" + extra);
     const su2double velocity[3] = {1.0, 0.0, 0.0};
-    flow.reset(new CNSVariable(1.0, velocity, 1e5, nPoint, nDim, nDim + 2, config.get()));
+    if (inc) {
+      flow.reset(new CIncNSVariable(0.0, velocity, 300.0, nPoint, nDim, nDim + 2, config.get()));
+    } else {
+      flow.reset(new CNSVariable(1.0, velocity, 1e5, nPoint, nDim, nDim + 2, config.get()));
+    }
     su2double constants[11];
     MakeConstants(false, constants);
     turb.reset(new CTurbSSTVariable(1e-3, 100.0, 1e-3, nPoint, nDim, 2, constants, config.get()));
@@ -248,13 +255,13 @@ struct EdgeFixture {
       const double T = 250 + 100 * uni(gen), p = 1e5 * (0.8 + 0.4 * uni(gen)), rho = p / (287.058 * T);
       const double mu = 1.8e-5 * (0.8 + 0.4 * uni(gen));
       double v2 = 0.0;
-      flow->SetPrimitive(iPoint, 0, T);
+      flow->SetPrimitive(iPoint, 0, inc ? p : T);
       for (size_t iDim = 0; iDim < nDim; ++iDim) {
         const double v = 200 * sgn(gen);
         v2 += v * v;
         flow->SetPrimitive(iPoint, 1 + iDim, v);
       }
-      flow->SetPrimitive(iPoint, nDim + 1, p);
+      flow->SetPrimitive(iPoint, nDim + 1, inc ? T : p);
       flow->SetPrimitive(iPoint, nDim + 2, rho);
       flow->SetPrimitive(iPoint, nDim + 3, 1004.5 * T + 0.5 * v2);
       flow->SetPrimitive(iPoint, nDim + 4, std::sqrt(1.4 * 287.058 * T));
@@ -805,6 +812,67 @@ TEST_CASE("SST source: device vs host", "[CUDA]") {
     /*--- The dimensionless limit only changes the limits of the solution, not the source. ---*/
     CheckSource(nDim, "V2003m, DIMENSIONLESS_LIMIT", false, false);
   }
+}
+
+namespace {
+
+/*============================================================================================================
+ * Edge flux, incompressible: the device against the scheme that the CPU solver runs (CScalarFlux_SST of
+ * turb_sst_edge_flux.hpp, constructed from the config), with the real incompressible variable class. The options of
+ * the discretization come from the config for both, as in the solver.
+ *============================================================================================================*/
+
+template <size_t nDim>
+void CheckIncompressibleEdgeFlux(const std::string& name, const std::string& extra, bool boundary) {
+  using Inc = CIncEulerVariable::CIndices<unsigned short>;
+  const size_t nEdge = 160, nPoint = 70;
+  EdgeFixture<nDim> f(nEdge, nPoint, 2468 + nDim, true, extra);
+  f.config->SetGlobalParam(MAIN_SOLVER::INC_RANS, RUNTIME_TURB_SYS);
+
+  const auto opt = boundary ? ScalarFluxOptions::BoundaryConvective(*f.config, f.config->GetBounded_Turb())
+                            : ScalarFluxOptions::Interior(*f.config, f.config->GetBounded_Turb(),
+                                                          f.config->GetUse_Accurate_Turb_Jacobians());
+  const auto params = sgpu::CScalarFlux_SST<su2double, Inc, nDim, 2>::ParamsFromConfig(*f.config);
+
+  const CScalarFlux_SST<su2double, Inc, nDim, 2> flux(*f.config);
+  const EdgeSide<CTurbSSTVariable> side{*f.turb, f.flow.get(), CMatrixView<const su2double>(f.coord),
+                                       CMatrixView<const su2double>(f.gridVel)};
+  std::vector<double> host(20 * nEdge, 0.0);
+  for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+    const auto normal = gatherVariables<nDim>(iEdge, f.normal);
+    const su2double massFlux = opt.boundedScalar ? f.massFlux(iEdge) : su2double(0.0);
+    const auto res = flux.ComputeFlux(opt, f.node0[iEdge], side, f.node1[iEdge], side, normal, massFlux);
+    WriteResult<nDim>(host, iEdge, res, opt.implicit);
+  }
+
+  std::vector<double> device;
+  REQUIRE(sst_device::ComputeSSTEdgeFluxes(nDim, true, opt, params, f.Data(), nEdge, nPoint, device));
+
+  Diff d = Compare(host, device, 20, 0, 4);
+  if (opt.implicit) d.Merge(Compare(host, device, 20, 4, 16));
+
+  std::cout << std::scientific << std::setprecision(2) << "inc. SST edge flux " << nDim << "D " << name
+            << ": device vs CPU solver scheme max rel. diff " << d.max << " (bitwise " << d.nBitwise << "/" << d.nTotal
+            << ")" << std::endl;
+  CHECK(d.max <= kTolerance);
+}
+
+template <size_t nDim>
+void CheckIncompressibleEdgeFluxAll() {
+  const std::string muscl = "MUSCL_TURB= YES\n";
+  CheckIncompressibleEdgeFlux<nDim>("1st order", "MUSCL_TURB= NO\n", false);
+  CheckIncompressibleEdgeFlux<nDim>("MUSCL", muscl + "SLOPE_LIMITER_TURB= VENKATAKRISHNAN\n", false);
+  CheckIncompressibleEdgeFlux<nDim>("MUSCL no limiter", muscl + "SLOPE_LIMITER_TURB= NONE\n", false);
+  CheckIncompressibleEdgeFlux<nDim>("accurate Jacobians", muscl + "USE_ACCURATE_TURB_JACOBIANS= YES\n", false);
+  CheckIncompressibleEdgeFlux<nDim>("bounded scalar", "CONV_NUM_METHOD_TURB= BOUNDED_SCALAR\n", false);
+  CheckIncompressibleEdgeFlux<nDim>("boundary, convective", "MUSCL_TURB= NO\n", true);
+}
+
+}  // namespace
+
+TEST_CASE("SST edge flux, incompressible: device vs CPU", "[CUDA]") {
+  CheckIncompressibleEdgeFluxAll<2>();
+  CheckIncompressibleEdgeFluxAll<3>();
 }
 
 #endif

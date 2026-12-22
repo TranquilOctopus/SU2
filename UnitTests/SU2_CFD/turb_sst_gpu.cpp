@@ -57,6 +57,7 @@
 #include "../../SU2_CFD/include/numerics_simd/flow/edge_view_host.hpp"
 #include "../../SU2_CFD/include/solvers/CTurbSSTDevice.hpp"
 #include "../../SU2_CFD/include/variables/CNSVariable.hpp"
+#include "../../SU2_CFD/include/variables/CIncNSVariable.hpp"
 #include "../../SU2_CFD/include/variables/CTurbSSTVariable.hpp"
 
 /*============================================================================================================
@@ -306,27 +307,43 @@ void CheckGradientAndLimiterAll(CGeometry& geometry, const CConfig& config) {
 
 constexpr su2double kConstants[11] = {0.85, 1.0, 0.5, 0.856, 0.075, 0.0828, 0.09, 0.31, 5.0 / 9.0, 0.44, 10.0};
 
-template <size_t nDim>
+/*--- The layout of the flow primitives, compressible or incompressible: the template argument "Indices" of the checks.
+ *    Velocity, density and the viscosities are at the same place, temperature and pressure are swapped. ---*/
+using CompIndices = CEulerVariable::CIndices<unsigned short>;
+using IncIndices = CIncEulerVariable::CIndices<unsigned short>;
+
+template <class Indices>
+constexpr bool IsIncompressible() { return std::is_same<Indices, IncIndices>::value; }
+
+template <class Indices>
+std::unique_ptr<CFlowVariable> MakeFlow(size_t nPoint, size_t nDim, const CConfig* config) {
+  const su2double velocity[3] = {1.0, 0.0, 0.0};
+  if (IsIncompressible<Indices>()) {
+    return std::unique_ptr<CFlowVariable>(new CIncNSVariable(0.0, velocity, 300.0, nPoint, nDim, nDim + 2, config));
+  }
+  return std::unique_ptr<CFlowVariable>(new CNSVariable(1.0, velocity, 1e5, nPoint, nDim, nDim + 2, config));
+}
+
+template <size_t nDim, class Indices = CompIndices>
 struct State {
   static constexpr size_t nPrimVar = nDim + 9;
 
   CGeometry& geometry;
   size_t nPoint, nEdge;
   std::unique_ptr<CConfig> config;
-  std::unique_ptr<CNSVariable> flow;
+  std::unique_ptr<CFlowVariable> flow;
   std::unique_ptr<CTurbSSTVariable> turb;
   su2activevector massFlux;
   std::vector<double> dist, volume, flowDt, cflTurb, cflFlow, density;
 
   State(CGeometry& g, unsigned seed) : geometry(g), nPoint(g.GetnPoint()), nEdge(g.GetnEdge()) {
     config = MakeConfig(
-        "SOLVER= RANS\n"
+        std::string(IsIncompressible<Indices>() ? "SOLVER= INC_RANS\nVISCOSITY_MODEL= CONSTANT_VISCOSITY\n" : "SOLVER= RANS\n") +
         "KIND_TURB_MODEL= SST\n"
         "REYNOLDS_NUMBER= 5e6\n"
         "MUSCL_FLOW= YES\n"
         "SLOPE_LIMITER_FLOW= VENKATAKRISHNAN\n");
-    const su2double velocity[3] = {1.0, 0.0, 0.0};
-    flow.reset(new CNSVariable(1.0, velocity, 1e5, nPoint, nDim, nDim + 2, config.get()));
+    flow = MakeFlow<Indices>(nPoint, nDim, config.get());
     turb.reset(new CTurbSSTVariable(1e-3, 100.0, 1e-5, nPoint, nDim, NV, kConstants, config.get()));
 
     std::mt19937_64 gen(seed);
@@ -348,13 +365,13 @@ struct State {
       const double T = 250 + 100 * uni(gen), p = 1e5 * (0.8 + 0.4 * uni(gen)), rho = p / (287.058 * T);
       const double mu = 1.8e-5 * (0.8 + 0.4 * uni(gen));
       double v2 = 0.0;
-      flow->SetPrimitive(iPoint, 0, T);
+      flow->SetPrimitive(iPoint, 0, IsIncompressible<Indices>() ? p : T);
       for (size_t iDim = 0; iDim < nDim; ++iDim) {
         const double v = 200 * sgn(gen);
         v2 += v * v;
         flow->SetPrimitive(iPoint, 1 + iDim, v);
       }
-      flow->SetPrimitive(iPoint, nDim + 1, p);
+      flow->SetPrimitive(iPoint, nDim + 1, IsIncompressible<Indices>() ? T : p);
       flow->SetPrimitive(iPoint, nDim + 2, rho);
       flow->SetPrimitive(iPoint, nDim + 3, 1004.5 * T + 0.5 * v2);
       flow->SetPrimitive(iPoint, nDim + 4, std::sqrt(1.4 * 287.058 * T));
@@ -404,9 +421,11 @@ struct HostRows {
   const double& operator()(size_t i, size_t j) const { return ptr[i * ld + j]; }
 };
 
+template <class Indices>
 sst_gpu::Setup MakeSetup(unsigned nDim, bool v1994, bool sust) {
   sst_gpu::Setup setup;
   setup.nDim = nDim;
+  setup.incompressible = IsIncompressible<Indices>();
   setup.v1994 = v1994;
   setup.sustaining = sust;
   setup.sigma_om2 = kConstants[3];
@@ -420,9 +439,9 @@ sst_gpu::Setup MakeSetup(unsigned nDim, bool v1994, bool sust) {
 }
 
 /*--- The device object for a state: the geometry, the colouring of the first fit, an arbitrary index of the L blocks. ---*/
-template <size_t nDim>
+template <size_t nDim, class Indices = CompIndices>
 struct Fixture {
-  State<nDim> state;
+  State<nDim, Indices> state;
   std::vector<uint32_t> toLower;
   std::unique_ptr<sst_gpu::CTurbSSTDevice> device;
 
@@ -439,12 +458,12 @@ struct Fixture {
 };
 
 /*--- Device copies of the flow arrays, as views. ---*/
-template <size_t nDim>
+template <size_t nDim, class Indices = CompIndices>
 struct DeviceFlow {
   DeviceCopy<double> prim, gradPrim, gradRecon, limiter, massFlux, dt;
   turb_gpu::FlowInputs inputs;
 
-  explicit DeviceFlow(const State<nDim>& s)
+  explicit DeviceFlow(const State<nDim, Indices>& s)
       : prim(s.flow->GetPrimitive().data(), s.nPoint * s.flow->GetPrimitive().cols()),
         gradPrim(s.flow->GetGradient_Primitive().data(), s.nPoint * s.flow->GetGradient_Primitive().outerStride()),
         gradRecon(s.flow->GetGradient_Reconstruction().data(),
@@ -466,8 +485,8 @@ struct DeviceFlow {
   }
 };
 
-template <size_t nDim>
-void UploadState(sst_gpu::CTurbSSTDevice& device, const State<nDim>& s) {
+template <size_t nDim, class Indices = CompIndices>
+void UploadState(sst_gpu::CTurbSSTDevice& device, const State<nDim, Indices>& s) {
   const size_t nPoint = s.nPoint;
   Upload(device.Solution(), Vec(s.turb->GetSolution().data(), nPoint * NV));
   Upload(device.Gradient(), Vec(s.turb->GetGradient().data(), nPoint * NV * nDim));
@@ -480,13 +499,13 @@ void UploadState(sst_gpu::CTurbSSTDevice& device, const State<nDim>& s) {
  * (2) Points.
  *============================================================================================================*/
 
-template <size_t nDim>
+template <size_t nDim, class Indices = CompIndices>
 void CheckPoints(CGeometry& geometry, const CConfig& config, bool v1994, bool sust) {
-  Fixture<nDim> f(geometry, config, MakeSetup(nDim, v1994, sust), 555 + nDim);
+  Fixture<nDim, Indices> f(geometry, config, MakeSetup<Indices>(nDim, v1994, sust), 555 + nDim);
   auto& s = f.state;
-  DeviceFlow<nDim> flow(s);
+  DeviceFlow<nDim, Indices> flow(s);
   auto& device = *f.device;
-  UploadState<nDim>(device, s);
+  UploadState<nDim, Indices>(device, s);
 
   const size_t nPoint = s.nPoint, nDomain = geometry.GetnPointDomain();
   const unsigned velIdx = Indices(nDim, 0).Velocity();
@@ -560,7 +579,7 @@ void CheckPoints(CGeometry& geometry, const CConfig& config, bool v1994, bool su
   for (auto& x : negJac) x = 0.0 - x;
   const auto dro = CompareField(negRes, only), djo = CompareField(negJac, onlyJac);
 
-  std::cout << std::scientific << std::setprecision(2) << "SST " << nDim << "D " << (v1994 ? "V1994m" : "V2003m")
+  std::cout << std::scientific << std::setprecision(2) << (IsIncompressible<Indices>() ? "inc. " : "") << "SST " << nDim << "D " << (v1994 ? "V1994m" : "V2003m")
             << (sust ? " SUSTAINING" : "") << ": device vs host max rel. diff to the field maximum vorticity "
             << dv.Rel() << " strain " << ds.Rel() << " F1 " << d1.Rel() << " F2 " << d2.Rel() << " CDkw " << dc.Rel()
             << " eddy viscosity " << dm.Rel() << " source residual " << dr.Rel() << " Jacobian " << dd.Rel()
@@ -581,11 +600,11 @@ void CheckPoints(CGeometry& geometry, const CConfig& config, bool v1994, bool su
 }
 
 /*--- Time step and Vol/dt with 2 x 2 blocks. ---*/
-template <size_t nDim>
+template <size_t nDim, class Indices = CompIndices>
 void CheckTimeStep(CGeometry& geometry, const CConfig& config) {
-  Fixture<nDim> f(geometry, config, MakeSetup(nDim, false, false), 777 + nDim);
+  Fixture<nDim, Indices> f(geometry, config, MakeSetup<Indices>(nDim, false, false), 777 + nDim);
   auto& s = f.state;
-  DeviceFlow<nDim> flow(s);
+  DeviceFlow<nDim, Indices> flow(s);
   auto& device = *f.device;
   const size_t nPoint = s.nPoint, nDomain = geometry.GetnPointDomain();
 
@@ -621,7 +640,7 @@ void CheckTimeStep(CGeometry& geometry, const CConfig& config) {
     }
   }
   const auto dd = CompareField(hDiag, diag), dr = CompareField(hRes, res);
-  std::cout << std::scientific << std::setprecision(2) << "SST " << nDim << "D time step " << dDt.Rel()
+  std::cout << std::scientific << std::setprecision(2) << (IsIncompressible<Indices>() ? "inc. " : "") << "SST " << nDim << "D time step " << dDt.Rel()
             << " Vol/dt 2x2 diagonal " << dd.Rel() << " (" << nZero << " zero time steps)" << std::endl;
   CHECK(dDt.Rel() <= kTolerance);
   CHECK(dd.Rel() <= kTolerance);
@@ -638,8 +657,8 @@ struct HostSystem {
 };
 
 /*--- The path of the solver on the host: the variable classes, the update of CScalarSolver (colour by colour). ---*/
-template <size_t nDim>
-HostSystem AssembleOnHost(const State<nDim>& s, const std::vector<uint32_t>& toLower, const ScalarFluxOptions& opt,
+template <size_t nDim, class Indices = CompIndices>
+HostSystem AssembleOnHost(const State<nDim, Indices>& s, const std::vector<uint32_t>& toLower, const ScalarFluxOptions& opt,
                           const sf::ScalarFluxParams& params, const std::vector<std::vector<uint32_t>>& colors) {
   using Scheme = sgpu::CScalarFlux_SST<su2double, Indices, nDim, NV>;
   const Scheme flux(params, Indices(nDim, 0));
@@ -688,8 +707,8 @@ HostSystem AssembleOnHost(const State<nDim>& s, const std::vector<uint32_t>& toL
 }
 
 /*--- First fit colouring in the order of the edges. ---*/
-template <size_t nDim>
-std::vector<std::vector<uint32_t>> FirstFit(const State<nDim>& s) {
+template <size_t nDim, class Indices = CompIndices>
+std::vector<std::vector<uint32_t>> FirstFit(const State<nDim, Indices>& s) {
   std::vector<std::vector<uint32_t>> colors;
   std::vector<std::vector<char>> used(s.nPoint);
   for (size_t iEdge = 0; iEdge < s.nEdge; ++iEdge) {
@@ -707,13 +726,13 @@ std::vector<std::vector<uint32_t>> FirstFit(const State<nDim>& s) {
   return colors;
 }
 
-template <size_t nDim>
+template <size_t nDim, class Indices = CompIndices>
 void CheckEdges(CGeometry& geometry, const CConfig& config, const std::string& name, const ScalarFluxOptions& opt,
                 const sf::ScalarFluxParams& params, bool badColoring) {
-  const auto setup = MakeSetup(nDim, false, false);
+  const auto setup = MakeSetup<Indices>(nDim, false, false);
   const size_t nEdge = geometry.GetnEdge();
 
-  State<nDim> s(geometry, 4321 + nDim);
+  State<nDim, Indices> s(geometry, 4321 + nDim);
   std::vector<uint32_t> toLower(nEdge);
   std::iota(toLower.begin(), toLower.end(), 0u);
   std::mt19937_64 gen(99);
@@ -734,8 +753,8 @@ void CheckEdges(CGeometry& geometry, const CConfig& config, const std::string& n
   CHECK(device.ColoringRebuilt() == badColoring);
 
   const size_t nPoint = s.nPoint;
-  UploadState<nDim>(device, s);
-  DeviceFlow<nDim> flow(s);
+  UploadState<nDim, Indices>(device, s);
+  DeviceFlow<nDim, Indices> flow(s);
 
   /*--- Poisoned targets, to prove that the kernel clears the residual and the diagonal and overwrites the blocks. ---*/
   DeviceCopy<double> dRes(std::vector<double>(nPoint * NV, 7.0)), dDiag(std::vector<double>(nPoint * 4, 7.0));
@@ -747,7 +766,7 @@ void CheckEdges(CGeometry& geometry, const CConfig& config, const std::string& n
   edge.params = params;
   REQUIRE(device.ComputeEdgeResidual(flow.inputs, edge, targets, ef_device::ClearMode::DIAGONAL));
 
-  const auto host = AssembleOnHost<nDim>(s, toLower, opt, params, colors);
+  const auto host = AssembleOnHost<nDim, Indices>(s, toLower, opt, params, colors);
 
   const auto dr = CompareField(host.res, dRes.Download());
   Diff dd, dl, du;
@@ -761,7 +780,7 @@ void CheckEdges(CGeometry& geometry, const CConfig& config, const std::string& n
     for (double x : dDiag.Download()) CHECK(x == 7.0);
   }
 
-  std::cout << std::scientific << std::setprecision(2) << "SST edge assembly " << nDim << "D " << name << " ("
+  std::cout << std::scientific << std::setprecision(2) << (IsIncompressible<Indices>() ? "inc. " : "") << "SST edge assembly " << nDim << "D " << name << " ("
             << device.NumColors() << " colors" << (badColoring ? ", rebuilt" : "") << ", " << nEdge
             << " edges): device vs host max rel. diff to the array maximum residual " << dr.Rel() << " D " << dd.Rel()
             << " U " << du.Rel() << " L " << dl.Rel() << " (bitwise residual " << dr.nBitwise << "/" << dr.nTotal << ")"
@@ -790,7 +809,7 @@ ScalarFluxOptions InteriorOptions(bool muscl) {
   return opt;
 }
 
-template <size_t nDim>
+template <size_t nDim, class Indices = CompIndices>
 void CheckEdgesAll(CGeometry& geometry, const CConfig& config) {
   sf::ScalarFluxParams p;
   p.kappa = 0.25;
@@ -800,25 +819,25 @@ void CheckEdgesAll(CGeometry& geometry, const CConfig& config) {
 
   p.limiterType = LIMITER::NONE;
   p.musclFlow = false;
-  CheckEdges<nDim>(geometry, config, "1st order", InteriorOptions(false), p, false);
-  CheckEdges<nDim>(geometry, config, "1st order, rebuilt colouring", InteriorOptions(false), p, true);
+  CheckEdges<nDim, Indices>(geometry, config, "1st order", InteriorOptions(false), p, false);
+  CheckEdges<nDim, Indices>(geometry, config, "1st order, rebuilt colouring", InteriorOptions(false), p, true);
 
   p.limiterType = LIMITER::VENKATAKRISHNAN;
   p.musclFlow = true;
-  CheckEdges<nDim>(geometry, config, "MUSCL, MUSCL velocity", InteriorOptions(true), p, false);
+  CheckEdges<nDim, Indices>(geometry, config, "MUSCL, MUSCL velocity", InteriorOptions(true), p, false);
   p.musclFlow = false;
-  CheckEdges<nDim>(geometry, config, "MUSCL", InteriorOptions(true), p, false);
+  CheckEdges<nDim, Indices>(geometry, config, "MUSCL", InteriorOptions(true), p, false);
   p.limiterType = LIMITER::NONE;
-  CheckEdges<nDim>(geometry, config, "MUSCL no limiter", InteriorOptions(true), p, false);
+  CheckEdges<nDim, Indices>(geometry, config, "MUSCL no limiter", InteriorOptions(true), p, false);
 
   auto opt = InteriorOptions(true);
   opt.boundedScalar = true;
   p.limiterType = LIMITER::VENKATAKRISHNAN;
-  CheckEdges<nDim>(geometry, config, "bounded scalar", opt, p, false);
+  CheckEdges<nDim, Indices>(geometry, config, "bounded scalar", opt, p, false);
 
   opt = InteriorOptions(true);
   opt.implicit = false;
-  CheckEdges<nDim>(geometry, config, "explicit", opt, p, false);
+  CheckEdges<nDim, Indices>(geometry, config, "explicit", opt, p, false);
 }
 
 /*============================================================================================================
@@ -831,7 +850,7 @@ void CheckEdgesAll(CGeometry& geometry, const CConfig& config) {
  * (the diagonal block is the identity, the blocks of the rows in L and U zero), the others are not touched. The old solution
  * is zero only if asked.
  */
-template <size_t nDim>
+template <size_t nDim, class Indices = CompIndices>
 void CheckWall(CGeometry& geometry, const CConfig& config) {
   const size_t nPoint = geometry.GetnPoint(), nEdge = geometry.GetnEdge(), nPointDomain = geometry.GetnPointDomain();
   CSysMatrix<su2double> matrix;
@@ -872,8 +891,8 @@ void CheckWall(CGeometry& geometry, const CConfig& config) {
       hU(host.u, host.u + host.nnzU * 4);
 
   /*--- The device, with the map of the matrix. ---*/
-  State<nDim> s(geometry, 99);
-  sst_gpu::CTurbSSTDevice device(geometry.GetDevice(&config), MakeSetup(nDim, false, false), nEdge,
+  State<nDim, Indices> s(geometry, 99);
+  sst_gpu::CTurbSSTDevice device(geometry.GetDevice(&config), MakeSetup<Indices>(nDim, false, false), nEdge,
                                  geometry.edges->GetNodePtr(0), geometry.edges->GetNodePtr(1), matrix.EdgeToLowerMap(),
                                  {}, s.dist.data(), true);
   Upload(device.SolutionOld(), solOld);
@@ -920,12 +939,12 @@ void CheckWall(CGeometry& geometry, const CConfig& config) {
  * (written out), then the conservative update against CTurbSolver::ComputeUnderRelaxationFactorHelper (written out) and
  * the CVariable::AddClippedSolution of the host variable, with the limits of the model.
  */
-template <size_t nDim>
+template <size_t nDim, class Indices = CompIndices>
 void CheckSystemAndUpdate(CGeometry& geometry, const CConfig& config, bool conservative) {
-  Fixture<nDim> f(geometry, config, MakeSetup(nDim, false, false), 1357 + nDim);
+  Fixture<nDim, Indices> f(geometry, config, MakeSetup<Indices>(nDim, false, false), 1357 + nDim);
   auto& s = f.state;
   auto& device = *f.device;
-  DeviceFlow<nDim> flow(s);
+  DeviceFlow<nDim, Indices> flow(s);
   const size_t nPoint = s.nPoint, nPointDomain = geometry.GetnPointDomain();
 
   device.SetLocalCFL(s.cflTurb.data(), s.cflFlow.data());
@@ -1037,7 +1056,7 @@ void CheckSystemAndUpdate(CGeometry& geometry, const CConfig& config, bool conse
   auto dSol = DownloadArray(device.Solution(), nPoint * NV);
   dSol.resize(nPointDomain * NV);
   const auto ds = CompareField(hSol, dSol);
-  std::cout << std::scientific << std::setprecision(2) << "SST update " << nDim << "D "
+  std::cout << std::scientific << std::setprecision(2) << (IsIncompressible<Indices>() ? "inc. " : "") << "SST update " << nDim << "D "
             << (conservative ? "conservative" : "non-conservative") << ": device vs host max rel. diff to the field maximum "
             << ds.Rel() << " (bitwise " << ds.nBitwise << "/" << ds.nTotal << ")" << std::endl;
   CHECK(ds.Rel() <= kTolerance);
@@ -1134,6 +1153,58 @@ TEST_CASE("SST on the GPU: system, residual norms, under-relaxation and clipped 
   InitMesh2D(testCase);
   CheckSystemAndUpdate<2>(*testCase.geometry, *testCase.config, true);
   CheckSystemAndUpdate<2>(*testCase.geometry, *testCase.config, false);
+}
+
+TEST_CASE("SST on the GPU, incompressible: blending, eddy viscosity and source per point (3D)", "[CUDA]") {
+  UnitQuadTestCase testCase;
+  InitMesh3D(testCase);
+  for (auto v1994 : {false, true}) {
+    for (auto sust : {false, true}) CheckPoints<3, IncIndices>(*testCase.geometry, *testCase.config, v1994, sust);
+  }
+}
+
+TEST_CASE("SST on the GPU, incompressible: blending, eddy viscosity and source per point (2D)", "[CUDA]") {
+  UnitQuadTestCase testCase;
+  InitMesh2D(testCase);
+  for (auto v1994 : {false, true}) {
+    for (auto sust : {false, true}) CheckPoints<2, IncIndices>(*testCase.geometry, *testCase.config, v1994, sust);
+  }
+}
+
+TEST_CASE("SST on the GPU, incompressible: time step and Vol/dt of the 2 x 2 diagonal (3D and 2D)", "[CUDA]") {
+  {
+    UnitQuadTestCase testCase;
+    InitMesh3D(testCase);
+    CheckTimeStep<3, IncIndices>(*testCase.geometry, *testCase.config);
+  }
+  UnitQuadTestCase testCase;
+  InitMesh2D(testCase);
+  CheckTimeStep<2, IncIndices>(*testCase.geometry, *testCase.config);
+}
+
+TEST_CASE("SST on the GPU, incompressible: assembly of the edge fluxes into 2 x 2 blocks (3D)", "[CUDA]") {
+  UnitQuadTestCase testCase;
+  InitMesh3D(testCase);
+  CheckEdgesAll<3, IncIndices>(*testCase.geometry, *testCase.config);
+}
+
+TEST_CASE("SST on the GPU, incompressible: assembly of the edge fluxes into 2 x 2 blocks (2D)", "[CUDA]") {
+  UnitQuadTestCase testCase;
+  InitMesh2D(testCase);
+  CheckEdgesAll<2, IncIndices>(*testCase.geometry, *testCase.config);
+}
+
+TEST_CASE("SST on the GPU, incompressible: system, residual norms, under-relaxation and clipped update (3D and 2D)", "[CUDA]") {
+  {
+    UnitQuadTestCase testCase;
+    InitMesh3D(testCase);
+    CheckSystemAndUpdate<3, IncIndices>(*testCase.geometry, *testCase.config, true);
+    CheckSystemAndUpdate<3, IncIndices>(*testCase.geometry, *testCase.config, false);
+  }
+  UnitQuadTestCase testCase;
+  InitMesh2D(testCase);
+  CheckSystemAndUpdate<2, IncIndices>(*testCase.geometry, *testCase.config, true);
+  CheckSystemAndUpdate<2, IncIndices>(*testCase.geometry, *testCase.config, false);
 }
 
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE
