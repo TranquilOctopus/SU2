@@ -84,6 +84,7 @@ private:
   bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
   bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
   bool hostResidualStale = false;      /*!< \brief The device residual (right hand side of the last system) is newer. */
+  bool hostLocalCFLStale = false;      /*!< \brief The device local CFL numbers are newer (CFL adaption). */
   CSolver* deviceFlowSolver = nullptr; /*!< \brief The flow solver of the finest grid (for the output sync). */
   sa_gpu::FlowInputs deviceFlow;       /*!< \brief Flow data of the iteration that is running (device views). */
   sa_gpu::EdgeInputs deviceEdge;       /*!< \brief Constants of the interior edge flux of the iteration. */
@@ -228,6 +229,9 @@ public:
   void SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iMesh,
                     unsigned long Iteration) override;
   void ImplicitEuler_Iteration(CGeometry* geometry, CSolver** solver_container, CConfig* config) override;
+
+  /*! \brief Arrays of the CFL adaption on the device, see CSolver. */
+  bool GetDeviceCFLArraysForWrite(DeviceCFLArrays& arrays) override;
 
   /*! \brief Brings the solution, the eddy viscosity (and the vorticity and strain rate of the flow) to the host. */
   void SyncHostFlowState(const CConfig* config) override;

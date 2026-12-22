@@ -669,6 +669,12 @@ public:
    */
   virtual void SolutionModifiedOnHost() {}
 
+  /*!
+   * \brief Declares that the host wrote the local CFL numbers of all the points. With CFL_ADAPT= YES the flow state on
+   *        the device (CUDA_OFFLOAD= FLUXES) adapts them there, and would not see that the host wrote a value again.
+   */
+  virtual void LocalCFLModifiedOnHost() {}
+
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*!
    * \brief The device mirrors of the primitives, gradients and limiters of a flow solver of the finest grid, null for
@@ -679,6 +685,31 @@ public:
 
   /*! \brief The device state of a flow solver with CUDA_OFFLOAD= (FLUXES), null for the others. */
   virtual flow_gpu::CFlowStateDevice* GetFlowStateDevice() { return nullptr; }
+
+  /*!
+   * \brief The CFL adaption of the points of this grid level on the device (CUDA_OFFLOAD= FLUXES), with the min, max
+   *        and average on the finest grid. All threads call it.
+   * \param[in] solverTurb - Turbulence solver whose CFL follows the one of the flow (finest grid), or nullptr.
+   * \param[in] rule - The rule of one point and the decisions of this iteration.
+   * \return False, without doing anything, if the flow state of this level is not on the device.
+   */
+  virtual bool AdaptCFLOnDevice(const CGeometry* geometry, CConfig* config, CSolver* solverTurb,
+                                const CFLAdaptRule<su2double>& rule) {
+    return false;
+  }
+
+  /*! \brief Device arrays of a turbulence model that the CFL adaption reads and writes. */
+  struct DeviceCFLArrays {
+    double* localCFL = nullptr;            /*!< \brief CFL numbers of the turbulence equations. */
+    double* flowLocalCFL = nullptr;        /*!< \brief The copy of the CFL numbers of the flow. */
+    const double* underRelaxation = nullptr; /*!< \brief Under-relaxation of the last update. */
+  };
+
+  /*!
+   * \brief For a turbulence model that runs on the device: its arrays, which the caller then writes (the host CFL
+   *        numbers are brought up to date by SyncHostFlowState). False for the solvers that run on the host.
+   */
+  virtual bool GetDeviceCFLArraysForWrite(DeviceCFLArrays& arrays) { return false; }
 
   /*! \brief Density flux of the edges of the last residual evaluation of the flow, a device array (bounded scalar). */
   virtual const double* GetEdgeMassFluxDevice() { return nullptr; }

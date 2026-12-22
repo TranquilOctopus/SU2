@@ -348,9 +348,12 @@ CScalarTurbDevice<nVar>::CScalarTurbDevice(const CGeometryDevice& geometry, cons
   s.partialMax.Reserve(nVar * REDUCE_GRID);
   s.partialIdx.Reserve(nVar * REDUCE_GRID);
   for (auto* buffer : {&s.solution, &s.gradient, &s.gradRecon, &s.limiter, &s.vorticity, &s.strain, &s.muT, &s.dt,
-                       &s.cflTurb, &s.cflFlow, &s.solutionOld, &s.underRelax}) {
+                       &s.cflTurb, &s.cflFlow, &s.solutionOld}) {
     buffer->Zero();
   }
+  /*--- 1 as on the host, it stays so without under-relaxation (negative SA), the CFL adaption reads it. ---*/
+  const std::vector<double> ones(s.nPoint, 1.0);
+  s.underRelax.Upload(ones.data(), s.nPoint);
 
   gpuErrChk(cudaEventCreate(&s.evStart));
   gpuErrChk(cudaEventCreate(&s.evStop));
@@ -460,6 +463,24 @@ void CScalarTurbDevice<nVar>::SetLocalCFL(const double* turb, const double* flow
   };
   sync(s.cflTurb, s.shadowCflTurb, turb);
   sync(s.cflFlow, s.shadowCflFlow, flow);
+}
+
+template <unsigned nVar>
+double* CScalarTurbDevice<nVar>::LocalCFLData() {
+  return impl->cflTurb.Get();
+}
+
+template <unsigned nVar>
+double* CScalarTurbDevice<nVar>::FlowLocalCFLData() {
+  return impl->cflFlow.Get();
+}
+
+template <unsigned nVar>
+void CScalarTurbDevice<nVar>::DownloadLocalCFL(double* host) {
+  auto& s = *impl;
+  DownloadArray(host, s.cflTurb.Get(), s.nPoint * sizeof(double));
+  s.shadowCflTurb.assign(host, host + s.nPoint);
+  s.counters.cflDown += s.nPoint * sizeof(double);
 }
 
 template <unsigned nVar>

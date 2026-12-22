@@ -334,6 +334,44 @@ __global__ void TimeStepKernel(GeomRef g, size_t nPointDomain, const double* loc
   }
 }
 
+/*--- CFL adaption of the domain points (the loop of CSolver::AdaptCFLNumber), per block min, max and sum. ---*/
+__global__ void AdaptCFLKernel(size_t nPointDomain, CFLAdaptRule<double> rule, const double* flowRelaxation,
+                               const double* turbRelaxation, double turbReduction, double* localCFL, double* turbCFL,
+                               double* turbFlowCFL, double* partialMin, double* partialMax, double* partialSum) {
+  __shared__ double sMin[REDUCE_BLOCK], sMax[REDUCE_BLOCK], sSum[REDUCE_BLOCK];
+
+  double lo = 1e30, hi = 0.0, sum = 0.0;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < nPointDomain;
+       i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const double relaxFlow = flowRelaxation[i];
+    const double relaxTurb = turbRelaxation ? turbRelaxation[i] : 1.0;
+    const double CFL = rule(localCFL[i], (relaxTurb < relaxFlow) ? relaxTurb : relaxFlow);
+    localCFL[i] = CFL;
+    if (turbCFL) turbCFL[i] = CFL * turbReduction;
+    if (turbFlowCFL) turbFlowCFL[i] = CFL;
+    lo = (CFL < lo) ? CFL : lo;
+    hi = (CFL > hi) ? CFL : hi;
+    sum += CFL;
+  }
+  sMin[threadIdx.x] = lo;
+  sMax[threadIdx.x] = hi;
+  sSum[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = REDUCE_BLOCK / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) {
+      sMin[threadIdx.x] = (sMin[threadIdx.x + s] < sMin[threadIdx.x]) ? sMin[threadIdx.x + s] : sMin[threadIdx.x];
+      sMax[threadIdx.x] = (sMax[threadIdx.x + s] > sMax[threadIdx.x]) ? sMax[threadIdx.x + s] : sMax[threadIdx.x];
+      sSum[threadIdx.x] += sSum[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    partialMin[blockIdx.x] = sMin[0];
+    partialMax[blockIdx.x] = sMax[0];
+    partialSum[blockIdx.x] = sSum[0];
+  }
+}
+
 /*--- JST spectral radius (SetMax_Eigenvalue_impl), edges. ---*/
 template <int nDim>
 __global__ void JstLambdaEdgesKernel(GeomRef g, size_t nPointDomain, const double* primitives, double* lambda) {
@@ -683,6 +721,8 @@ struct CFlowStateDevice::Impl {
 
   DevArray<uint8_t> physBoundary;
   DevArray<double> lambdaInv, lambdaVisc, deltaTime, localCFL, underRelaxation;
+  DevArray<double> turbRelaxation;  // of a turbulence model of the host (CFL adaption), allocated on first use
+  bool localCFLAdapted = false;     // the device CFL numbers are newer than the host ones (CFL adaption)
   DevArray<double> lambda, sensor, laplacian;
   DevArray<double> truncError;  // multigrid forcing term of the coarse grids, allocated on first use
   DevArray<double> muT, kineticEnergy;
@@ -693,6 +733,16 @@ struct CFlowStateDevice::Impl {
   size_t nWall = 0;
   std::vector<double> cflShadow, muTShadow, keShadow;
   RowSet stateRows, residualRows, oldRows;
+
+  /*--- The host CFL numbers to the device if the host changed them. After an adaption on the device the host array is
+   *    the one of the last copy (or LocalCFLModifiedOnHost forgot it), so it does not overwrite the device one. ---*/
+  void SyncLocalCFL(const double* host) {
+    if (cflShadow.size() == nPoint && std::memcmp(cflShadow.data(), host, nPoint * sizeof(double)) == 0) return;
+    localCFL.Upload(host, nPoint);
+    cflShadow.assign(host, host + nPoint);
+    localCFLAdapted = false;
+    counters.cflUp += nPoint * sizeof(double);
+  }
 
   Impl(const CGeometryDevice& g, const Setup& s) : geometry(g), setup(s) {
     nPoint = g.GetnPoint();
@@ -798,7 +848,9 @@ CFlowStateDevice::CFlowStateDevice(const CGeometryDevice& geometry, const Setup&
   s.lambdaInv.Zero();
   s.lambdaVisc.Zero();
   s.deltaTime.Zero();
-  s.underRelaxation.Zero();
+  /*--- 1 as on the host: the explicit schemes never compute it, the CFL adaption reads it. ---*/
+  const std::vector<double> ones(s.nPoint, 1.0);
+  s.underRelaxation.Upload(ones.data(), s.nPoint);
   s.lambda.Zero();
   s.sensor.Zero();
   s.laplacian.Zero();
@@ -1066,12 +1118,7 @@ void LaunchTimeStepRadius(const CGeometryDevice& geometry, const GeomRef& g, siz
 TimeStepRange CFlowStateDevice::ComputeTimeStep(const double* solution, const double* primitives,
                                                 const double* localCFL) {
   auto& s = *impl;
-  if (s.cflShadow.size() != s.nPoint ||
-      std::memcmp(s.cflShadow.data(), localCFL, s.nPoint * sizeof(double)) != 0) {
-    s.localCFL.Upload(localCFL, s.nPoint);
-    s.cflShadow.assign(localCFL, localCFL + s.nPoint);
-    s.counters.cflUp += s.nPoint * sizeof(double);
-  }
+  s.SyncLocalCFL(localCFL);
 
   const GeomRef g = s.Geom();
   const auto& st = s.setup;
@@ -1099,6 +1146,59 @@ TimeStepRange CFlowStateDevice::ComputeTimeStep(const double* solution, const do
   }
   return range;
 }
+
+CFLRange CFlowStateDevice::AdaptLocalCFL(const double* hostLocalCFL, const CFLAdaptRule<double>& rule,
+                                         const double* turbRelaxation, double turbReduction, double* turbCFL,
+                                         double* turbFlowCFL) {
+  auto& s = *impl;
+  s.SyncLocalCFL(hostLocalCFL);
+
+  AdaptCFLKernel<<<REDUCE_GRID, REDUCE_BLOCK>>>(s.nPointDomain, rule, s.underRelaxation.get(), turbRelaxation,
+                                                turbReduction, s.localCFL.get(), turbCFL, turbFlowCFL,
+                                                s.partialA.get(), s.partialB.get(), s.partialC.get());
+  gpuErrChk(cudaGetLastError());
+  s.localCFLAdapted = true;
+
+  std::vector<double> lo(REDUCE_GRID), hi(REDUCE_GRID), sum(REDUCE_GRID);
+  gpuErrChk(cudaMemcpy(lo.data(), s.partialA.get(), REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(hi.data(), s.partialB.get(), REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(sum.data(), s.partialC.get(), REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
+  s.counters.scalarsDown += 3 * REDUCE_GRID * sizeof(double);
+
+  CFLRange range;
+  for (int b = 0; b < REDUCE_GRID; ++b) {
+    range.min = (lo[b] < range.min) ? lo[b] : range.min;
+    range.max = (hi[b] > range.max) ? hi[b] : range.max;
+    range.sum += sum[b];
+  }
+  return range;
+}
+
+const double* CFlowStateDevice::UploadTurbulenceRelaxation(const double* host) {
+  auto& s = *impl;
+  s.turbRelaxation.Upload(host, s.nPoint);
+  s.counters.turbulenceUp += s.nPoint * sizeof(double);
+  return s.turbRelaxation.get();
+}
+
+void CFlowStateDevice::DownloadLocalCFL(double* host) {
+  auto& s = *impl;
+  if (!s.localCFLAdapted) return;
+  gpuErrChk(cudaMemcpy(host, s.localCFL.get(), s.nPoint * sizeof(double), cudaMemcpyDeviceToHost));
+  s.cflShadow.assign(host, host + s.nPoint);
+  s.localCFLAdapted = false;
+  s.counters.cflDown += s.nPoint * sizeof(double);
+}
+
+void CFlowStateDevice::LocalCFLModifiedOnHost() {
+  auto& s = *impl;
+  /*--- Otherwise the device holds the values of the last copy, the comparison with them finds a change. ---*/
+  if (!s.localCFLAdapted) return;
+  s.cflShadow.clear();
+  s.localCFLAdapted = false;
+}
+
+double* CFlowStateDevice::UnderRelaxation() { return impl->underRelaxation.get(); }
 
 void CFlowStateDevice::DownloadDeltaTime(double* host, size_t nPointDomain) {
   auto& s = *impl;

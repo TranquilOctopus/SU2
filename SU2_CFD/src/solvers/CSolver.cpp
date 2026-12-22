@@ -2043,6 +2043,12 @@ void CSolver::AdaptCFLNumber(CGeometry **geometry,
     const CFLAdaptRule<su2double> rule = {CFLFactorDecrease, CFLFactorIncrease, CFLMin,   CFLMax,
                                           MGFactor[iMesh],   reduceCFL,         canIncrease, resetCFL};
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+    /*--- With the flow state of this level on the device (CUDA_OFFLOAD= FLUXES) the points are adapted there, where
+     *    the under-relaxation of the last update is. ---*/
+    if (solverFlow->AdaptCFLOnDevice(geometry[iMesh], config, iMesh == MESH_0 ? solverTurb : nullptr, rule)) continue;
+#endif
+
     su2double myCFLMin = 1e30, myCFLMax = 0.0, myCFLSum = 0.0;
     const su2double CFLTurbReduction = config->GetCFLRedCoeff_Turb();
     const su2double CFLSpeciesReduction = config->GetCFLRedCoeff_Species();

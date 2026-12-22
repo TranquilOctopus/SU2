@@ -550,6 +550,10 @@ public:
   inline MatrixType& GetSolution_OldMatrix() { return Solution_Old; }
   inline su2double* GetDelta_TimeData() { return Delta_Time.data(); }
   inline const su2double* GetLocalCFLData() const { return LocalCFL.data(); }
+  inline su2double* GetLocalCFLData() { return LocalCFL.data(); }
+
+  /*! \brief The under-relaxation factors of all the points, for the CFL adaption on the device. */
+  inline const su2double* GetUnderRelaxationData() const { return UnderRelaxation.data(); }
 
   /*!
    * \brief Get the external contributions of the problem.

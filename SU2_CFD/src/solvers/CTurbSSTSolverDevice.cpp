@@ -867,9 +867,26 @@ void CTurbSSTSolver::SyncHostSolution() {
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
 
+bool CTurbSSTSolver::GetDeviceCFLArraysForWrite(DeviceCFLArrays& arrays) {
+  if (!deviceRun || !deviceSST) return false;
+  arrays.localCFL = deviceSST->LocalCFLData();
+  arrays.flowLocalCFL = deviceSST->FlowLocalCFLData();
+  arrays.underRelaxation = deviceSST->UnderRelaxation();
+  hostLocalCFLStale = true;
+  return true;
+}
+
 void CTurbSSTSolver::SyncHostFlowState(const CConfig* config) {
   if (!deviceRun || !deviceSST) return;
   SyncHostSolution();
+
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    if (hostLocalCFLStale) {
+      deviceSST->DownloadLocalCFL(nodes->GetLocalCFLData());
+      hostLocalCFLStale = false;
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
   /*--- The residual of the output is the right hand side of the last system, which stays on the device. ---*/
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
@@ -915,7 +932,7 @@ void CTurbSSTSolver::ReportDeviceTransfers(const CConfig* config, unsigned long 
       {"vorticity, strain (output)", 0, t.vorticityDown},
       {"SST boundary solution rows (flow BCs)", 0, t.rowsDown},
       {"SST boundary ghost states", t.boundaryUp, 0},
-      {"SST local CFL", t.cflUp, 0},
+      {"SST local CFL", t.cflUp, t.cflDown},
       {"SST flow data staged from the host", t.stagedUp, 0},
       {"SST residual norms", 0, t.scalarsDown},
       {"SST matrix D", matrix.upDiagonal, 0},

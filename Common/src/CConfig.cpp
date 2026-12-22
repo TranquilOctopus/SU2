@@ -6097,9 +6097,6 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                "outlet markers are supported (not periodic, near-field, interface, mixing plane, turbomachinery, "
                "custom, Riemann, Giles, supersonic inlet and outlet, Smoluchowski-Maxwell, engine and actuator "
                "disk markers).";
-    } else if (CFL_Adapt) {
-      reason = "CFL_ADAPT= YES is not supported (the host adapts the local CFL numbers after every iteration, the time "
-               "step on the GPU reads a fixed CFL number or one that the host sets before the iteration).";
     } else if (Kind_MGCycle == MG_CYCLE::FULL) {
       reason = "the full multigrid startup (MG_CYCLE= FULLMG_CYCLE) is not supported (it writes the solution and the CFL "
                "numbers of the finest grid on the host).";

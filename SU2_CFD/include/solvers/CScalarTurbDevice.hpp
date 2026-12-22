@@ -100,6 +100,7 @@ struct TransferCounters {
   size_t vorticityDown = 0;    /*!< \brief Vorticity and strain rate (output). */
   size_t boundaryUp = 0;       /*!< \brief Flow primitives and solution of the ghost states of the boundaries. */
   size_t cflUp = 0;            /*!< \brief Local CFL numbers (only when they changed). */
+  size_t cflDown = 0;          /*!< \brief Local CFL numbers that the CFL adaption changed on the device. */
   size_t scalarsDown = 0;      /*!< \brief Partial results of the residual norms. */
   size_t stagedUp = 0;         /*!< \brief Flow data staged from the host (only without the flow device state). */
   size_t rowsDown = 0;         /*!< \brief Solution rows of the boundary points (host boundary conditions of the flow). */
@@ -243,6 +244,14 @@ class CScalarTurbDevice {
    *        device (only if they differ from the ones copied before).
    */
   void SetLocalCFL(const double* turb, const double* flow);
+
+  /*! \brief Device arrays of the local CFL numbers of the turbulence equations and of the flow (nPoint values), for
+   *         the CFL adaption on the device, which writes them. */
+  double* LocalCFLData();
+  double* FlowLocalCFLData();
+
+  /*! \brief Copy of the local CFL numbers of the turbulence equations (nPoint values) to the host. */
+  void DownloadLocalCFL(double* host);
 
   /*!
    * \brief Declares a boundary marker whose flux is evaluated against a ghost state (see GhostKind), once.

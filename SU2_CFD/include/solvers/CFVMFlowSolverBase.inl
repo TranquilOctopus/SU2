@@ -448,7 +448,7 @@ void CFVMFlowSolverBase<V, R>::ReportDeviceTransfers(const CConfig* config, unsi
       {"residual rows of the BCs", flowTr.residualRowsUp, flowTr.residualRowsDown},
       {"state rows of the BCs", flowTr.oldRowsUp, flowTr.stateRowsDown},
       {"gradient rows of the BCs", 0, flowTr.gradientRowsDown},
-      {"turbulence inputs, local CFL", flowTr.turbulenceUp + flowTr.cflUp, 0},
+      {"turbulence inputs, local CFL", flowTr.turbulenceUp + flowTr.cflUp, flowTr.cflDown},
       {"time step, reductions", 0, flowTr.scalarsDown + flowTr.timeStepDown},
       {"edge kernel (host data, counters)", edgeFluxDevice ? edgeFluxDevice->BytesUploaded() : 0,
        edgeFluxDevice ? edgeFluxDevice->BytesDownloaded() : 0},
@@ -2444,6 +2444,43 @@ void CFVMFlowSolverBase<V, R>::DeviceSetTimeStep(CConfig* config) {
 }
 
 template <class V, ENUM_REGIME R>
+bool CFVMFlowSolverBase<V, R>::AdaptCFLOnDevice(const CGeometry* geometry, CConfig* config, CSolver* solverTurb,
+                                                const CFLAdaptRule<su2double>& rule) {
+  SU2_ZONE_SCOPED
+  if (!UseDeviceState(config) || !flowState) return false;
+
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    /*--- The turbulence model on the device reads its under-relaxation and writes its CFL numbers there, the one on the
+     *    host needs the adapted CFL numbers of the flow (its time step) and its own ones now. ---*/
+    DeviceCFLArrays turb;
+    const bool turbOnDevice = solverTurb && solverTurb->GetDeviceCFLArraysForWrite(turb);
+    const bool turbOnHost = solverTurb && !turbOnDevice;
+    if (turbOnHost) {
+      turb.underRelaxation = flowState->UploadTurbulenceRelaxation(solverTurb->GetNodes()->GetUnderRelaxationData());
+    }
+    const su2double turbReduction = config->GetCFLRedCoeff_Turb();
+    const auto range = flowState->AdaptLocalCFL(nodes->GetLocalCFLData(), rule, turb.underRelaxation, turbReduction,
+                                                turb.localCFL, turb.flowLocalCFL);
+    if (turbOnHost) {
+      flowState->DownloadLocalCFL(nodes->GetLocalCFLData());
+      for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+        solverTurb->GetNodes()->SetLocalCFL(iPoint, nodes->GetLocalCFL(iPoint) * turbReduction);
+      }
+    }
+
+    /*--- Min, max and average over the ranks, on the finest grid, as the CPU does. ---*/
+    if (MGLevel == MESH_0 && config->GetComm_Level() == COMM_FULL) {
+      SU2_MPI::Allreduce(&range.min, &Min_CFL_Local, 1, MPI_DOUBLE, MPI_MIN, SU2_MPI::GetComm());
+      SU2_MPI::Allreduce(&range.max, &Max_CFL_Local, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+      SU2_MPI::Allreduce(&range.sum, &Avg_CFL_Local, 1, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
+      Avg_CFL_Local /= su2double(geometry->GetGlobal_nPointDomain());
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  return true;
+}
+
+template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometry, CConfig* config) {
   SU2_ZONE_SCOPED
 
@@ -2661,6 +2698,7 @@ void CFVMFlowSolverBase<V, R>::SyncHostFlowState(const CConfig* config) {
       d.limiter.ToHost();
     }
     flowState->DownloadDeltaTime(nodes->GetDelta_TimeData(), nPointDomain);
+    flowState->DownloadLocalCFL(nodes->GetLocalCFLData());
     if (config->GetBounded_Scalar() && edgeFluxDevice) edgeFluxDevice->DownloadMassFlux(EdgeMassFluxes.data());
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
@@ -2677,6 +2715,12 @@ template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::SyncHostSolution() {
   if (!flowState) return;
   SU2_OMP_SAFE_GLOBAL_ACCESS(deviceData->solution.ToHost();)
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::LocalCFLModifiedOnHost() {
+  if (!flowState) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(flowState->LocalCFLModifiedOnHost();)
 }
 
 template <class V, ENUM_REGIME R>

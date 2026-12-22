@@ -478,7 +478,10 @@ class CFVMFlowSolverBase : public CSolver {
   void SyncHostSolution() override;
   void SyncHostResidual() override;
   void SolutionModifiedOnHost() override;
+  void LocalCFLModifiedOnHost() override;
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  bool AdaptCFLOnDevice(const CGeometry* geometry, CConfig* config, CSolver* solverTurb,
+                        const CFLAdaptRule<su2double>& rule) override;
   CFlowDeviceData* GetFlowDeviceData() override { return deviceData.get(); }
   flow_gpu::CFlowStateDevice* GetFlowStateDevice() override { return flowState.get(); }
   const double* GetEdgeMassFluxDevice() override { return edgeFluxDevice ? edgeFluxDevice->MassFluxDevice() : nullptr; }

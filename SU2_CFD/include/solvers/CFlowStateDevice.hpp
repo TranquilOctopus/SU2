@@ -3,7 +3,8 @@
  * \brief Device kernels for the flow state of the finest grid of the compressible flow solvers (CUDA_OFFLOAD=
  *        FLUXES): the primitive variables of an ideal gas, the local time step, the spectral radius, pressure
  *        sensor and undivided Laplacian of the JST scheme, the diagonal Vol/dt and the right hand side of the
- *        implicit system with its residual norms, and the update of the solution with its under-relaxation.
+ *        implicit system with its residual norms, the update of the solution with its under-relaxation, and the
+ *        adaption of the local CFL numbers (CFL_ADAPT= YES).
  * \details Every kernel does what the CPU code of CEulerVariable/CNSVariable::SetPrimVar,
  *          CFVMFlowSolverBase::SetTime_Step_impl, SetMax_Eigenvalue_impl, SetCentered_Dissipation_Sensor_impl,
  *          CEulerSolver::SetUndivided_Laplacian, PrepareImplicitIteration_impl and
@@ -51,6 +52,7 @@
 
 #include "../../../Common/include/geometry/CGeometryDevice.hpp"
 #include "../../../Common/include/option_structure.hpp"
+#include "CFLAdaptRule.hpp"
 
 namespace flow_gpu {
 
@@ -105,6 +107,11 @@ struct TimeStepRange {
   double min = 1.0e30, max = 0.0;
 };
 
+/*! \brief Min, max and sum of the adapted local CFL numbers of the domain points (of this rank). */
+struct CFLRange {
+  double min = 1.0e30, max = 0.0, sum = 0.0;
+};
+
 /*! \brief Residual norms of the domain points of the right hand side of the system: per variable the sum of the
  *         squares, the maximum of the absolute value and the point where it is (the first one in case of a tie). */
 struct ResidualNorms {
@@ -118,8 +125,10 @@ struct TransferCounters {
   size_t oldRowsUp = 0;         /*!< \brief Rows of the old solution of the projected points, back to the device. */
   size_t residualRowsDown = 0;  /*!< \brief Rows of the residual of the boundary points, brought to the host. */
   size_t residualRowsUp = 0;    /*!< \brief Rows of the residual of the boundary points, back to the device. */
-  size_t turbulenceUp = 0;      /*!< \brief Eddy viscosity and turbulent kinetic energy of the turbulence model. */
+  size_t turbulenceUp = 0;      /*!< \brief Eddy viscosity and turbulent kinetic energy (and, for the CFL adaption,
+                                            under-relaxation) of a turbulence model of the host. */
   size_t cflUp = 0;             /*!< \brief Local CFL numbers (only when they changed). */
+  size_t cflDown = 0;           /*!< \brief Local CFL numbers that the CFL adaption changed on the device. */
   size_t scalarsDown = 0;       /*!< \brief Partial results of the reductions, counters. */
   size_t timeStepDown = 0;      /*!< \brief The time step of the points, for the solvers that read it on the host. */
   size_t gradientRowsDown = 0;  /*!< \brief Rows of the gradient of the boundary points (with the turbulence model on
@@ -223,11 +232,38 @@ class CFlowStateDevice {
   /*!
    * \brief Local time step of the domain points (CFVMFlowSolverBase::SetTime_Step_impl, steady problems): inviscid
    *        and viscous spectral radius from the edges and the boundary vertices, then the time step with the local
-   *        CFL number. The local CFL numbers are copied to the device if they changed since the last call.
+   *        CFL number. The local CFL numbers are copied to the device if the host changed them since the last call
+   *        (after AdaptLocalCFL the device ones are the current ones).
    * \param[in] localCFL - Host array, nPoint values.
    * \return Min and max of the time step of the domain points (of this rank), before the cap.
    */
   TimeStepRange ComputeTimeStep(const double* solution, const double* primitives, const double* localCFL);
+
+  /*!
+   * \brief CFL adaption (the loop over the points of CSolver::AdaptCFLNumber) of the domain points: the rule with the
+   *        smallest of the under-relaxation of the last update of the flow and of the turbulence model. The device
+   *        holds the current CFL numbers afterwards, see DownloadLocalCFL.
+   * \param[in] hostLocalCFL - Host array, nPoint values, copied to the device if the host changed it.
+   * \param[in] rule - The rule of one point.
+   * \param[in] turbRelaxation - Device array of the under-relaxation of the turbulence model, or nullptr.
+   * \param[in] turbReduction - CFL_REDUCTION_TURB.
+   * \param[out] turbCFL - Device array of the CFL numbers of the turbulence model (CFL * turbReduction), or nullptr.
+   * \param[out] turbFlowCFL - Device array where the turbulence model keeps the CFL numbers of the flow, or nullptr.
+   */
+  CFLRange AdaptLocalCFL(const double* hostLocalCFL, const CFLAdaptRule<double>& rule, const double* turbRelaxation,
+                         double turbReduction, double* turbCFL, double* turbFlowCFL);
+
+  /*! \brief Copy of the under-relaxation of a turbulence model of the host (nPoint values) for AdaptLocalCFL. */
+  const double* UploadTurbulenceRelaxation(const double* host);
+
+  /*! \brief Copy of the local CFL numbers to the host, only if AdaptLocalCFL changed them since the last copy. */
+  void DownloadLocalCFL(double* host);
+
+  /*! \brief The host wrote all the local CFL numbers: the next call copies them, whatever they are. */
+  void LocalCFLModifiedOnHost();
+
+  /*! \brief Device array of the under-relaxation of the flow (nPoint values, 1 until an implicit update). */
+  double* UnderRelaxation();
 
   const double* DeltaTime() const;  /*!< \brief Time step of the points (zero where the volume is zero). */
 
