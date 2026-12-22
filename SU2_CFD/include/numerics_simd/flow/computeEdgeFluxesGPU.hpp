@@ -1,8 +1,10 @@
 /*!
  * \file computeEdgeFluxesGPU.hpp
- * \brief Device edge kernel of the compressible flow: computes the fluxes and Jacobians of the edges, one thread per
+ * \brief Device edge kernels of the flow: CEdgeFluxDevice::Compute (compressible) computes the fluxes and Jacobians of the edges, one thread per
  *        edge, with the code that the SIMD numerics run on the host (ef::upwindEdgeFlux, ef::centeredEdgeFlux), and
  *        assembles them into the residual vector and the blocks of the Jacobian that live on the device.
+ *        CEdgeFluxDevice::ComputeInc (computeIncEdgeFluxesGPU.cu) does the same for the density-based incompressible
+ *        solver.
  * \author P. Gomes
  * \version 8.6.0 "Harrier"
  *
@@ -44,6 +46,7 @@
 #include <vector>
 
 #include "edge_data.hpp"
+#include "inc_edge_data.hpp"
 
 namespace ef_device {
 
@@ -179,6 +182,19 @@ class CEdgeFluxDevice {
   bool Compute(const ef::EdgeKernelSetup& setup, bool implicit, double umusclRamp, const ef::FlowView& deviceView,
                const ef::FlowView& hostView, const AssemblyTargets& targets, ClearMode clear,
                double* edgeMassFlux = nullptr, EdgeFluxTiming* timing = nullptr);
+
+  /*!
+   * \brief The edges of the density-based incompressible solver (CIncEulerSolver::Upwind_Residual): FDS
+   *        (CUpwFDSInc_Flow) with MUSCL reconstruction and the point limiters or VAN_ALBADA_EDGE, the fall back to
+   *        first order of non-physical reconstructions (with the energy equation), and the viscous terms of
+   *        CAvgGradInc_Flow. The views hold nDim + 10 primitives and nDim + 4 rows of gradients and limiters. The
+   *        other arguments and the sign convention of the assembly are those of Compute, the density flux is the
+   *        convective one. The object (colouring, maps, resident data, counters) is the same for both.
+   * \return False, without doing anything, if the setup is not 2D or 3D.
+   */
+  bool ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, double umusclRamp, const ef::FlowView& deviceView,
+                  const ef::FlowView& hostView, const AssemblyTargets& targets, ClearMode clear,
+                  double* edgeMassFlux = nullptr, EdgeFluxTiming* timing = nullptr);
 
   /*! \brief Whether the combination of scheme and viscous terms has a kernel. */
   static bool HasKernel(const ef::EdgeKernelSetup& setup);

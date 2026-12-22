@@ -222,6 +222,7 @@ if get_option('enable-cuda')
                              'numerics/turbulent/saDeviceCheck.cu',
                              'numerics/turbulent/sstDeviceCheck.cu',
                              'numerics_simd/computeEdgeFluxesGPU.cu',
+                             'numerics_simd/computeIncEdgeFluxesGPU.cu',
                              'solvers/CFlowStateDevice.cu',
                              'solvers/CMultigridDevice.cu',
                              'solvers/CScalarTurbDevice.cu',
