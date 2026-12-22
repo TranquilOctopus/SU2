@@ -2,8 +2,9 @@
  * \file computeIncEdgeFluxesGPU.cu
  * \brief Device edge kernel of the density-based incompressible flow, see CEdgeFluxDevice::ComputeInc.
  * \details One thread per edge of a colour does what CIncEulerSolver::Upwind_Residual or Centered_Residual do for
- *          that edge, with the operations of CUpwFDSInc_Flow, CCentJSTInc_Flow or CCentLaxInc_Flow::ComputeResidual, CAvgGradInc_Flow::ComputeResidual (and the functions of
- *          CNumerics and CAvgGrad_Base that they call) in the order of the CPU, and the update of the residual and of
+ *          that edge, with the operations of CUpwFDSInc_Flow, CCentJSTInc_Flow or CCentLaxInc_Flow::ComputeResidual,
+ *          CAvgGradInc_Flow::ComputeResidual (and the functions of CNumerics and CAvgGrad_Base that they call) in the
+ *          order of the CPU, and the update of the residual and of
  *          the blocks of the matrix of CFVMFlowSolverBase (convective added to i and subtracted from j, viscous the
  *          opposite, one Jacobian update with the difference of the two).
  *          Not implemented (host only): wall functions, UQ, QCR, backscatter, multicomponent fluids, grid movement.
