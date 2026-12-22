@@ -845,6 +845,15 @@ void CFlowOutput::SetCustomOutputs(const CSolver* const* solver, const CGeometry
     }
   }
 
+  /*--- Probes read any point. A flow state on the device (CUDA_OFFLOAD= FLUXES) leaves only the boundary points on the
+   * host between the writes of the volume output, hence it is brought to the host here, only for this. ---*/
+  if (nProbes > 0 && config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) {
+    const_cast<CSolver*>(solver[FLOW_SOL])->SyncHostFlowState(config);
+    if (config->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE) && solver[TURB_SOL] != nullptr) {
+      const_cast<CSolver*>(solver[TURB_SOL])->SyncHostFlowState(config);
+    }
+  }
+
   /*--- Heuristic: Build ADT if we have more than 10 probes. For small numbers of probes,
         the overhead of building the ADT may not be worth it compared to linear search.
         Note: If this threshold is increased, the regression test (probe_performance_11)
