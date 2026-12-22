@@ -619,7 +619,8 @@ void CFlowStateDevice::Impl::Upload(RowSet& set, const double* host, double* dev
 }
 
 /*--- The first nCol entries of the rows of ld entries of a device array, to the host array of the same layout. ---*/
-void CFlowStateDevice::Impl::DownloadPrefix(RowSet& set, const double* dev, double* host, size_t ld, size_t nCol, size_t& counter) {
+void CFlowStateDevice::Impl::DownloadPrefix(RowSet& set, const double* dev, double* host, size_t ld, size_t nCol,
+                                            size_t& counter) {
   const size_t n = set.rows.size();
   if (n == 0) return;
   GatherRowPrefixKernel<<<Blocks(n * nCol), BLOCK_SIZE>>>(dev, ld, nCol, set.deviceRows.get(), n, set.devicePack.get());

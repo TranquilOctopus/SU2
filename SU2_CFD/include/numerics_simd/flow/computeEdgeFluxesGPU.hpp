@@ -1,7 +1,7 @@
 /*!
  * \file computeEdgeFluxesGPU.hpp
- * \brief Device edge kernels of the flow: CEdgeFluxDevice::Compute (compressible) computes the fluxes and Jacobians of the edges, one thread per
- *        edge, with the code that the SIMD numerics run on the host (ef::upwindEdgeFlux, ef::centeredEdgeFlux), and
+ * \brief Device edge kernels of the flow: CEdgeFluxDevice::Compute (compressible) computes the fluxes and Jacobians
+ *        of the edges, one thread per edge, with the code that the SIMD numerics run on the host (ef::upwindEdgeFlux, ef::centeredEdgeFlux), and
  *        assembles them into the residual vector and the blocks of the Jacobian that live on the device.
  *        CEdgeFluxDevice::ComputeInc (computeIncEdgeFluxesGPU.cu) does the same for the density-based incompressible
  *        solver.

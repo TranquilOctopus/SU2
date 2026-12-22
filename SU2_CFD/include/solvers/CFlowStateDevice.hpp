@@ -138,7 +138,8 @@ struct IncSetup {
  * \brief What the kernels need to know of the problem.
  */
 struct Setup {
-  size_t nDim = 3;                /*!< \brief 2 or 3, the number of variables is nDim + 2, of primitives nDim + 9 (compressible)
+  size_t nDim = 3;                /*!< \brief 2 or 3, the number of variables is nDim + 2, of primitives nDim + 9
+                                              (compressible)
                                               or nDim + 10 (incompressible). */
   bool incompressible = false;    /*!< \brief Which regime; "fluid", "gamma", "prandtlTurb" and "maxUpdateFraction" are
                                               compressible only, "inc" incompressible only. */
@@ -283,8 +284,8 @@ class CFlowStateDevice {
 
   /*!
    * \brief Incompressible: adds the body force and Boussinesq sources (CSourceIncBodyForce, CSourceBoussinesq) of the
-   *        domain points to the momentum rows of the residual. With both on, the body force is added twice, as the CPU
-   *        does (it uses the body force numerics for the two loops). No Jacobians.
+   *        domain points to the momentum rows of the residual. With both on only the body force is added (CConfig
+   *        refuses the combination). No Jacobians.
    */
   void AddSourceResidual(const double* solution, const double* primitives, double* residual);
 

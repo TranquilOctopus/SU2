@@ -39,7 +39,8 @@ namespace detail {
 
 constexpr int BLOCK_SIZE = 128;
 constexpr int REDUCE_BLOCK = 256;
-constexpr int REDUCE_GRID = 64;  /*!< Blocks of the reductions: a fixed partition, independent of the number of points. */
+/*!< Blocks of the reductions: a fixed partition, independent of the number of points. */
+constexpr int REDUCE_GRID = 64;
 constexpr double EPS_SU2 = 1.0E-16;
 constexpr unsigned long NO_POINT = std::numeric_limits<unsigned long>::max();
 

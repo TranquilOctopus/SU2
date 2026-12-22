@@ -68,7 +68,9 @@ template <class T>
 struct Dev {
   T* ptr = nullptr;
   size_t n = 0;
-  explicit Dev(size_t count) : n(count) { REQUIRE(cudaMalloc(&ptr, std::max<size_t>(n, 1) * sizeof(T)) == cudaSuccess); }
+  explicit Dev(size_t count) : n(count) {
+    REQUIRE(cudaMalloc(&ptr, std::max<size_t>(n, 1) * sizeof(T)) == cudaSuccess);
+  }
   Dev(const std::vector<T>& host) : Dev(host.size()) { Up(host); }
   ~Dev() { cudaFree(ptr); }
   Dev(const Dev&) = delete;
@@ -398,9 +400,6 @@ void RunState(const Case& c, unsigned seed) {
   size_t planted = nPointDomain / 2;
   while (dt[planted] == 0.0) ++planted;
   residual[planted * nVar + 1] = 1e9;  // a clear maximum
-  for (size_t i = 0; i < nPoint; ++i)
-    for (size_t v = 0; v < nVar; ++v) p.solver->LinSysRes(i, v) = residual[i * nVar + v];
-
   double worstDiag = 0.0, worstSystem = 0.0, worstUpdate = 0.0, worstNorm = 0.0;
 
   auto compareNorms = [&](const flow_gpu::ResidualNorms& norms) {
@@ -414,71 +413,86 @@ void RunState(const Case& c, unsigned seed) {
     CHECK(worstNorm <= kTolerance);
   };
 
-  if (implicit) {
-    /*--- Vol/dt times the preconditioner added to the diagonal blocks (the identity where there is no time step). ---*/
-    std::vector<su2mixedfloat> diagonal(nPoint * nVar * nVar);
-    for (auto& x : diagonal) x = static_cast<su2mixedfloat>(uni(gen) - 0.5);
-    p.solver->Jacobian.SetValZero();
+  /*--- Second pass with a truncation error of the multigrid, as on the coarse grids. ---*/
+  std::vector<double> truncError(nPoint * nVar);
+  for (auto& x : truncError) x = (uni(gen) - 0.5) * std::pow(10.0, 3.0 * uni(gen));
+  Dev<double> dTrunc(truncError);
+
+  for (const bool withTrunc : {false, true}) {
     for (size_t i = 0; i < nPoint; ++i) {
-      auto* block = p.solver->Jacobian.GetBlock(i, i);
-      for (size_t k = 0; k < nVar * nVar; ++k) block[k] = diagonal[i * nVar * nVar + k];
-    }
-    p.solver->PrepareImplicitIteration(p.geometry, p.test.solver, p.config);
-
-    Dev<su2mixedfloat> dDiag(diagonal);
-    Dev<double> dRes(residual), dInc(std::vector<double>(nPoint * nVar, 7.0));
-    const auto norms = state.PrepareImplicitSystem(dDiag.ptr, dRes.ptr, dInc.ptr, nullptr, dPrim.ptr);
-
-    const auto diagOut = dDiag.Down();
-    std::vector<double> diag(diagOut.begin(), diagOut.begin() + nPointDomain * nVar * nVar), hostDiag(diag.size());
-    for (size_t i = 0; i < nPointDomain; ++i) {
-      const auto* block = p.solver->Jacobian.GetBlock(i, i);
-      for (size_t k = 0; k < nVar * nVar; ++k) hostDiag[i * nVar * nVar + k] = block[k];
-    }
-    /*--- Each entry is compared relative to the largest one of the block (in mixed precision the blocks are float). ---*/
-    worstDiag = BlockRelDiff(diag, hostDiag, nVar * nVar);
-    CHECK(worstDiag <= (sizeof(su2mixedfloat) == sizeof(double) ? kTolerance : 1e-6));
-    auto rhs = dRes.Down();
-    const auto inc = dInc.Down();
-    CHECK(std::all_of(inc.begin(), inc.end(), [](double x) { return x == 0.0; }));
-    for (size_t k = nPointDomain * nVar; k < nPoint * nVar; ++k) CHECK(rhs[k] == 0.0);
-    rhs.resize(nPointDomain * nVar);
-    worstSystem = MaxRelDiff(rhs, Copy(p.solver->LinSysRes, nPointDomain * nVar));
-    CHECK(worstSystem <= kTolerance);
-    compareNorms(norms);
-
-    /*--- Update of the solution (no under-relaxation). ---*/
-    std::vector<double> increment(nPoint * nVar);
-    for (auto& x : increment) x = 0.1 * (uni(gen) - 0.5);
-    for (size_t i = 0; i < nPoint; ++i)
-      for (size_t v = 0; v < nVar; ++v) p.solver->LinSysSol(i, v) = increment[i * nVar + v];
-    p.solver->CompleteImplicitIteration(p.geometry, p.test.solver, p.config);
-    Dev<double> dIncrement(increment);
-    state.UpdateSolution(dSol.ptr, dOld.ptr, dIncrement.ptr);
-    worstUpdate = MaxRelDiff(dSol.Down(), Copy(p.nodes->GetSolution()));
-    CHECK(worstUpdate <= kTolerance);
-  } else {
-    /*--- Explicit update with the inverse preconditioner, the stages of the Runge-Kutta scheme of the host. The old
-     *    solution is not modified, every stage starts from it. ---*/
-    const bool rk = p.config->GetKind_TimeIntScheme() == RUNGE_KUTTA_EXPLICIT;
-    const unsigned nStage = rk ? p.config->GetnRKStep() : 1;
-    for (unsigned iStage = 0; iStage < nStage; ++iStage) {
-      for (size_t i = 0; i < nPoint; ++i)
-        for (size_t v = 0; v < nVar; ++v) p.solver->LinSysRes(i, v) = residual[i * nVar + v];
-      if (rk) {
-        p.solver->ExplicitRK_Iteration(p.geometry, p.test.solver, p.config, iStage);
-      } else {
-        p.solver->ExplicitEuler_Iteration(p.geometry, p.test.solver, p.config);
+      for (size_t v = 0; v < nVar; ++v) {
+        p.solver->LinSysRes(i, v) = residual[i * nVar + v];
+        p.nodes->GetResTruncError(i)[v] = withTrunc ? truncError[i * nVar + v] : 0.0;
       }
-      Dev<double> dRes(residual);
-      const double alpha = rk ? p.config->Get_Alpha_RKStep(iStage) : 1.0;
-      const auto norms = state.ExplicitUpdate(dSol.ptr, dOld.ptr, dRes.ptr, alpha, nullptr, dPrim.ptr);
-      CHECK(dRes.Down() == residual);
-      /*--- The preconditioner adds terms that cancel: relative to the largest variable of the point. ---*/
-      worstUpdate = std::max(worstUpdate, BlockRelDiff(dSol.Down(), Copy(p.nodes->GetSolution()), nVar));
-      compareNorms(norms);
     }
-    CHECK(worstUpdate <= kTolerance);
+    double* trunc = withTrunc ? dTrunc.ptr : nullptr;
+
+    if (implicit) {
+      /*--- Vol/dt times the preconditioner added to the diagonal blocks (the identity where there is no time step). ---*/
+      std::vector<su2mixedfloat> diagonal(nPoint * nVar * nVar);
+      for (auto& x : diagonal) x = static_cast<su2mixedfloat>(uni(gen) - 0.5);
+      p.solver->Jacobian.SetValZero();
+      for (size_t i = 0; i < nPoint; ++i) {
+        auto* block = p.solver->Jacobian.GetBlock(i, i);
+        for (size_t k = 0; k < nVar * nVar; ++k) block[k] = diagonal[i * nVar * nVar + k];
+      }
+      p.solver->PrepareImplicitIteration(p.geometry, p.test.solver, p.config);
+
+      Dev<su2mixedfloat> dDiag(diagonal);
+      Dev<double> dRes(residual), dInc(std::vector<double>(nPoint * nVar, 7.0));
+      const auto norms = state.PrepareImplicitSystem(dDiag.ptr, dRes.ptr, dInc.ptr, trunc, dPrim.ptr);
+
+      const auto diagOut = dDiag.Down();
+      std::vector<double> diag(diagOut.begin(), diagOut.begin() + nPointDomain * nVar * nVar), hostDiag(diag.size());
+      for (size_t i = 0; i < nPointDomain; ++i) {
+        const auto* block = p.solver->Jacobian.GetBlock(i, i);
+        for (size_t k = 0; k < nVar * nVar; ++k) hostDiag[i * nVar * nVar + k] = block[k];
+      }
+      /*--- Each entry is compared relative to the largest one of the block (float blocks in mixed precision). ---*/
+      worstDiag = BlockRelDiff(diag, hostDiag, nVar * nVar);
+      CHECK(worstDiag <= (sizeof(su2mixedfloat) == sizeof(double) ? kTolerance : 1e-6));
+      auto rhs = dRes.Down();
+      const auto inc = dInc.Down();
+      CHECK(std::all_of(inc.begin(), inc.end(), [](double x) { return x == 0.0; }));
+      for (size_t k = nPointDomain * nVar; k < nPoint * nVar; ++k) CHECK(rhs[k] == 0.0);
+      rhs.resize(nPointDomain * nVar);
+      worstSystem = MaxRelDiff(rhs, Copy(p.solver->LinSysRes, nPointDomain * nVar));
+      CHECK(worstSystem <= kTolerance);
+      compareNorms(norms);
+
+      /*--- Update of the solution (no under-relaxation). ---*/
+      std::vector<double> increment(nPoint * nVar);
+      for (auto& x : increment) x = 0.1 * (uni(gen) - 0.5);
+      for (size_t i = 0; i < nPoint; ++i)
+        for (size_t v = 0; v < nVar; ++v) p.solver->LinSysSol(i, v) = increment[i * nVar + v];
+      p.solver->CompleteImplicitIteration(p.geometry, p.test.solver, p.config);
+      Dev<double> dIncrement(increment);
+      state.UpdateSolution(dSol.ptr, dOld.ptr, dIncrement.ptr);
+      worstUpdate = MaxRelDiff(dSol.Down(), Copy(p.nodes->GetSolution()));
+      CHECK(worstUpdate <= kTolerance);
+    } else {
+      /*--- Explicit update with the inverse preconditioner, the stages of the Runge-Kutta scheme of the host. The old
+       *    solution is not modified, every stage starts from it. ---*/
+      const bool rk = p.config->GetKind_TimeIntScheme() == RUNGE_KUTTA_EXPLICIT;
+      const unsigned nStage = rk ? p.config->GetnRKStep() : 1;
+      for (unsigned iStage = 0; iStage < nStage; ++iStage) {
+        for (size_t i = 0; i < nPoint; ++i)
+          for (size_t v = 0; v < nVar; ++v) p.solver->LinSysRes(i, v) = residual[i * nVar + v];
+        if (rk) {
+          p.solver->ExplicitRK_Iteration(p.geometry, p.test.solver, p.config, iStage);
+        } else {
+          p.solver->ExplicitEuler_Iteration(p.geometry, p.test.solver, p.config);
+        }
+        Dev<double> dRes(residual);
+        const double alpha = rk ? p.config->Get_Alpha_RKStep(iStage) : 1.0;
+        const auto norms = state.ExplicitUpdate(dSol.ptr, dOld.ptr, dRes.ptr, alpha, trunc, dPrim.ptr);
+        CHECK(dRes.Down() == residual);
+        /*--- The preconditioner adds terms that cancel: relative to the largest variable of the point. ---*/
+        worstUpdate = std::max(worstUpdate, BlockRelDiff(dSol.Down(), Copy(p.nodes->GetSolution()), nVar));
+        compareNorms(norms);
+      }
+      CHECK(worstUpdate <= kTolerance);
+    }
   }
 
   std::cout << std::scientific << std::setprecision(2) << "Inc state " << c.nDim << "D " << c.fluid << " "
