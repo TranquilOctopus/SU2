@@ -139,7 +139,22 @@ void CIncNSSolver::Preprocessing(CGeometry *geometry, CSolver **solver_container
     SetPrimitive_Limiter(geometry, config);
   }
 
-  if (Output) ComputeVorticityAndStrainMag(*config, geometry, iMesh);
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the turbulence model computes the vorticity and the strain rate on the device
+   *    (and gives them to the host for the output), the host gradient is not complete. ---*/
+  bool hostVorticity = true;
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  hostVorticity = !UseDeviceTurbulence(config);
+  /*--- The eddy viscosity of the SST model reads the vorticity (or the strain rate) of the flow: until the model runs on
+   *    the device, the host computes them from the gradient of the initial or restart solution (CTurbSolver::LoadRestart
+   *    needs them for the eddy viscosity of that solution), which is downloaded for it. ---*/
+  if (!hostVorticity && Output && config->GetKind_Turb_Model() == TURB_MODEL::SST && solver_container != nullptr &&
+      solver_container[TURB_SOL] != nullptr && solver_container[TURB_SOL]->GetEddyViscosityDevice() == nullptr) {
+    SyncHostGradient();
+    hostVorticity = true;
+  }
+#endif
+
+  if (Output && hostVorticity) ComputeVorticityAndStrainMag(*config, geometry, iMesh);
 
   /*--- Compute the TauWall from the wall functions ---*/
 

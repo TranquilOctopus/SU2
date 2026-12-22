@@ -151,9 +151,11 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
         coarseOnDevice = coarseOnDevice && solver_container[iZone][iInst][iMesh][FLOW_SOL]->MultigridOnDevice(config[iZone]);
       }
       /*--- SST: the flow states of the coarse levels also read the turbulent kinetic energy (the first variable of the
-       *    restricted solution). ---*/
+       *    restricted solution), except in the incompressible solver, whose primitives do not have it. ---*/
       size_t fineKeStride = 1;
-      const double* fineKe = solvers_fine[Solver_Position]->GetKineticEnergyDevice(fineKeStride);
+      const double* fineKe = (config[iZone]->GetKind_Regime() == ENUM_REGIME::INCOMPRESSIBLE)
+                                 ? nullptr
+                                 : solvers_fine[Solver_Position]->GetKineticEnergyDevice(fineKeStride);
       /*--- Every coarse flow state has to exist (the multigrid cycle makes them). ---*/
       if (coarseOnDevice) {
         BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {

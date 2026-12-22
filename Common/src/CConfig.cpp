@@ -6169,13 +6169,14 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     }
   }
 
-  /*--- Offloading of the Spalart-Allmaras and of the Menter SST model of the compressible RANS solver to the GPU. The
+  /*--- Offloading of the Spalart-Allmaras and of the Menter SST model of the RANS solvers to the GPU. The
    * model runs device resident on the finest grid (gradient, limiter, edge fluxes, source, boundary conditions, linear
    * system, update, eddy viscosity), the coarse multigrid levels keep the CPU path and get the eddy viscosity (and for
    * SST the turbulent kinetic energy) restricted on the device. It reads and writes the flow state that FLUXES keeps on
    * the device, so FLUXES is required. What the device code does not do is an error: there is no silent fallback to
    * the CPU. SA_OPTIONS= QCR2000 is not one of them: it only changes the viscous stress of the flow (ef::addQCR, in
-   * the flux kernel of the flow), the SA equation does not read it. For SST the options V2003m and V1994m (with or
+   * the flux kernel of the compressible flow, the incompressible one does not have it), the SA equation does not read
+   * it. For SST the options V2003m and V1994m (with or
    * without SUSTAINING) and DIMENSIONLESS_LIMIT are supported. ---*/
 
   if (GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE)) {
@@ -6187,8 +6188,8 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     if (!GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) {
       reason = "it requires CUDA_OFFLOAD= (GRADIENTS, LIMITERS, FLUXES, TURBULENCE), because the model reads and "
                "writes the flow state that FLUXES keeps on the GPU.";
-    } else if (Kind_Solver != MAIN_SOLVER::RANS) {
-      reason = "only the compressible RANS solver is supported (SOLVER= RANS).";
+    } else if (Kind_Solver != MAIN_SOLVER::RANS && Kind_Solver != MAIN_SOLVER::INC_RANS) {
+      reason = "only the compressible and the incompressible RANS solvers are supported (SOLVER= RANS or INC_RANS).";
     } else if (!modelSA && !modelSST) {
       reason = "only the Spalart-Allmaras (KIND_TURB_MODEL= SA) and the Menter SST (KIND_TURB_MODEL= SST) models are "
                "supported.";

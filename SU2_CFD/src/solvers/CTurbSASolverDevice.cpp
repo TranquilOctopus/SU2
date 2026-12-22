@@ -545,8 +545,15 @@ void CTurbSASolver::DeviceGhostBoundary(CGeometry* geometry, CSolver** solver_co
       if (config->GetInlet_Profile_From_File()) {
         nuTilde *= config->GetDensity_Ref() / config->GetViscosity_Ref();
       } else {
-        const su2double Density_Inlet = V_inlet[prim_idx.Density()];
-        FluidModel->SetTDState_Prho(V_inlet[prim_idx.Pressure()], Density_Inlet);
+        su2double Density_Inlet;
+        if (config->GetKind_Regime() == ENUM_REGIME::COMPRESSIBLE) {
+          Density_Inlet = V_inlet[prim_idx.Density()];
+          FluidModel->SetTDState_Prho(V_inlet[prim_idx.Pressure()], Density_Inlet);
+        } else {
+          /*--- Species transport is refused with the flow on the device, no scalars for the fluid model. ---*/
+          FluidModel->SetTDState_T(V_inlet[prim_idx.Temperature()], nullptr);
+          Density_Inlet = FluidModel->GetDensity();
+        }
         const su2double Laminar_Viscosity_Inlet = FluidModel->GetLaminarViscosity();
         nuTilde = Nu_Factor * Laminar_Viscosity_Inlet / Density_Inlet;
         if (config->GetSAParsedOptions().bc) nuTilde *= 0.005;
