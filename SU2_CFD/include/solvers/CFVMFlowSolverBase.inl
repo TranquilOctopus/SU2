@@ -2428,8 +2428,12 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
 
   /*--- The reducer strategy sets (not adds to) the residual and the diagonal, and has no edge matrix to join. ---*/
   if (ReducerStrategy) {
-    SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) is not available when the edge coloring is not efficient enough and the "
-                   "reducer strategy is used (hybrid parallel runs, see EDGE_COLORING_GROUP_SIZE).", CURRENT_FUNCTION);
+    /*--- One thread reports the error, concurrent calls to MPI_Abort can segfault. ---*/
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) is not available when the edge coloring is not efficient enough and the "
+                     "reducer strategy is used (hybrid parallel runs, see EDGE_COLORING_GROUP_SIZE).", CURRENT_FUNCTION);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
   }
 
   /*--- Non-physical counter. ---*/
