@@ -2145,16 +2145,21 @@ void CFVMFlowSolverBase<V, R>::CheckEdgeFluxesDevice(const CGeometry* geometry, 
     const auto dev = Jacobian.DeviceBlockArrays();
     const auto host = Jacobian.HostBlockArrays();
     const size_t blk = nVarLoc * nVarLoc;
-    std::vector<double> d(nPoints * blk), l(dev.nnzL * blk), u(dev.nnzU * blk);
-    ef_device::DeviceToHost(d.data(), dev.d, d.size() * sizeof(double));
-    ef_device::DeviceToHost(l.data(), dev.l, l.size() * sizeof(double));
-    ef_device::DeviceToHost(u.data(), dev.u, u.size() * sizeof(double));
+    /*--- The blocks are su2mixedfloat (single precision with mixed precision), compared in double. ---*/
+    auto download = [](const su2mixedfloat* ptr, size_t n) {
+      std::vector<su2mixedfloat> blocks(n);
+      ef_device::DeviceToHost(blocks.data(), ptr, n * sizeof(su2mixedfloat));
+      return std::vector<double>(blocks.begin(), blocks.end());
+    };
+    const auto d = download(dev.d, nPoints * blk), l = download(dev.l, dev.nnzL * blk), u = download(dev.u, dev.nnzU * blk);
+    const std::vector<double> hostD(host.d, host.d + nPoints * blk), hostL(host.l, host.l + dev.nnzL * blk),
+        hostU(host.u, host.u + dev.nnzU * blk);
     /*--- The diagonal blocks of the halo points are compared apart, the host does not use them. ---*/
     const size_t nDomain = geometry->GetnPointDomain();
-    dD = ef_device::CompareBlocks(d.data(), host.d, nDomain, blk);
-    dDHalo = ef_device::CompareBlocks(d.data() + nDomain * blk, host.d + nDomain * blk, nPoints - nDomain, blk);
-    dL = ef_device::CompareBlocks(l.data(), host.l, dev.nnzL, blk);
-    dU = ef_device::CompareBlocks(u.data(), host.u, dev.nnzU, blk);
+    dD = ef_device::CompareBlocks(d.data(), hostD.data(), nDomain, blk);
+    dDHalo = ef_device::CompareBlocks(d.data() + nDomain * blk, hostD.data() + nDomain * blk, nPoints - nDomain, blk);
+    dL = ef_device::CompareBlocks(l.data(), hostL.data(), dev.nnzL, blk);
+    dU = ef_device::CompareBlocks(u.data(), hostU.data(), dev.nnzU, blk);
   }
 
   const bool sameCounters = std::equal(counters.begin(), counters.end(), nodes->NonPhysicalEdgeCounter.data());

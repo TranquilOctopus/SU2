@@ -136,7 +136,7 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
                       const ef_device::AssemblyTargets& targets);
 
   /*! \brief Residual norm of the right hand side of the system, see CScalarTurbDevice::PrepareImplicitSystem. */
-  ResidualNorm PrepareImplicitSystem(double* diagonal, double* residual, double* increment);
+  ResidualNorm PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual, double* increment);
 
   /*!
    * \brief The update of the solution of the domain points (CScalarSolver::CompleteImplicitIteration with

@@ -247,7 +247,7 @@ class CFlowStateDevice {
    *            the finest grid): the right hand side is -(residual + truncation error), and where the time step is
    *            zero it is set to zero, as the CPU does.
    */
-  ResidualNorms PrepareImplicitSystem(double* diagonal, double* residual, double* increment,
+  ResidualNorms PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual, double* increment,
                                       double* truncError = nullptr);
 
   /*!

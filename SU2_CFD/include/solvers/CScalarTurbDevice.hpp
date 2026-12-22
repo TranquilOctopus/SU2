@@ -282,7 +282,7 @@ class CScalarTurbDevice {
    *        zero. The sum of squares is in a fixed order (the same for every run); the reduction over the ranks is up to
    *        the caller.
    */
-  std::array<ResidualNorm, nVar> PrepareImplicitSystem(double* diagonal, double* residual, double* increment);
+  std::array<ResidualNorm, nVar> PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual, double* increment);
 
   /*!
    * \brief The update of the solution of the domain points (CScalarSolver::CompleteImplicitIteration with
@@ -322,7 +322,7 @@ class CScalarTurbDevice {
    * \brief Adds Vol/dt to the diagonal of the domain points (CScalarSolver::PrepareImplicitIteration), where the time
    *        step is zero the diagonal block is set to the identity and the residual to 0.
    */
-  void AddVolumeOverTimeStep(double* diagonal, double* residual);
+  void AddVolumeOverTimeStep(su2mixedfloat* diagonal, double* residual);
 
  protected:
   /*! \brief The state, for the derived classes (they include CScalarTurbDeviceImpl.cuh). */

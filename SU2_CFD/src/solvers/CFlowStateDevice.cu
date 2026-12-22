@@ -472,7 +472,7 @@ __device__ void ReduceNorms(double (&sSum)[nVar][REDUCE_BLOCK], double (&sMax)[n
  *    The rows of the halo points are zeroed. ---*/
 template <int nDim, bool kTrunc>
 __global__ void PrepareSystemKernel(GeomRef g, size_t nPoint, size_t nPointDomain, const double* deltaTime,
-                                    double* diagonal, double* residual, double* increment, double* truncError,
+                                    su2mixedfloat* diagonal, double* residual, double* increment, double* truncError,
                                     double* partialSum, double* partialMax, unsigned long* partialIdx) {
   constexpr int nVar = nDim + 2;
   constexpr int blk = nVar * nVar;
@@ -500,12 +500,12 @@ __global__ void PrepareSystemKernel(GeomRef g, size_t nPoint, size_t nPointDomai
       continue;
     }
 
-    double* d = diagonal + i * blk;
+    su2mixedfloat* d = diagonal + i * blk;
     const double dt = deltaTime[i];
     if (dt != 0.0) {
       const double vol = g.volume[i] + g.periodicVolume[i];
       const double delta = vol / dt;
-      for (int v = 0; v < nVar; ++v) d[v * (nVar + 1)] += delta;
+      for (int v = 0; v < nVar; ++v) d[v * (nVar + 1)] += static_cast<su2mixedfloat>(delta);
     } else {
       for (int k = 0; k < blk; ++k) d[k] = 0.0;
       for (int v = 0; v < nVar; ++v) d[v * (nVar + 1)] += 1.0;
@@ -1115,7 +1115,7 @@ double* CFlowStateDevice::TruncError() {
   return s.truncError.get();
 }
 
-ResidualNorms CFlowStateDevice::PrepareImplicitSystem(double* diagonal, double* residual, double* increment,
+ResidualNorms CFlowStateDevice::PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual, double* increment,
                                                       double* truncError) {
   auto& s = *impl;
   const GeomRef g = s.Geom();

@@ -208,10 +208,10 @@ struct CScalarTurbDevice<nVar>::Impl {
     if (clear != ef_device::ClearMode::NONE) {
       gpuErrChk(cudaMemset(targets.residual, 0, nPoint * nVar * sizeof(double)));
       if (edge.opt.implicit) {
-        gpuErrChk(cudaMemset(targets.diagonal, 0, nPoint * nVar * nVar * sizeof(double)));
+        gpuErrChk(cudaMemset(targets.diagonal, 0, nPoint * nVar * nVar * sizeof(su2mixedfloat)));
         if (clear == ef_device::ClearMode::ALL) {
-          gpuErrChk(cudaMemset(targets.lower, 0, targets.nnzLower * nVar * nVar * sizeof(double)));
-          gpuErrChk(cudaMemset(targets.upper, 0, targets.nnzUpper * nVar * nVar * sizeof(double)));
+          gpuErrChk(cudaMemset(targets.lower, 0, targets.nnzLower * nVar * nVar * sizeof(su2mixedfloat)));
+          gpuErrChk(cudaMemset(targets.upper, 0, targets.nnzUpper * nVar * nVar * sizeof(su2mixedfloat)));
         }
       }
     }

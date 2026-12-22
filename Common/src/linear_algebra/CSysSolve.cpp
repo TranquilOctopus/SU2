@@ -1654,9 +1654,9 @@ unsigned long CSysSolve<ScalarType>::Solve(CSysMatrix<ScalarType>& Jacobian, con
   auto externalFunction = [&]() {
     /*--- Create matrix-vector product, preconditioner, and solve the linear system ---*/
 
-    if (deviceResident && (!std::is_same_v<ScalarType, su2double> || !config->GetCUDA())) {
-      SU2_MPI::Error("A linear system that lives on the device needs the GPU linear solver with matrix and vectors of "
-                     "the same type.", CURRENT_FUNCTION);
+    if (deviceResident && (!su2_gpu_capable_v<ScalarType> || !su2_gpu_capable_v<su2double> || !config->GetCUDA())) {
+      SU2_MPI::Error("A linear system that lives on the device needs the GPU linear solver (not available with AD).",
+                     CURRENT_FUNCTION);
     }
     mgprof::Scope profUpload(mgprof::LS_UPLOAD);
     HandleTemporariesIn(LinSysRes, LinSysSol, config->GetCUDA());

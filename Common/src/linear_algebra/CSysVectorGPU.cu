@@ -1024,6 +1024,31 @@ void SelectCudaDeviceForRank(bool allowCollectives) {
   }
 }
 
+/*!
+ * \brief out = in, converting the precision, see CSysVector::DeviceConvertFrom.
+ */
+template <class OutType, class InType>
+__global__ void ConvertKernel(OutType* __restrict__ out, const InType* __restrict__ in, unsigned long size) {
+  const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
+  for (auto i = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; i < size; i += stride) {
+    out[i] = static_cast<OutType>(in[i]);
+  }
+}
+
+template <class ScalarType>
+template <class OtherType>
+void CSysVector<ScalarType>::DeviceConvertFrom(const CSysVector<OtherType>& other) {
+  SU2_ZONE_SCOPED
+  if (nElm != other.GetLocSize() || nElmDomain != other.GetNElmDomain()) {
+    Initialize(other.GetNBlk(), other.GetNBlkDomain(), other.GetNVar(), nullptr, true, false);
+  }
+  if (nElm == 0) return;
+  constexpr unsigned int blockSize = 256;
+  const auto blocks = static_cast<unsigned int>(std::min<unsigned long>((nElm + blockSize - 1) / blockSize, 1024));
+  ConvertKernel<ScalarType, OtherType><<<blocks, blockSize>>>(d_vec_val, other.GetDevicePointer(), nElm);
+  gpuErrChk(cudaGetLastError());
+}
+
 template <class ScalarType>
 void CSysVector<ScalarType>::HtDTransfer(bool trigger) const {
   SU2_ZONE_SCOPED
@@ -1353,6 +1378,11 @@ DEVICE_EXPRESSION_SHAPES(su2mixedfloat);
 
 #if defined(USE_MIXED_PRECISION) && !defined(USE_SINGLE_PRECISION)
 DEVICE_EXPRESSION_SHAPES(passivedouble);
+#endif
+
+#if defined(USE_MIXED_PRECISION) && !defined(USE_SINGLE_PRECISION)
+template void CSysVector<su2mixedfloat>::DeviceConvertFrom(const CSysVector<passivedouble>& other);
+template void CSysVector<passivedouble>::DeviceConvertFrom(const CSysVector<su2mixedfloat>& other);
 #endif
 
 #undef DEVICE_EXPRESSION_SHAPES

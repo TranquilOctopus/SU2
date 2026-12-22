@@ -429,6 +429,15 @@ class CSysVector : public VecExpr::CVecExpr<CSysVector<ScalarType>, ScalarType> 
   void DtHTransfer(bool trigger = true) const;
 
   /*!
+   * \brief Device only. Copies the device values of a vector of another precision into those of this one (converting
+   * them), which is (re)allocated to the size of the other one if needed. The host values of both are left alone.
+   * \note For mixed precision, when the system of a linear solver lives on the device. Call with a single thread
+   * (see SU2_DEVICE_REGION).
+   */
+  template <class OtherType>
+  void DeviceConvertFrom(const CSysVector<OtherType>& other);
+
+  /*!
    * \brief return device pointer that points to the CSysVector values in GPU memory
    */
   inline ScalarType* GetDevicePointer() const { return d_vec_val; }

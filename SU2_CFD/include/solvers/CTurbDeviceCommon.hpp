@@ -172,6 +172,16 @@ inline std::vector<double> Download(const double* device, size_t n) {
   return host;
 }
 
+/*--- The blocks of the matrix are su2mixedfloat (single precision with mixed precision), the comparisons are made in
+ * double. HostBlocks converts blocks of the host matrix, DownloadBlocks brings those of the device first. ---*/
+inline std::vector<double> HostBlocks(const su2mixedfloat* host, size_t n) { return std::vector<double>(host, host + n); }
+
+inline std::vector<double> DownloadBlocks(const su2mixedfloat* device, size_t n) {
+  std::vector<su2mixedfloat> host(n);
+  DownloadArray(host.data(), device, n * sizeof(su2mixedfloat));
+  return std::vector<double>(host.begin(), host.end());
+}
+
 }  // namespace check
 }  // namespace turb_gpu
 

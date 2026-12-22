@@ -66,9 +66,9 @@ struct KernelArgs {
   const unsigned long* node1;
   const uint32_t* edgeToLower;
   double* residual;
-  double* diagonal;
-  double* lower;
-  double* upper;
+  su2mixedfloat* diagonal;
+  su2mixedfloat* lower;
+  su2mixedfloat* upper;
   double* massFlux;
 };
 
@@ -107,17 +107,17 @@ __global__ void EdgeAssemblyKernel(KernelArgs a, const uint32_t* __restrict__ co
   if (a.massFlux != nullptr) a.massFlux[iEdge] = f(0);
 
   if (a.implicit) {
-    double* bii = a.diagonal + iPoint * blkSz;
-    double* bjj = a.diagonal + jPoint * blkSz;
-    double* bij = a.upper + iEdge * blkSz;
-    double* bji = a.lower + static_cast<size_t>(a.edgeToLower[iEdge]) * blkSz;
+    su2mixedfloat* bii = a.diagonal + iPoint * blkSz;
+    su2mixedfloat* bjj = a.diagonal + jPoint * blkSz;
+    su2mixedfloat* bij = a.upper + iEdge * blkSz;
+    su2mixedfloat* bji = a.lower + static_cast<size_t>(a.edgeToLower[iEdge]) * blkSz;
     for (size_t iVar = 0; iVar < nVar; ++iVar) {
       for (size_t jVar = 0; jVar < nVar; ++jVar) {
         const double negJacI = -ji(iVar, jVar);
-        bii[iVar * nVar + jVar] -= negJacI;
-        bjj[iVar * nVar + jVar] -= jj(iVar, jVar);
-        bij[iVar * nVar + jVar] = jj(iVar, jVar);
-        bji[iVar * nVar + jVar] = negJacI;
+        bii[iVar * nVar + jVar] -= static_cast<su2mixedfloat>(negJacI);
+        bjj[iVar * nVar + jVar] -= static_cast<su2mixedfloat>(jj(iVar, jVar));
+        bij[iVar * nVar + jVar] = static_cast<su2mixedfloat>(jj(iVar, jVar));
+        bji[iVar * nVar + jVar] = static_cast<su2mixedfloat>(negJacI);
       }
     }
   }
@@ -506,10 +506,10 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
   if (clear != ClearMode::NONE) {
     gpuErrChk(cudaMemset(targets.residual, 0, nPoint * nVar * sizeof(double)));
     if (implicit) {
-      gpuErrChk(cudaMemset(targets.diagonal, 0, nPoint * nVar * nVar * sizeof(double)));
+      gpuErrChk(cudaMemset(targets.diagonal, 0, nPoint * nVar * nVar * sizeof(su2mixedfloat)));
       if (clear == ClearMode::ALL) {
-        gpuErrChk(cudaMemset(targets.lower, 0, targets.nnzLower * nVar * nVar * sizeof(double)));
-        gpuErrChk(cudaMemset(targets.upper, 0, targets.nnzUpper * nVar * nVar * sizeof(double)));
+        gpuErrChk(cudaMemset(targets.lower, 0, targets.nnzLower * nVar * nVar * sizeof(su2mixedfloat)));
+        gpuErrChk(cudaMemset(targets.upper, 0, targets.nnzUpper * nVar * nVar * sizeof(su2mixedfloat)));
       }
     }
   }

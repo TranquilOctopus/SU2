@@ -53,6 +53,8 @@ namespace {
 using turb_gpu::check::Clock;
 using turb_gpu::check::CompareRows;
 using turb_gpu::check::Download;
+using turb_gpu::check::DownloadBlocks;
+using turb_gpu::check::HostBlocks;
 using turb_gpu::check::FieldDiff;
 using turb_gpu::check::Milliseconds;
 }  // namespace
@@ -297,11 +299,14 @@ void CTurbSASolver::CheckResidualDevice(CGeometry* geometry, CSolver** solver_co
     if (implicit) {
       const auto dev = Jacobian.DeviceBlockArrays();
       const auto host = Jacobian.HostBlockArrays();
-      const auto d = Download(dev.d, nPoint_);
-      add("D", CompareRows(d.data(), 1, host.d, 1, 1, 0, nPointDomain_), CompareRows(d.data(), 1, host.d, 1, 1, nPointDomain_, nPoint_));
-      const auto l = Download(dev.l, dev.nnzL), u = Download(dev.u, dev.nnzU);
-      add("L", CompareRows(l.data(), 1, host.l, 1, 1, 0, dev.nnzL), FieldDiff());
-      add("U", CompareRows(u.data(), 1, host.u, 1, 1, 0, dev.nnzU), FieldDiff());
+      const auto d = DownloadBlocks(dev.d, nPoint_);
+      const auto hostD = HostBlocks(host.d, nPoint_);
+      add("D", CompareRows(d.data(), 1, hostD.data(), 1, 1, 0, nPointDomain_),
+          CompareRows(d.data(), 1, hostD.data(), 1, 1, nPointDomain_, nPoint_));
+      const auto l = DownloadBlocks(dev.l, dev.nnzL), u = DownloadBlocks(dev.u, dev.nnzU);
+      const auto hostL = HostBlocks(host.l, dev.nnzL), hostU = HostBlocks(host.u, dev.nnzU);
+      add("L", CompareRows(l.data(), 1, hostL.data(), 1, 1, 0, dev.nnzL), FieldDiff());
+      add("U", CompareRows(u.data(), 1, hostU.data(), 1, 1, 0, dev.nnzU), FieldDiff());
     }
   }
 
@@ -318,17 +323,19 @@ void CTurbSASolver::CheckResidualDevice(CGeometry* geometry, CSolver** solver_co
     if (implicit) {
       const auto dev = Jacobian.DeviceBlockArrays();
       const auto host = Jacobian.HostBlockArrays();
-      auto hostDiag = std::vector<double>(host.d, host.d + nPoint_);
+      auto hostDiag = HostBlocks(host.d, nPoint_);
       for (size_t iPoint = 0; iPoint < nPointDomain_; ++iPoint) {
         const double dtHost = nodes->GetDelta_Time(iPoint);
         if (dtHost != 0.0) {
-          hostDiag[iPoint] += (geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint)) / dtHost;
+          const su2mixedfloat volOverDt = static_cast<su2mixedfloat>(
+              (geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint)) / dtHost);
+          hostDiag[iPoint] = static_cast<su2mixedfloat>(hostDiag[iPoint]) + volOverDt;
         } else {
           hostDiag[iPoint] = 1.0;
         }
       }
       device.AddVolumeOverTimeStep(dev.d, LinSysRes.GetDevicePointer());
-      const auto d = Download(dev.d, nPoint_);
+      const auto d = DownloadBlocks(dev.d, nPoint_);
       add("D+Vol/dt", CompareRows(d.data(), 1, hostDiag.data(), 1, 1, 0, nPointDomain_), FieldDiff());
     }
   }

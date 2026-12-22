@@ -53,6 +53,8 @@
 namespace {
 using turb_gpu::check::CompareRows;
 using turb_gpu::check::Download;
+using turb_gpu::check::DownloadBlocks;
+using turb_gpu::check::HostBlocks;
 using turb_gpu::check::FieldDiff;
 
 /*
@@ -344,15 +346,18 @@ void CTurbSSTSolver::CheckEdgeResidualDevice(CGeometry* geometry, CSolver** solv
     if (implicit) {
       const auto dev = Jacobian.DeviceBlockArrays();
       const auto host = Jacobian.HostBlockArrays();
-      const auto d = Download(dev.d, nPoint_ * 4);
-      const double diagonalMax = std::max(BlockDiagonalMax(d.data(), nPointDomain_), BlockDiagonalMax(host.d, nPointDomain_));
-      const auto bd = CompareBlocks(d.data(), host.d, 0, nPointDomain_, diagonalMax);
-      const auto bdHalo = CompareBlocks(d.data(), host.d, nPointDomain_, nPoint_, diagonalMax);
+      const auto d = DownloadBlocks(dev.d, nPoint_ * 4);
+      const auto hostD = HostBlocks(host.d, nPoint_ * 4);
+      const double diagonalMax =
+          std::max(BlockDiagonalMax(d.data(), nPointDomain_), BlockDiagonalMax(hostD.data(), nPointDomain_));
+      const auto bd = CompareBlocks(d.data(), hostD.data(), 0, nPointDomain_, diagonalMax);
+      const auto bdHalo = CompareBlocks(d.data(), hostD.data(), nPointDomain_, nPoint_, diagonalMax);
       add("edgeD", bd.rest, bdHalo.rest);
       add("edgeD(1,0)/diag", bd.offset, bdHalo.offset);
-      const auto l = Download(dev.l, dev.nnzL * 4), u = Download(dev.u, dev.nnzU * 4);
-      const auto bl = CompareBlocks(l.data(), host.l, 0, dev.nnzL, diagonalMax);
-      const auto bu = CompareBlocks(u.data(), host.u, 0, dev.nnzU, diagonalMax);
+      const auto l = DownloadBlocks(dev.l, dev.nnzL * 4), u = DownloadBlocks(dev.u, dev.nnzU * 4);
+      const auto hostL = HostBlocks(host.l, dev.nnzL * 4), hostU = HostBlocks(host.u, dev.nnzU * 4);
+      const auto bl = CompareBlocks(l.data(), hostL.data(), 0, dev.nnzL, diagonalMax);
+      const auto bu = CompareBlocks(u.data(), hostU.data(), 0, dev.nnzU, diagonalMax);
       add("edgeL", bl.rest, FieldDiff());
       add("edgeL(1,0)/diag", bl.offset, FieldDiff());
       add("edgeU", bu.rest, FieldDiff());
@@ -388,10 +393,12 @@ void CTurbSSTSolver::CheckResidualDevice(CGeometry* geometry, CSolver** solver_c
     if (implicit) {
       const auto dev = Jacobian.DeviceBlockArrays();
       const auto host = Jacobian.HostBlockArrays();
-      const auto d = Download(dev.d, nPoint_ * 4);
-      const double diagonalMax = std::max(BlockDiagonalMax(d.data(), nPointDomain_), BlockDiagonalMax(host.d, nPointDomain_));
-      const auto bd = CompareBlocks(d.data(), host.d, 0, nPointDomain_, diagonalMax);
-      const auto bdHalo = CompareBlocks(d.data(), host.d, nPointDomain_, nPoint_, diagonalMax);
+      const auto d = DownloadBlocks(dev.d, nPoint_ * 4);
+      const auto hostD = HostBlocks(host.d, nPoint_ * 4);
+      const double diagonalMax =
+          std::max(BlockDiagonalMax(d.data(), nPointDomain_), BlockDiagonalMax(hostD.data(), nPointDomain_));
+      const auto bd = CompareBlocks(d.data(), hostD.data(), 0, nPointDomain_, diagonalMax);
+      const auto bdHalo = CompareBlocks(d.data(), hostD.data(), nPointDomain_, nPoint_, diagonalMax);
       add("D", bd.rest, bdHalo.rest);
       add("D(1,0)/diag", bd.offset, bdHalo.offset);
     }
@@ -435,14 +442,15 @@ void CTurbSSTSolver::CheckResidualDevice(CGeometry* geometry, CSolver** solver_c
     if (implicit) {
       const auto dev = Jacobian.DeviceBlockArrays();
       const auto host = Jacobian.HostBlockArrays();
-      auto hostDiag = std::vector<double>(host.d, host.d + 4 * nPoint_);
+      auto hostDiag = HostBlocks(host.d, 4 * nPoint_);
       for (size_t iPoint = 0; iPoint < nPointDomain_; ++iPoint) {
         const double dtHost = nodes->GetDelta_Time(iPoint);
         double* block = &hostDiag[4 * iPoint];
         if (dtHost != 0.0) {
           const double vol = geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint);
-          block[0] += vol / dtHost;
-          block[3] += vol / dtHost;
+          const su2mixedfloat volOverDt = static_cast<su2mixedfloat>(vol / dtHost);
+          block[0] = static_cast<su2mixedfloat>(block[0]) + volOverDt;
+          block[3] = static_cast<su2mixedfloat>(block[3]) + volOverDt;
         } else {
           block[0] = 1.0;
           block[1] = 0.0;
@@ -451,7 +459,7 @@ void CTurbSSTSolver::CheckResidualDevice(CGeometry* geometry, CSolver** solver_c
         }
       }
       device.AddVolumeOverTimeStep(dev.d, LinSysRes.GetDevicePointer());
-      const auto d = Download(dev.d, nPoint_ * 4);
+      const auto d = DownloadBlocks(dev.d, nPoint_ * 4);
       const double diagonalMax = std::max(BlockDiagonalMax(d.data(), nPointDomain_), BlockDiagonalMax(hostDiag.data(), nPointDomain_));
       const auto bd = CompareBlocks(d.data(), hostDiag.data(), 0, nPointDomain_, diagonalMax);
       add("D+Vol/dt", bd.rest, FieldDiff());

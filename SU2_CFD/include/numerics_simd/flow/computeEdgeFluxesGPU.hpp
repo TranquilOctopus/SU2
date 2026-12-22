@@ -80,9 +80,9 @@ EdgeColoringData BuildEdgeColoring(size_t nPoint, size_t nEdge, const unsigned l
  */
 struct AssemblyTargets {
   double* residual = nullptr;  /*!< \brief nPoint * nVar values. */
-  double* diagonal = nullptr;  /*!< \brief nPoint * nVar^2 values. */
-  double* lower = nullptr;     /*!< \brief nnzLower * nVar^2 values. */
-  double* upper = nullptr;     /*!< \brief nnzUpper * nVar^2 values. */
+  su2mixedfloat* diagonal = nullptr;  /*!< \brief nPoint * nVar^2 values. */
+  su2mixedfloat* lower = nullptr;     /*!< \brief nnzLower * nVar^2 values. */
+  su2mixedfloat* upper = nullptr;     /*!< \brief nnzUpper * nVar^2 values. */
   size_t nnzLower = 0, nnzUpper = 0;
 };
 

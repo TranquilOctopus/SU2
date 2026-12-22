@@ -313,6 +313,23 @@ class CSysSolve {
       END_SU2_OMP_SAFE_GLOBAL_ACCESS
       UploadSystem(useCuda);
     } else {
+      /*--- A system that lives on the device (SetDeviceResident) is converted there. ---*/
+      if (deviceResident) {
+#ifdef SU2_ENABLE_CUDA_KERNELS
+        if constexpr (su2_gpu_capable_v<ScalarType> && su2_gpu_capable_v<OtherType>) {
+          BEGIN_SU2_DEVICE_REGION {
+            LinSysRes_tmp.DeviceConvertFrom(LinSysRes);
+            LinSysSol_tmp.DeviceConvertFrom(LinSysSol);
+            LinSysRes_ptr = &LinSysRes_tmp;
+            LinSysSol_ptr = &LinSysSol_tmp;
+          }
+          END_SU2_DEVICE_REGION
+          UploadSystem(useCuda);
+          return;
+        }
+#endif
+      }
+
       /*--- Copy data, the solution is also copied as it serves as initial condition. ---*/
       LinSysRes_tmp.PassiveCopy(LinSysRes);
       LinSysSol_tmp.PassiveCopy(LinSysSol);
@@ -344,6 +361,21 @@ class CSysSolve {
       }
       END_SU2_OMP_SAFE_GLOBAL_ACCESS
     } else {
+      /*--- A system that lives on the device: the solution stays there. ---*/
+      if (deviceResident) {
+#ifdef SU2_ENABLE_CUDA_KERNELS
+        if constexpr (su2_gpu_capable_v<ScalarType> && su2_gpu_capable_v<OtherType>) {
+          BEGIN_SU2_DEVICE_REGION {
+            LinSysSol.DeviceConvertFrom(LinSysSol_tmp);
+            LinSysRes_ptr = nullptr;
+            LinSysSol_ptr = nullptr;
+          }
+          END_SU2_DEVICE_REGION
+          return;
+        }
+#endif
+      }
+
       /*--- Copy data, only the temporary solution needs to be copied. ---*/
       LinSysSol.PassiveCopy(LinSysSol_tmp);
 

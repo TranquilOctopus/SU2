@@ -98,13 +98,13 @@ __global__ void TimeStepKernel(size_t nPointDomain, const double* cflTurb, const
 
 template <unsigned nVar>
 __global__ void VolumeOverDtKernel(size_t nPointDomain, const double* dt, const double* volume,
-                                   const double* periodicVolume, double* diagonal, double* residual) {
+                                   const double* periodicVolume, su2mixedfloat* diagonal, double* residual) {
   const size_t iPoint = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (iPoint >= nPointDomain) return;
-  double* block = diagonal + iPoint * nVar * nVar;
+  su2mixedfloat* block = diagonal + iPoint * nVar * nVar;
   if (dt[iPoint] != 0.0) {
     const double vol = volume[iPoint] + periodicVolume[iPoint];
-    for (unsigned v = 0; v < nVar; ++v) block[v * (nVar + 1)] += vol / dt[iPoint];
+    for (unsigned v = 0; v < nVar; ++v) block[v * (nVar + 1)] += static_cast<su2mixedfloat>(vol / dt[iPoint]);
   } else {
     /*--- CSysMatrix::SetVal2Diag: the block is cleared, then its diagonal is one. ---*/
     for (unsigned k = 0; k < nVar * nVar; ++k) block[k] = 0.0;
@@ -123,9 +123,9 @@ struct WallArgs {
   bool implicit, zeroOldSolution;
   double* solutionOld;
   double* residual;
-  double* diagonal;
-  double* lower;
-  double* upper;
+  su2mixedfloat* diagonal;
+  su2mixedfloat* lower;
+  su2mixedfloat* upper;
   const CGeometryDevice::PointIdx* nbrOuter;
   const CGeometryDevice::EdgeIdx* edgeIdx;
   const unsigned long* node0;
@@ -151,7 +151,7 @@ __global__ void WallKernel(WallArgs a) {
   for (unsigned i = 0; i < nVar * nVar; ++i) a.diagonal[p * nVar * nVar + i] = (i % (nVar + 1) == 0) ? 1.0 : 0.0;
   for (auto m = a.nbrOuter[p]; m < a.nbrOuter[p + 1]; ++m) {
     const unsigned long edge = a.edgeIdx[m];
-    double* block = (a.node0[edge] == p) ? a.upper + edge * nVar * nVar : a.lower + a.edgeToLower[edge] * nVar * nVar;
+    su2mixedfloat* block = (a.node0[edge] == p) ? a.upper + edge * nVar * nVar : a.lower + a.edgeToLower[edge] * nVar * nVar;
     for (unsigned i = 0; i < nVar * nVar; ++i) block[i] = 0.0;
   }
 }
@@ -165,7 +165,7 @@ __global__ void WallKernel(WallArgs a) {
  *    are zero. ---*/
 template <unsigned nVar>
 __global__ void PrepareSystemKernel(size_t nPoint, size_t nPointDomain, const double* dt, const double* volume,
-                                    const double* periodicVolume, double* diagonal, double* residual,
+                                    const double* periodicVolume, su2mixedfloat* diagonal, double* residual,
                                     double* increment, double* partialSum, double* partialMax,
                                     unsigned long* partialIdx) {
   __shared__ double sSum[nVar][REDUCE_BLOCK];
@@ -189,9 +189,11 @@ __global__ void PrepareSystemKernel(size_t nPoint, size_t nPointDomain, const do
       }
       continue;
     }
-    double* block = diagonal + i * nVar * nVar;
+    su2mixedfloat* block = diagonal + i * nVar * nVar;
     if (dt[i] != 0.0) {
-      for (unsigned v = 0; v < nVar; ++v) block[v * (nVar + 1)] += (volume[i] + periodicVolume[i]) / dt[i];
+      for (unsigned v = 0; v < nVar; ++v) {
+        block[v * (nVar + 1)] += static_cast<su2mixedfloat>((volume[i] + periodicVolume[i]) / dt[i]);
+      }
     } else {
       for (unsigned k = 0; k < nVar * nVar; ++k) block[k] = 0.0;
       for (unsigned v = 0; v < nVar; ++v) block[v * (nVar + 1)] += 1.0;
@@ -524,7 +526,7 @@ void CScalarTurbDevice<nVar>::ComputeTimeStep(const FlowInputs& flow) {
 }
 
 template <unsigned nVar>
-void CScalarTurbDevice<nVar>::AddVolumeOverTimeStep(double* diagonal, double* residual) {
+void CScalarTurbDevice<nVar>::AddVolumeOverTimeStep(su2mixedfloat* diagonal, double* residual) {
   auto& s = *impl;
   if (s.nPointDomain == 0) return;
   const auto geom = s.geometry.GetGeomView();
@@ -616,7 +618,7 @@ void CScalarTurbDevice<nVar>::ApplyWall(size_t iMarker, const ef_device::Assembl
 }
 
 template <unsigned nVar>
-std::array<ResidualNorm, nVar> CScalarTurbDevice<nVar>::PrepareImplicitSystem(double* diagonal, double* residual,
+std::array<ResidualNorm, nVar> CScalarTurbDevice<nVar>::PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual,
                                                                               double* increment) {
   auto& s = *impl;
   const auto geom = s.geometry.GetGeomView();

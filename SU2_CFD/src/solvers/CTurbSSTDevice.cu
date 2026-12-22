@@ -117,9 +117,9 @@ struct EdgeArgs {
   const unsigned long* node1;
   const uint32_t* edgeToLower;
   double* residual;
-  double* diagonal;
-  double* lower;
-  double* upper;
+  su2mixedfloat* diagonal;
+  su2mixedfloat* lower;
+  su2mixedfloat* upper;
 };
 
 /*
@@ -152,16 +152,16 @@ __global__ void EdgeKernel(EdgeArgs a, const uint32_t* __restrict__ colorEdges, 
   }
 
   if (a.opt.implicit) {
-    double* dii = a.diagonal + iPoint * NVAR * NVAR;
-    double* djj = a.diagonal + jPoint * NVAR * NVAR;
-    double* bij = a.upper + iEdge * NVAR * NVAR;
-    double* bji = a.lower + static_cast<size_t>(a.edgeToLower[iEdge]) * NVAR * NVAR;
+    su2mixedfloat* dii = a.diagonal + iPoint * NVAR * NVAR;
+    su2mixedfloat* djj = a.diagonal + jPoint * NVAR * NVAR;
+    su2mixedfloat* bij = a.upper + iEdge * NVAR * NVAR;
+    su2mixedfloat* bji = a.lower + static_cast<size_t>(a.edgeToLower[iEdge]) * NVAR * NVAR;
     for (unsigned r = 0; r < NVAR; ++r) {
       for (unsigned c = 0; c < NVAR; ++c) {
-        dii[r * NVAR + c] += res.jac_ii(r, c);
-        djj[r * NVAR + c] += res.jac_jj(r, c);
-        bij[r * NVAR + c] = res.jac_ij(r, c);
-        bji[r * NVAR + c] = res.jac_ji(r, c);
+        dii[r * NVAR + c] += static_cast<su2mixedfloat>(res.jac_ii(r, c));
+        djj[r * NVAR + c] += static_cast<su2mixedfloat>(res.jac_jj(r, c));
+        bij[r * NVAR + c] = static_cast<su2mixedfloat>(res.jac_ij(r, c));
+        bji[r * NVAR + c] = static_cast<su2mixedfloat>(res.jac_ji(r, c));
       }
     }
   }
@@ -174,8 +174,8 @@ __global__ void EdgeKernel(EdgeArgs a, const uint32_t* __restrict__ colorEdges, 
     }
     if (a.opt.implicit) {
       for (unsigned v = 0; v < NVAR; ++v) {
-        a.diagonal[iPoint * NVAR * NVAR + v * (NVAR + 1)] += -massFlux;
-        a.diagonal[jPoint * NVAR * NVAR + v * (NVAR + 1)] += massFlux;
+        a.diagonal[iPoint * NVAR * NVAR + v * (NVAR + 1)] += static_cast<su2mixedfloat>(-massFlux);
+        a.diagonal[jPoint * NVAR * NVAR + v * (NVAR + 1)] += static_cast<su2mixedfloat>(massFlux);
       }
     }
   }
@@ -198,7 +198,7 @@ struct GhostArgs {
   sf::FlowNodesView flow;
   ef::MatrixView<su2double> coord, gridVel;
   double* residual;
-  double* diagonal;
+  su2mixedfloat* diagonal;
 };
 
 /*
@@ -244,7 +244,9 @@ __global__ void GhostKernel(GhostArgs a) {
     massFlux = density * dotProduct;
     for (unsigned k = 0; k < NVAR; ++k) a.residual[iPoint * NVAR + k] += a.scalar.solution(iPoint, k) * (-massFlux);
     if (a.opt.implicit) {
-      for (unsigned k = 0; k < NVAR; ++k) a.diagonal[iPoint * NVAR * NVAR + k * (NVAR + 1)] += -massFlux;
+      for (unsigned k = 0; k < NVAR; ++k) {
+        a.diagonal[iPoint * NVAR * NVAR + k * (NVAR + 1)] += static_cast<su2mixedfloat>(-massFlux);
+      }
     }
   }
 
@@ -253,7 +255,9 @@ __global__ void GhostKernel(GhostArgs a) {
   for (unsigned k = 0; k < NVAR; ++k) a.residual[iPoint * NVAR + k] += res.flux_i(k);
   if (a.opt.implicit) {
     for (unsigned r = 0; r < NVAR; ++r) {
-      for (unsigned c = 0; c < NVAR; ++c) a.diagonal[iPoint * NVAR * NVAR + r * NVAR + c] += res.jac_ii(r, c);
+      for (unsigned c = 0; c < NVAR; ++c) {
+        a.diagonal[iPoint * NVAR * NVAR + r * NVAR + c] += static_cast<su2mixedfloat>(res.jac_ii(r, c));
+      }
     }
   }
 }
@@ -300,7 +304,7 @@ struct SourceArgs {
   const double* F1;
   const double* volume;
   double* residual;
-  double* diagonal;
+  su2mixedfloat* diagonal;
 };
 
 /*--- One thread per domain point: CSourcePieceWise_TurbSST::ComputeResidual (the shared base model), subtracted from the
@@ -319,7 +323,9 @@ __global__ void SourceKernel(SourceArgs a) {
 
   for (unsigned v = 0; v < NVAR; ++v) a.residual[NVAR * i + v] -= residual[v];
   if (a.implicit) {
-    for (unsigned k = 0; k < NVAR * NVAR; ++k) a.diagonal[NVAR * NVAR * i + k] -= jacobian[k];
+    for (unsigned k = 0; k < NVAR * NVAR; ++k) {
+      a.diagonal[NVAR * NVAR * i + k] -= static_cast<su2mixedfloat>(jacobian[k]);
+    }
   }
 }
 
@@ -533,7 +539,8 @@ void CTurbSSTDevice::ComputeSourceOnly(const FlowInputs& flow, std::vector<doubl
   if (s.nPointDomain == 0) return;
 
   /*--- The kernel subtracts the source from the targets: from zero, the results are minus the source. ---*/
-  DevBuf<double> res, jac;
+  DevBuf<double> res;
+  DevBuf<su2mixedfloat> jac;
   res.Reserve(NVAR * s.nPoint);
   jac.Reserve(NVAR * NVAR * s.nPoint);
   res.Zero();
@@ -544,7 +551,9 @@ void CTurbSSTDevice::ComputeSourceOnly(const FlowInputs& flow, std::vector<doubl
   ComputeSourceResidual(flow, true, targets);
 
   turb_gpu::DownloadArray(residual.data(), res.Get(), residual.size() * sizeof(double));
-  turb_gpu::DownloadArray(jacobian.data(), jac.Get(), jacobian.size() * sizeof(double));
+  std::vector<su2mixedfloat> blocks(jacobian.size());
+  turb_gpu::DownloadArray(blocks.data(), jac.Get(), blocks.size() * sizeof(su2mixedfloat));
+  std::copy(blocks.begin(), blocks.end(), jacobian.begin());
   for (auto& value : residual) value = 0.0 - value;
   for (auto& value : jacobian) value = 0.0 - value;
 }

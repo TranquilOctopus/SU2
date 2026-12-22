@@ -76,9 +76,9 @@ struct EdgeArgs {
   const unsigned long* node1;
   const uint32_t* edgeToLower;
   double* residual;
-  double* diagonal;
-  double* lower;
-  double* upper;
+  su2mixedfloat* diagonal;
+  su2mixedfloat* lower;
+  su2mixedfloat* upper;
 };
 
 /*
@@ -109,10 +109,10 @@ __global__ void EdgeKernel(EdgeArgs a, const uint32_t* __restrict__ colorEdges, 
   a.residual[jPoint] += res.flux_j(0);
 
   if (a.opt.implicit) {
-    a.diagonal[iPoint] += res.jac_ii(0, 0);
-    a.diagonal[jPoint] += res.jac_jj(0, 0);
-    a.upper[iEdge] = res.jac_ij(0, 0);
-    a.lower[a.edgeToLower[iEdge]] = res.jac_ji(0, 0);
+    a.diagonal[iPoint] += static_cast<su2mixedfloat>(res.jac_ii(0, 0));
+    a.diagonal[jPoint] += static_cast<su2mixedfloat>(res.jac_jj(0, 0));
+    a.upper[iEdge] = static_cast<su2mixedfloat>(res.jac_ij(0, 0));
+    a.lower[a.edgeToLower[iEdge]] = static_cast<su2mixedfloat>(res.jac_ji(0, 0));
   }
 
   /*--- Bounded scalar: divergence correction of the edge, as CScalarSolver::EdgeFluxResidual. ---*/
@@ -120,8 +120,8 @@ __global__ void EdgeKernel(EdgeArgs a, const uint32_t* __restrict__ colorEdges, 
     a.residual[iPoint] += a.scalar.solution(iPoint, 0) * (-massFlux);
     a.residual[jPoint] += a.scalar.solution(jPoint, 0) * massFlux;
     if (a.opt.implicit) {
-      a.diagonal[iPoint] += -massFlux;
-      a.diagonal[jPoint] += massFlux;
+      a.diagonal[iPoint] += static_cast<su2mixedfloat>(-massFlux);
+      a.diagonal[jPoint] += static_cast<su2mixedfloat>(massFlux);
     }
   }
 }
@@ -147,7 +147,7 @@ struct SourceArgs {
   const double* gradNue;
   const double* volume;
   double* residual;
-  double* diagonal;
+  su2mixedfloat* diagonal;
 };
 
 template <class Omega, class Ft2, class ModVort, class RFunc, class Terms>
@@ -165,7 +165,7 @@ __global__ void SourceKernel(SourceArgs a) {
 
   /*--- Subtracted from the residual and the diagonal, as CTurbSASolver::Source_Residual does. ---*/
   a.residual[iPoint] -= residual;
-  if (a.implicit) a.diagonal[iPoint] -= jacobian;
+  if (a.implicit) a.diagonal[iPoint] -= static_cast<su2mixedfloat>(jacobian);
 }
 
 template <class Omega, class Ft2, class ModVort, class RFunc, class Terms>
@@ -222,7 +222,7 @@ struct GhostArgs {
   sf::FlowNodesView flow;
   ef::MatrixView<su2double> coord, gridVel;
   double* residual;
-  double* diagonal;
+  su2mixedfloat* diagonal;
 };
 
 /*
@@ -263,13 +263,13 @@ __global__ void GhostKernel(GhostArgs a) {
     for (size_t iDim = 0; iDim < nDim; ++iDim) dotProduct += ghostFlow.primitives(0, idx.Velocity() + iDim) * normal(iDim);
     massFlux = density * dotProduct;
     a.residual[iPoint] += a.scalar.solution(iPoint, 0) * (-massFlux);
-    if (a.opt.implicit) a.diagonal[iPoint] += -massFlux;
+    if (a.opt.implicit) a.diagonal[iPoint] += static_cast<su2mixedfloat>(-massFlux);
   }
 
   const auto res = flux.template ComputeFlux<gg::NoPreacc>(a.opt, iPoint, side_i, 0ul, side_j, normal, massFlux);
 
   a.residual[iPoint] += res.flux_i(0);
-  if (a.opt.implicit) a.diagonal[iPoint] += res.jac_ii(0, 0);
+  if (a.opt.implicit) a.diagonal[iPoint] += static_cast<su2mixedfloat>(res.jac_ii(0, 0));
 }
 
 template <size_t nDim, class Indices>
@@ -323,7 +323,7 @@ const Setup& CTurbSADevice::GetSetup() const { return sa->setup; }
 const double* CTurbSADevice::SourceDistance() const { return sa->sourceDist.Get(); }
 size_t CTurbSADevice::BytesUploaded() const { return Base::BytesUploaded() + sa->sourceDist.Uploaded() + sa->roughness.Uploaded(); }
 
-ResidualNorm CTurbSADevice::PrepareImplicitSystem(double* diagonal, double* residual, double* increment) {
+ResidualNorm CTurbSADevice::PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual, double* increment) {
   return Base::PrepareImplicitSystem(diagonal, residual, increment)[0];
 }
 
