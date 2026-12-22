@@ -1677,9 +1677,11 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSPreconditioner(const CSysVector<Scalar
 #ifdef SU2_ENABLE_CUDA_KERNELS
     if constexpr (su2_gpu_capable_v<ScalarType>) {
       /*--- Same sequence as below, but every sweep ends with the device halo exchange of prod. ---*/
-      BEGIN_SU2_DEVICE_REGION
-      ComputeLU_SGSForwardGPU(vec, prod, geometry, config);
-      ComputeLU_SGSBackwardGPU(prod, geometry, config);
+      /*--- The braces are needed, without them only the first sweep is restricted to the master thread. ---*/
+      BEGIN_SU2_DEVICE_REGION {
+        ComputeLU_SGSForwardGPU(vec, prod, geometry, config);
+        ComputeLU_SGSBackwardGPU(prod, geometry, config);
+      }
       END_SU2_DEVICE_REGION
       return;
     } else {
