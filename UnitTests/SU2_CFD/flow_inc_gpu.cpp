@@ -2,8 +2,8 @@
  * \file flow_inc_gpu.cpp
  * \brief Tests of the device kernels of the density-based incompressible solver (CEdgeFluxDevice::ComputeInc and the
  *        incompressible regime of CFlowStateDevice) against the classes of the host: CIncEulerSolver/CIncNSSolver
- *        with their variables, fluid models and numerics (CUpwFDSInc_Flow, CAvgGradInc_Flow, CSourceIncBodyForce,
- *        CSourceBoussinesq).
+ *        with their variables, fluid models and numerics (CUpwFDSInc_Flow, CCentJSTInc_Flow, CCentLaxInc_Flow, CAvgGradInc_Flow,
+ *        CSourceIncBodyForce, CSourceBoussinesq).
  * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
@@ -44,6 +44,7 @@
 
 #include "catch.hpp"
 #include "../UnitQuadTestCase.hpp"
+#include "../../SU2_CFD/include/numerics/flow/convection/centered.hpp"
 #include "../../SU2_CFD/include/numerics/flow/convection/fds.hpp"
 #include "../../SU2_CFD/include/numerics/flow/flow_diffusion.hpp"
 #include "../../SU2_CFD/include/numerics/flow/flow_sources.hpp"
@@ -119,6 +120,7 @@ struct Case {
   bool muscl = true;
   std::string limiter = "VENKATAKRISHNAN";
   double kappa = 0.0;
+  std::string conv = "FDS";                  // FDS, JST, LAX-FRIEDRICH, LD2
   std::string extra;
 
   std::string Config() const {
@@ -134,10 +136,12 @@ struct Case {
     c += "VISCOSITY_MODEL= " + viscosity + "\nMU_CONSTANT= 0.02\n";
     c += "CONDUCTIVITY_MODEL= " + conductivity + "\nTHERMAL_CONDUCTIVITY_CONSTANT= 25.0\n";
     c += "TURBULENT_CONDUCTIVITY_MODEL= " + turbConductivity + "\n";
-    c += "CONV_NUM_METHOD_FLOW= FDS\n";
+    c += "CONV_NUM_METHOD_FLOW= " + conv + "\n";
+    c += "JST_SENSOR_COEFF= (0.5, 0.02)\nLAX_SENSOR_COEFF= 0.2\nCENTRAL_INC_JACOBIAN_FIX_FACTOR= 1.7\n";
     c += std::string("MUSCL_FLOW= ") + (muscl ? "YES" : "NO") + "\nSLOPE_LIMITER_FLOW= " + limiter + "\n";
     c += "MUSCL_KAPPA_FLOW= " + std::to_string(kappa) + "\n";
-    c += "NUM_METHOD_GRAD= GREEN_GAUSS\nNUM_METHOD_GRAD_RECON= LEAST_SQUARES\n";
+    c += "NUM_METHOD_GRAD= GREEN_GAUSS\n";
+    if (conv == "FDS") c += "NUM_METHOD_GRAD_RECON= LEAST_SQUARES\n";
     c += "TIME_DISCRE_FLOW= " + time + "\n";
     c += "REF_ORIGIN_MOMENT_X=0.0\nREF_ORIGIN_MOMENT_Y=0.0\nREF_ORIGIN_MOMENT_Z=0.0\n";
     c += (solver == "INC_EULER") ? "MARKER_EULER= (y_minus)\n" : "MARKER_HEATFLUX= (y_minus, 0.0)\n";
@@ -513,8 +517,11 @@ struct CounterAccess : CFlowVariable {
 void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
   Problem p(c);
   const size_t nDim = p.nDim, nVar = p.nVar, nPoint = p.nPoint, nEdge = p.nEdge;
-  const size_t nGrad = nDim + 4, blk = nVar * nVar;
   CConfig& config = *p.config;
+  const bool centered = config.GetKind_ConvNumScheme_Flow() == SPACE_CENTERED;
+  const bool lax = centered && config.GetKind_Centered_Flow() == CENTERED::LAX;
+  const bool ld2 = centered && config.GetKind_Centered_Flow() == CENTERED::LD2;
+  const size_t nGrad = nDim + (centered ? 2 : 4), blk = nVar * nVar;
   std::mt19937 gen(seed);
   std::uniform_real_distribution<double> uni(0.0, 1.0), sgn(-1.0, 1.0);
   const bool implicit = config.GetKind_TimeIntScheme() == EULER_IMPLICIT;
@@ -551,6 +558,19 @@ void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
   /*--- Not allocated for first order inviscid flow. ---*/
   const bool gradients = viscous || config.GetMUSCL_Flow();
   if (gradients) fill(nodes->GetGradient_Primitive());
+  /*--- Spectral radius, sensor and undivided Laplacian of the centered schemes. ---*/
+  if (centered) {
+    for (size_t i = 0; i < nPoint; ++i) nodes->SetLambda(i, 1.0 + 20.0 * uni(gen));
+    if (!lax) {
+      auto& sensor = const_cast<su2activevector&>(nodes->GetSensor());
+      auto& laplacian = const_cast<su2activematrix&>(nodes->GetUndivided_Laplacian());
+      for (size_t i = 0; i < nPoint; ++i) {
+        /*--- Sensors large enough to switch off the fourth order dissipation at some points. ---*/
+        sensor(i) = 0.1 * uni(gen);
+        for (size_t v = 0; v < nVar; ++v) laplacian(i, v) = 3.0 * sgn(gen);
+      }
+    }
+  }
   if (config.GetMUSCL_Flow()) fill(nodes->GetGradient_Reconstruction());
   auto& limiter = nodes->GetLimiter_Primitive();
   const bool pointLimiter = config.GetMUSCL_Flow() && config.GetKind_SlopeLimit_Flow() != LIMITER::NONE &&
@@ -567,13 +587,20 @@ void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
 
   /*--- Host. ---*/
   CUpwFDSInc_Flow convective(nDim, nVar, &config);
+  CCentJSTInc_Flow jstNumerics(nDim, nVar, &config);
+  CCentLaxInc_Flow laxNumerics(nDim, nVar, &config);
   CAvgGradInc_Flow diffusive(nDim, nVar, true, &config);
   std::vector<CNumerics*> numerics(MAX_TERMS * omp_get_max_threads(), nullptr);
   numerics[CONV_TERM] = &convective;
+  if (centered) numerics[CONV_TERM] = lax ? static_cast<CNumerics*>(&laxNumerics) : &jstNumerics;
   numerics[VISC_TERM] = &diffusive;
   p.solver->LinSysRes.SetValZero();
   if (implicit) p.solver->Jacobian.SetValZero();  // not allocated for the explicit schemes
-  p.solver->Upwind_Residual(p.geometry, p.test.solver, numerics.data(), &config, MESH_0);
+  if (centered) {
+    p.solver->Centered_Residual(p.geometry, p.test.solver, numerics.data(), &config, MESH_0, 0);
+  } else {
+    p.solver->Upwind_Residual(p.geometry, p.test.solver, numerics.data(), &config, MESH_0);
+  }
   const auto hostRes = Copy(p.solver->LinSysRes, nPoint * nVar);
   std::vector<int8_t> hostCounter(nEdge);
   for (size_t e = 0; e < nEdge; ++e) hostCounter[e] = counter(e);
@@ -585,7 +612,15 @@ void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
   setup.variableDensity = config.GetVariable_Density_Model();
   setup.viscous = viscous;
   setup.correct = true;
-  setup.muscl = config.GetMUSCL_Flow();
+  setup.muscl = config.GetMUSCL_Flow() && !centered;
+  if (centered) {
+    setup.scheme = lax ? ef::IncFluxScheme::LAX : ef::IncFluxScheme::JST;
+    setup.ld2 = ld2;
+    setup.kappa0 = config.GetKappa_1st_Flow();
+    setup.kappa2 = config.GetKappa_2nd_Flow();
+    setup.kappa4 = config.GetKappa_4th_Flow();
+    setup.fixFactor = config.GetCent_Inc_Jac_Fix_Factor();
+  }
   setup.umusclKappa = config.GetMUSCL_Kappa_Flow();
   setup.limiterType = config.GetKind_SlopeLimit_Flow();
   const double ramp = config.GetMUSCLRampValue() * config.GetNewtonKrylovRelaxation();
@@ -597,6 +632,12 @@ void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
   if (setup.muscl) view.gradRecon = ef::makeMatrix3View(nodes->GetGradient_Reconstruction());
   if (gradients) view.gradPrim = ef::makeMatrix3View(nodes->GetGradient_Primitive());
   if (pointLimiter) view.limiter = ef::makeMatrixView(limiter);
+  if (centered) {
+    view.lambda = ef::makeVectorView(nodes->GetLambda());
+    view.sensor = ef::makeVectorView(nodes->GetSensor());
+    view.undivLaplacian = ef::makeMatrixView(nodes->GetUndivided_Laplacian());
+    view.nNeighbor = p.geometry->nodes->GetnNeighbor().data();
+  }
   std::vector<int8_t> devCounter = counter0;
   view.nonPhysCounter = devCounter.data();
 
@@ -630,7 +671,7 @@ void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
 
   /*--- The density flux of the edges is the convective one (of the states of the points in first order). ---*/
   double worstMass = 0.0;
-  if (!setup.muscl) {
+  if (!setup.muscl && !centered) {
     std::vector<double> expected(nEdge);
     for (size_t e = 0; e < nEdge; ++e) {
       convective.SetNormal(p.geometry->edges->GetNormal(e));
@@ -665,7 +706,7 @@ void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
     CHECK(worstOff <= tol);
   }
 
-  std::cout << std::scientific << std::setprecision(2) << "Inc edges " << c.nDim << "D " << c.solver << " "
+  std::cout << std::scientific << std::setprecision(2) << "Inc edges " << c.conv << " " << c.nDim << "D " << c.solver << " "
             << c.density << " energy " << c.energy << " muscl " << c.muscl << " " << c.limiter << " " << c.time
             << ": residual " << worstRes << ", diagonal " << worstDiag << ", off diagonal " << worstOff
             << ", mass flux " << worstMass << std::endl;
@@ -724,7 +765,128 @@ void RunAllEdges(unsigned nDim) {
   RunEdges(c, 11);
 }
 
+/*--- The centered schemes: without energy (inviscid), laminar, with variable density (not LD2) and turbulent. ---*/
+void RunCenteredEdges(unsigned nDim, const std::string& conv) {
+  Case c;
+  c.nDim = nDim;
+  c.conv = conv;
+  c.muscl = false;
+  const bool ld2 = conv == "LD2";
+
+  /*--- Inviscid, the CPU has no gradients for LD2 there. ---*/
+  if (!ld2) {
+    c.solver = "INC_EULER";
+    c.energy = false;
+    RunEdges(c, 51);
+    c.time = "EULER_EXPLICIT";
+    RunEdges(c, 52);
+  }
+
+  c = Case();
+  c.nDim = nDim;
+  c.conv = conv;
+  c.muscl = false;
+  RunEdges(c, 53);
+  c.energy = false;
+  RunEdges(c, 54, true);
+
+  if (ld2) return;
+  c.energy = true;
+  c.solver = "INC_RANS";
+  c.density = "VARIABLE";
+  c.fluid = "INC_IDEAL_GAS";
+  RunEdges(c, 55);
+  c.time = "RUNGE-KUTTA_EXPLICIT";
+  RunEdges(c, 56);
+}
+
+/*============================================================================================================
+ * Spectral radius, density sensor and undivided Laplacian of the centered schemes.
+ *============================================================================================================*/
+
+void RunCenteredData(const Case& c, unsigned seed) {
+  Problem p(c);
+  const size_t nDim = p.nDim, nVar = p.nVar, nPoint = p.nPoint, nPointDomain = p.nPointDomain;
+  const auto setup = BuildSetup(p);
+  std::mt19937 gen(seed);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  RandomSolution(p, setup, gen);
+  p.solver->Preprocessing(p.geometry, p.test.solver, p.config, MESH_0, NO_RK_ITER, RUNTIME_FLOW_SYS, true);
+
+  /*--- The spectral radius uses the beta of the last evaluation, give it one that the preprocessing will replace. ---*/
+  auto& prim = const_cast<su2activematrix&>(p.nodes->GetPrimitive());
+  for (size_t i = 0; i < nPoint; ++i) prim(i, nDim + 4) = 5.0 + 20.0 * uni(gen);
+  const auto primBefore = Copy(prim);
+
+  std::vector<uint8_t> physBoundary(nPoint);
+  for (size_t i = 0; i < nPoint; ++i) physBoundary[i] = p.geometry->nodes->GetPhysicalBoundary(i);
+  flow_gpu::CFlowStateDevice state(p.geometry->GetDevice(p.config), setup, physBoundary, {}, {}, {});
+
+  p.solver->Preprocessing(p.geometry, p.test.solver, p.config, MESH_0, NO_RK_ITER, RUNTIME_FLOW_SYS, false);
+
+  Dev<double> dSol(Copy(p.nodes->GetSolution())), dPrim(primBefore);
+  state.ComputeSpectralRadius(dPrim.ptr);
+  auto download = [&](const double* ptr, size_t n) {
+    std::vector<double> host(n);
+    REQUIRE(cudaMemcpy(host.data(), ptr, n * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
+    return host;
+  };
+  std::vector<double> lambda(nPointDomain), sensor(nPointDomain), laplacian(nPointDomain * nVar);
+  for (size_t i = 0; i < nPointDomain; ++i) lambda[i] = p.nodes->GetLambda()(i);
+  const double worstLambda = MaxRelDiff(download(state.Lambda(), nPointDomain), lambda);
+  CHECK(worstLambda <= kTolerance);
+
+  double worstSensor = 0.0, worstLaplacian = 0.0;
+  if (p.config->GetKind_Centered_Flow() != CENTERED::LAX) {
+    /*--- The primitives of the second evaluation (same density). ---*/
+    Dev<double> dNew(Copy(p.nodes->GetPrimitive()));
+    state.ComputeSensorAndLaplacian(dSol.ptr, dNew.ptr);
+    for (size_t i = 0; i < nPointDomain; ++i) {
+      sensor[i] = p.nodes->GetSensor()(i);
+      for (size_t v = 0; v < nVar; ++v) laplacian[i * nVar + v] = p.nodes->GetUndivided_Laplacian()(i, v);
+    }
+    const auto devSensor = download(state.Sensor(), nPointDomain);
+    if (setup.inc.variableDensity) {
+      worstSensor = MaxRelDiff(devSensor, sensor);
+      CHECK(*std::max_element(sensor.begin(), sensor.end()) > 0.0);
+    } else {
+      /*--- Constant density: no second order dissipation. ---*/
+      CHECK(devSensor == std::vector<double>(nPointDomain, 0.0));
+      CHECK(sensor == devSensor);
+    }
+    worstLaplacian = MaxRelDiff(download(state.Laplacian(), nPointDomain * nVar), laplacian);
+    CHECK(worstSensor <= kTolerance);
+    CHECK(worstLaplacian <= kTolerance);
+  }
+
+  std::cout << std::scientific << std::setprecision(2) << "Inc centered data " << c.conv << " " << c.nDim << "D "
+            << c.density << ": spectral radius " << worstLambda << ", sensor " << worstSensor << ", Laplacian "
+            << worstLaplacian << std::endl;
+}
+
 }  // namespace
+
+TEST_CASE("Incompressible JST, Lax-Friedrich and LD2 fluxes on the GPU match the CPU", "[CUDA]") {
+  for (const unsigned nDim : {2u, 3u}) {
+    for (const auto* conv : {"JST", "LAX-FRIEDRICH", "LD2"}) RunCenteredEdges(nDim, conv);
+  }
+}
+
+TEST_CASE("Data of the incompressible centered schemes on the GPU matches the CPU", "[CUDA]") {
+  for (const unsigned nDim : {2u, 3u}) {
+    Case c;
+    c.nDim = nDim;
+    c.muscl = false;
+    c.conv = "JST";
+    RunCenteredData(c, 61);
+    c.conv = "LAX-FRIEDRICH";
+    RunCenteredData(c, 62);
+    c.conv = "JST";
+    c.density = "VARIABLE";
+    c.fluid = "INC_IDEAL_GAS";
+    RunCenteredData(c, 63);
+  }
+}
 
 TEST_CASE("Incompressible edge fluxes on the GPU match the CPU (3D)", "[CUDA]") { RunAllEdges(3); }
 
