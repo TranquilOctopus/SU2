@@ -2769,6 +2769,11 @@ void CFVMFlowSolverBase<V, R>::SyncHostFlowState(const CConfig* config) {
     }
     flowState->DownloadDeltaTime(nodes->GetDelta_TimeData(), nPointDomain);
     flowState->DownloadLocalCFL(nodes->GetLocalCFLData());
+    /*--- The residual of the output is the one of the last iteration, which stays on the device (the host has the rows
+     *    of the boundary points only). ---*/
+    if (!edgeResidualPending) {
+      ef_device::DeviceToHost(&LinSysRes[0], LinSysRes.GetDevicePointer(), nPointDomain * nVar * sizeof(double));
+    }
     if (config->GetBounded_Scalar() && edgeFluxDevice) edgeFluxDevice->DownloadMassFlux(EdgeMassFluxes.data());
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
