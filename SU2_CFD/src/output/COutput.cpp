@@ -1730,7 +1730,11 @@ void COutput::LoadDataIntoSorter(CConfig* config, CGeometry* geometry, CSolver**
    * not a solver array, so solver[TURB_SOL] is a read past it (and its state is read from the restart file). ---*/
   if (solver != nullptr && config->GetKind_SU2() != SU2_COMPONENT::SU2_SOL &&
       (config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES) || config->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE))) {
-    if (solver[FLOW_SOL] != nullptr) solver[FLOW_SOL]->SyncHostFlowState(config);
+    if (solver[FLOW_SOL] != nullptr) {
+      solver[FLOW_SOL]->SyncHostFlowState(config);
+      /*--- The residual fields. ---*/
+      solver[FLOW_SOL]->SyncHostResidual();
+    }
     if (solver[TURB_SOL] != nullptr) solver[TURB_SOL]->SyncHostFlowState(config);
   }
 

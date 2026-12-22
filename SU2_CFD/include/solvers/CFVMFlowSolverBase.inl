@@ -441,7 +441,7 @@ void CFVMFlowSolverBase<V, R>::ReportDeviceTransfers(const CConfig* config, unsi
       {"matrix D of the BC points", matrix.joinDiagonal, 0},
       {"matrix rows of the BCs", matrix.joinRows, matrix.downRows},
       {"residual, right hand side", system.upRhs, 0},
-      {"residual of the edges (MG)", 0, edgeResidualBytesDown},
+      {"residual (MG, output)", 0, edgeResidualBytesDown},
       {"solution (linear solver)", system.upSolution, system.downSolution},
       {"solution mirrors (MG, output)", mirrors.solution.BytesUploaded() + mirrors.solutionOld.BytesUploaded(),
        mirrors.solution.BytesDownloaded() + mirrors.solutionOld.BytesDownloaded() +
@@ -2647,6 +2647,7 @@ void CFVMFlowSolverBase<V, R>::PrepareImplicitOnDevice(CGeometry* geometry, CCon
                                                    MGLevel == MESH_0 ? nullptr : flowState->TruncError(),
                                                    d.primitives.DeviceRead());
     edgeAssembledOnDevice = false;
+    hostResidualStale = true;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
@@ -2676,7 +2677,20 @@ void CFVMFlowSolverBase<V, R>::DeviceUpdateSolution() {
 
 template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::SyncHostResidual() {
-  if (!flowState || !edgeResidualPending) return;
+  if (!flowState) return;
+
+  if (!edgeResidualPending) {
+    /*--- The residual of the last iteration stays on the device until somebody reads it on the host. ---*/
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      if (hostResidualStale) {
+        ef_device::DeviceToHost(&LinSysRes[0], LinSysRes.GetDevicePointer(), nPointDomain * nVar * sizeof(double));
+        edgeResidualBytesDown += nPointDomain * nVar * sizeof(double);
+        hostResidualStale = false;
+      }
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+    return;
+  }
 
   /*--- The residual of the edges of all the points (the host holds the rows of the boundary points with the
    *    contribution of the boundary conditions, and zero elsewhere). ---*/
@@ -2686,6 +2700,7 @@ void CFVMFlowSolverBase<V, R>::SyncHostResidual() {
                             edgeResidualHost.size() * sizeof(double));
     edgeResidualBytesDown += edgeResidualHost.size() * sizeof(double);
     edgeResidualPending = false;
+    hostResidualStale = false;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
@@ -2722,6 +2737,7 @@ void CFVMFlowSolverBase<V, R>::DeviceExplicitIteration(CGeometry* geometry, CCon
                                             MGLevel == MESH_0 ? nullptr : flowState->TruncError(),
                                             d.primitives.DeviceRead());
     edgeResidualPending = false;
+    hostResidualStale = true;
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
@@ -2769,11 +2785,6 @@ void CFVMFlowSolverBase<V, R>::SyncHostFlowState(const CConfig* config) {
     }
     flowState->DownloadDeltaTime(nodes->GetDelta_TimeData(), nPointDomain);
     flowState->DownloadLocalCFL(nodes->GetLocalCFLData());
-    /*--- The residual of the output is the one of the last iteration, which stays on the device (the host has the rows
-     *    of the boundary points only). ---*/
-    if (!edgeResidualPending) {
-      ef_device::DeviceToHost(&LinSysRes[0], LinSysRes.GetDevicePointer(), nPointDomain * nVar * sizeof(double));
-    }
     if (config->GetBounded_Scalar() && edgeFluxDevice) edgeFluxDevice->DownloadMassFlux(EdgeMassFluxes.data());
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS

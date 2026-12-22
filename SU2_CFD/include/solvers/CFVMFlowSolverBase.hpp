@@ -89,6 +89,10 @@ class CFVMFlowSolverBase : public CSolver {
    * SyncHostResidual completes the one of the host. */
   bool edgeResidualPending = false;
 
+  /*!< \brief CUDA_OFFLOAD= (FLUXES): the device residual of an iteration is newer than the host one, which holds the
+   * rows of the boundary points only until SyncHostResidual brings it (the volume output reads it). */
+  bool hostResidualStale = false;
+
   /*!< \brief CUDA_OFFLOAD= (FLUXES): one flag per point, the rows of the residual that the host boundary
    * conditions own (the rest of the host residual is zero until SyncHostResidual). */
   std::vector<uint8_t> hostResidualRow;

@@ -659,8 +659,10 @@ public:
   virtual void SyncHostGradient() {}
 
   /*!
-   * \brief Completes the residual on the host after an explicit evaluation (the multigrid restriction reads all of it),
-   *        see SyncHostFlowState. The solvers whose residual is complete on the host do nothing.
+   * \brief Brings the residual to the host, only for those who read all of it there: the volume output, and the
+   *        multigrid restriction on the host after an explicit evaluation. SyncHostFlowState does not include it for the
+   *        flow (it runs every iteration with a turbulence model on the host). The solvers whose residual is complete on
+   *        the host do nothing.
    */
   virtual void SyncHostResidual() {}
 
