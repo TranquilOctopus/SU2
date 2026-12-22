@@ -46,11 +46,10 @@
 #include "../../include/numerics_simd/flow/convection/upwind_flux.hpp"
 #include "../../include/numerics_simd/flow/convection/centered_flux.hpp"
 #include "../../include/numerics_simd/flow/diffusion/viscous_terms.hpp"
+#include "computeEdgeFluxesGPUImpl.cuh"
 
 namespace ef_device {
 namespace {
-
-constexpr int BLOCK_SIZE = 128;
 
 /*--- Without the UQ, which is host only. ---*/
 template <size_t nDim>
@@ -122,42 +121,6 @@ __global__ void EdgeAssemblyKernel(KernelArgs a, const uint32_t* __restrict__ co
     }
   }
 }
-
-/*--- Device buffer that only grows. ---*/
-class DeviceBuffer {
-  void* ptr_ = nullptr;
-  size_t bytes_ = 0;
-  size_t uploaded_ = 0;
-
- public:
-  /*--- Bytes copied to the buffer by Upload since it was created. ---*/
-  size_t Uploaded() const { return uploaded_; }
-
-  DeviceBuffer() = default;
-  ~DeviceBuffer() { cudaFree(ptr_); }
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-
-  void Reserve(size_t bytes) {
-    if (bytes <= bytes_) return;
-    cudaFree(ptr_);
-    ptr_ = nullptr;
-    bytes_ = 0;
-    gpuErrChk(cudaMalloc(&ptr_, bytes));
-    bytes_ = bytes;
-  }
-  template <class T>
-  T* Get() const {
-    return static_cast<T*>(ptr_);
-  }
-  template <class T>
-  T* Upload(const T* host, size_t n) {
-    Reserve(n * sizeof(T));
-    if (n > 0) gpuErrChk(cudaMemcpy(ptr_, host, n * sizeof(T), cudaMemcpyHostToDevice));
-    uploaded_ += n * sizeof(T);
-    return Get<T>();
-  }
-};
 
 /*--- The arrays that the kernel of a scheme reads (what the others do not read is not staged). ---*/
 struct FieldUse {
@@ -313,32 +276,6 @@ EdgeColoringData BuildEdgeColoring(size_t nPoint, size_t nEdge, const unsigned l
   }
   return data;
 }
-
-/*--- Slots of the staging buffers of the data that comes from the host. ---*/
-enum Slot {
-  SLOT_NORMAL, SLOT_COORD, SLOT_PRIMITIVES, SLOT_GRAD_RECON, SLOT_GRAD_PRIM, SLOT_LIMITER, SLOT_LAMBDA, SLOT_SENSOR, SLOT_LAPLACIAN, SLOT_ROE_DISSIP, SLOT_GRID_VEL,
-  SLOT_TAU_WALL, SLOT_N_NEIGHBOR, SLOT_OUTLIER, SLOT_NUM_SLOTS
-};
-
-struct CEdgeFluxDevice::Impl {
-  size_t nPoint = 0, nEdge = 0;
-  DeviceBuffer node0, node1, edgeToLower, colorEdges;
-  std::vector<size_t> colorBegin;
-  bool rebuilt = false;
-
-  std::array<DeviceBuffer, SLOT_NUM_SLOTS> staging;
-  DeviceBuffer counter, massFlux, countResult;
-  bool resident = false, counterReady = false, neighborsReady = false, outliersReady = false;
-  std::vector<cudaEvent_t> events;
-  size_t bytesDown = 0;
-
-  size_t BytesUp() const {
-    size_t total = node0.Uploaded() + node1.Uploaded() + edgeToLower.Uploaded() + colorEdges.Uploaded() +
-                   counter.Uploaded() + massFlux.Uploaded();
-    for (const auto& buffer : staging) total += buffer.Uploaded();
-    return total;
-  }
-};
 
 CEdgeFluxDevice::CEdgeFluxDevice(size_t nPoint, size_t nEdge, const unsigned long* node0, const unsigned long* node1,
                                  const uint32_t* edgeToLower, const std::vector<EdgeColor>& colors)
