@@ -1043,6 +1043,9 @@ flow_gpu::Setup CIncEulerSolver::BuildDeviceFlowSetup(const CConfig* config, CSo
   s.nDim = nDim;
   s.incompressible = true;
   s.viscous = config->GetViscous();
+  /*--- The eddy viscosity is an input of the primitives. The turbulent kinetic energy of SST is not one, neither the
+   *    incompressible primitives nor the fluxes of this solver have it. ---*/
+  s.turbulent = (config->GetKind_Turb_Model() != TURB_MODEL::NONE) && s.viscous;
   s.maxDeltaTime = SU2_TYPE::GetValue(config->GetMax_DeltaTime());
 
   auto& inc = s.inc;

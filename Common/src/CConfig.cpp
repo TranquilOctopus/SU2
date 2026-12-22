@@ -6046,9 +6046,9 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     const bool compressible = (Kind_Solver == MAIN_SOLVER::EULER || Kind_Solver == MAIN_SOLVER::NAVIER_STOKES ||
                                Kind_Solver == MAIN_SOLVER::RANS);
     const bool incompressible = (Kind_Solver == MAIN_SOLVER::INC_EULER ||
-                                 Kind_Solver == MAIN_SOLVER::INC_NAVIER_STOKES);
+                                 Kind_Solver == MAIN_SOLVER::INC_NAVIER_STOKES || Kind_Solver == MAIN_SOLVER::INC_RANS);
     const bool viscousFlow = (Kind_Solver == MAIN_SOLVER::NAVIER_STOKES || Kind_Solver == MAIN_SOLVER::RANS ||
-                              Kind_Solver == MAIN_SOLVER::INC_NAVIER_STOKES);
+                              Kind_Solver == MAIN_SOLVER::INC_NAVIER_STOKES || Kind_Solver == MAIN_SOLVER::INC_RANS);
 
     /*--- The kernel reads the primitives, the gradients and the limiters from the device. ---*/
     if (!GetCUDA_Offload(CUDA_OFFLOAD::GRADIENTS)) {
@@ -6058,11 +6058,9 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       reason = "it requires CUDA_OFFLOAD= (GRADIENTS, LIMITERS, FLUXES) when the scheme uses a slope limiter "
                "(MUSCL_FLOW= YES and SLOPE_LIMITER_FLOW other than NONE), because the kernel reads the limiter from "
                "the GPU.";
-    } else if (Kind_Solver == MAIN_SOLVER::INC_RANS) {
-      reason = "the incompressible RANS solver is not supported yet (SOLVER= INC_EULER and INC_NAVIER_STOKES are).";
     } else if (!compressible && !incompressible) {
-      reason = "only the compressible Euler, Navier-Stokes and RANS and the incompressible Euler and Navier-Stokes "
-               "solvers are supported (SOLVER).";
+      reason = "only the compressible and the incompressible Euler, Navier-Stokes and RANS solvers are supported "
+               "(SOLVER).";
     } else if (incompressible && Kind_Incomp_System != INCOMP_SYSTEM::DENSITY_BASED) {
       reason = "the pressure-based incompressible solver is not supported (KIND_INCOMP_SYSTEM= DENSITY_BASED is).";
     } else if (Kind_TimeIntScheme_Flow != EULER_IMPLICIT && Kind_TimeIntScheme_Flow != EULER_EXPLICIT &&
@@ -6105,6 +6103,10 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       reason = "streamwise periodic flow is not supported.";
     } else if (incompressible && Multizone_Problem) {
       reason = "multizone problems are not supported for the incompressible solvers.";
+    } else if (incompressible && Kind_Turb_Model == TURB_MODEL::SA && GetSAParsedOptions().qcr2000) {
+      reason = "SA_OPTIONS= QCR2000 is not supported for the incompressible solver (its edge kernel does not have it).";
+    } else if (incompressible && Kind_Turb_Model == TURB_MODEL::SST && GetSSTParsedOptions().uq) {
+      reason = "the uncertainty quantification of SST (SST_OPTIONS= UQ) is not supported for the incompressible solver.";
     } else if (incompressible && SBSParam.StochasticBackscatter) {
       reason = "STOCHASTIC_BACKSCATTER= YES is not supported.";
     } else if (compressible && (Axisymmetric || Rotating_Frame || Body_Force || GravityForce || VorticityConfinement ||

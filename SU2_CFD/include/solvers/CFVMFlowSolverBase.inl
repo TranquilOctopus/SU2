@@ -2161,18 +2161,18 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
 
   const su2double umusclRamp = config->GetMUSCLRampValue() * config->GetNewtonKrylovRelaxation();
 
+  double* massFlux = (config->GetBounded_Scalar() && (counters == nullptr || massFluxToHost || resident))
+                         ? EdgeMassFluxes.data()
+                         : nullptr;
+
   if constexpr (incompressible) {
     /*--- Without the mirrors the arrays that the scheme does not read are not uploaded either. ---*/
     if (!useGradRecon) hostView.gradRecon = {};
     if (!useLimiter) hostView.limiter = {};
     if (!useGradPrim) hostView.gradPrim = {};
     return edgeFluxDevice->ComputeInc(incSetup, implicit, SU2_TYPE::GetValue(umusclRamp), deviceView, hostView,
-                                      targets, clear, nullptr, timing);
+                                      targets, clear, massFlux, timing);
   }
-
-  double* massFlux = (config->GetBounded_Scalar() && (counters == nullptr || massFluxToHost || resident))
-                         ? EdgeMassFluxes.data()
-                         : nullptr;
 
   return edgeFluxDevice->Compute(setup, implicit, umusclRamp, deviceView, hostView, targets, clear, massFlux, timing);
 }
