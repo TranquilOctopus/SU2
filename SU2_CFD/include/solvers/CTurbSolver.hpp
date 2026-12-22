@@ -53,8 +53,11 @@ public:
    * \param[in] geometry - Geometrical definition of the problem.
    * \param[in] config - Definition of the particular problem.
    * \param[in] flow_solver - Flow solver the boundary ghost states mirror.
+   * \param[in] conservative - Whether the model solves for conservative variables.
+   * \param[in] device_edge_loop - See CScalarSolver.
    */
-  CTurbSolver(CGeometry* geometry, CConfig *config, const CSolver* flow_solver, bool conservative);
+  CTurbSolver(CGeometry* geometry, CConfig *config, const CSolver* flow_solver, bool conservative,
+              bool device_edge_loop = false);
 
 
   /*!

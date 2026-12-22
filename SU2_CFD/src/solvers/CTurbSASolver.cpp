@@ -38,7 +38,9 @@
 
 CTurbSASolver::CTurbSASolver(CGeometry *geometry, CConfig *config, const CSolver* flow_solver, unsigned short iMesh,
                              CFluidModel* FluidModel)
-             : CTurbSolver(geometry, config, flow_solver, false) {
+             : CTurbSolver(geometry, config, flow_solver, false,
+                           /*--- Same condition as DecideDeviceRun. ---*/
+                           config->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE) && (iMesh == MESH_0)) {
   SU2_ZONE_SCOPED
   unsigned long iPoint;
   su2double Density_Inf, Viscosity_Inf, Factor_nu_Inf, Factor_nu_Engine, Factor_nu_ActDisk;

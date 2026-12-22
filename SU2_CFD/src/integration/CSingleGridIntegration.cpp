@@ -42,6 +42,12 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
 
   const unsigned short Solver_Position = config[iZone]->GetContainerPosition(RunTime_EqSystem);
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- Device arrays of the coarse flow states that the restriction of the eddy viscosity writes to. One thread fills
+   *    them, all of them have to see them (the threads must agree on where the restriction happens). ---*/
+  std::vector<double*> coarseMuT, coarseKe;
+#endif
+
   /*--- Start an OpenMP parallel region covering the entire iteration. ---*/
 
   SU2_OMP_PARALLEL_(if(solver_container[iZone][iInst][MESH_0][Solver_Position]->GetHasHybridParallel()))
@@ -144,14 +150,15 @@ void CSingleGridIntegration::SingleGrid_Iteration(CGeometry ****geometry, CSolve
       for (unsigned short iMesh = 1; iMesh <= nMG; iMesh++) {
         coarseOnDevice = coarseOnDevice && solver_container[iZone][iInst][iMesh][FLOW_SOL]->MultigridOnDevice(config[iZone]);
       }
-      /*--- Every coarse flow state has to exist (the multigrid cycle makes them). ---*/
-      std::vector<double*> coarseMuT(nMG + 1, nullptr), coarseKe(nMG + 1, nullptr);
       /*--- SST: the flow states of the coarse levels also read the turbulent kinetic energy (the first variable of the
        *    restricted solution). ---*/
       size_t fineKeStride = 1;
       const double* fineKe = solvers_fine[Solver_Position]->GetKineticEnergyDevice(fineKeStride);
+      /*--- Every coarse flow state has to exist (the multigrid cycle makes them). ---*/
       if (coarseOnDevice) {
         BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+          coarseMuT.assign(nMG + 1, nullptr);
+          coarseKe.assign(nMG + 1, nullptr);
           for (unsigned short iMesh = 1; iMesh <= nMG; iMesh++) {
             coarseMuT[iMesh] = solver_container[iZone][iInst][iMesh][FLOW_SOL]->MultigridEddyViscosityDevice();
             if (fineKe != nullptr) {

@@ -305,13 +305,24 @@ void CFVMFlowSolverBase<V, R>::HybridParallelInitialization(const CConfig& confi
   const auto& coloring = geometry.GetEdgeColoring(&parallelEff);
 #endif
 
+  /*--- The strategy is for the CPU edge loop. When that loop runs on the device the CPU one never does, the device
+   *    makes its own coloring if the one of the host is not usable. ---*/
+  bool deviceEdgeLoop = false;
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  deviceEdgeLoop = UseDeviceEdgeLoop(&config);
+#endif
+
   /*--- The decision to use the strategy is local to each rank. ---*/
-  ReducerStrategy = parallelEff < COLORING_EFF_THRESH;
+  ReducerStrategy = !deviceEdgeLoop && (parallelEff < COLORING_EFF_THRESH);
+
+  /*--- An inefficient coloring of a device edge loop is not kept: no CPU loop may use it without the reducer, and
+   *    another solver of this grid may replace it (SetNaturalEdgeColoring). ---*/
+  const bool hostColoringUnused = deviceEdgeLoop && (parallelEff < COLORING_EFF_THRESH);
 
   /*--- When using the reducer force a single color to reduce the color loop overhead. ---*/
   if (ReducerStrategy && (coloring.getOuterSize() > 1)) geometry.SetNaturalEdgeColoring();
 
-  if (!coloring.empty()) {
+  if (!coloring.empty() && !hostColoringUnused) {
     /*--- If the reducer strategy is used we are not constrained by group
      *    size as we have no other edge loops in the Euler/NS solvers. ---*/
     auto groupSize = static_cast<su2uint>(ReducerStrategy ? 1ul : geometry.GetEdgeColorGroupSize());
@@ -327,10 +338,15 @@ void CFVMFlowSolverBase<V, R>::HybridParallelInitialization(const CConfig& confi
     su2double minEff = 1.0;
     SU2_MPI::Reduce(&parallelEff, &minEff, 1, MPI_DOUBLE, MPI_MIN, MASTER_NODE, SU2_MPI::GetComm());
 
-    int tmp = ReducerStrategy, numRanksUsingReducer = 0;
+    const bool noHostColoring = ReducerStrategy || hostColoringUnused;
+    int tmp = noHostColoring, numRanksUsingReducer = 0;
     SU2_MPI::Reduce(&tmp, &numRanksUsingReducer, 1, MPI_INT, MPI_SUM, MASTER_NODE, SU2_MPI::GetComm());
 
-    if (minEff < COLORING_EFF_THRESH) {
+    if (minEff < COLORING_EFF_THRESH && deviceEdgeLoop) {
+      /*--- Only the master rank has the minimum over the ranks. ---*/
+      cout << "The edge loop of this grid runs on the GPU, which uses its own coloring: the low efficiency of the host "
+           << "coloring (min value " << minEff << ") does not matter." << endl;
+    } else if (minEff < COLORING_EFF_THRESH) {
       cout << "WARNING: On " << numRanksUsingReducer << " MPI ranks the coloring efficiency was less than "
            << COLORING_EFF_THRESH << " (min value was " << minEff << ").\n"
            << "         Those ranks will now use a fallback strategy, better performance may be possible\n"
@@ -345,15 +361,15 @@ void CFVMFlowSolverBase<V, R>::HybridParallelInitialization(const CConfig& confi
       }
     }
 
-    const su2double coloredParallelEff = ReducerStrategy ? 1.0 : parallelEff;
+    const su2double coloredParallelEff = noHostColoring ? 1.0 : parallelEff;
     su2double minColoredParallelEff = 1.0;
     SU2_MPI::Reduce(&coloredParallelEff, &minColoredParallelEff, 1, MPI_DOUBLE, MPI_MIN, MASTER_NODE, SU2_MPI::GetComm());
 
-    const unsigned long coloredNumColors = ReducerStrategy ? 0 : coloring.getOuterSize();
+    const unsigned long coloredNumColors = noHostColoring ? 0 : coloring.getOuterSize();
     unsigned long maxColoredNumColors = 0;
     SU2_MPI::Reduce(&coloredNumColors, &maxColoredNumColors, 1, MPI_UNSIGNED_LONG, MPI_MAX, MASTER_NODE, SU2_MPI::GetComm());
 
-    const unsigned long coloredEdgeColorGroupSize = ReducerStrategy ? 1 << 30 : geometry.GetEdgeColorGroupSize();
+    const unsigned long coloredEdgeColorGroupSize = noHostColoring ? 1 << 30 : geometry.GetEdgeColorGroupSize();
     unsigned long minColoredEdgeColorGroupSize = 1 << 30;
     SU2_MPI::Reduce(&coloredEdgeColorGroupSize, &minColoredEdgeColorGroupSize, 1, MPI_UNSIGNED_LONG, MPI_MIN, MASTER_NODE, SU2_MPI::GetComm());
 
@@ -1904,7 +1920,12 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
   SU2_ZONE_SCOPED
 
   if (!edgeNumerics) {
-    if (!ReducerStrategy && (omp_get_max_threads() > 1) &&
+    /*--- The restriction on the group size is for the SIMD loop of the CPU. ---*/
+    bool hostEdgeLoop = true;
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+    hostEdgeLoop = !UseDeviceEdgeLoop(config);
+#endif
+    if (hostEdgeLoop && !ReducerStrategy && (omp_get_max_threads() > 1) &&
         (config->GetEdgeColoringGroupSize() % Double::Size != 0)) {
       SU2_MPI::Error("When using vectorization, the EDGE_COLORING_GROUP_SIZE must be divisible "
                      "by the SIMD length (2, 4, or 8).", CURRENT_FUNCTION);
@@ -2024,8 +2045,8 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     targets.nnzUpper = blocks.nnzU;
   }
 
-  /*--- Maps and colours, once. The colouring of the CPU loop is used if it is one (it is not with the reducer
-   *    strategy, a rebuilt one is used then). ---*/
+  /*--- Maps and colours, once. The colouring of the CPU loop is used if it is one (it is not with groups of edges, nor
+   *    if the host one was not kept, a rebuilt one is used then). ---*/
   if (!edgeFluxDevice) {
     std::vector<ef_device::EdgeColor> colors;
 #ifdef HAVE_OMP
@@ -2426,12 +2447,13 @@ template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometry, CConfig* config) {
   SU2_ZONE_SCOPED
 
-  /*--- The reducer strategy sets (not adds to) the residual and the diagonal, and has no edge matrix to join. ---*/
+  /*--- The reducer strategy sets (not adds to) the residual and the diagonal, and has no edge matrix to join.
+   *    HybridParallelInitialization does not select it for a device edge loop. ---*/
   if (ReducerStrategy) {
     /*--- One thread reports the error, concurrent calls to MPI_Abort can segfault. ---*/
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES) is not available when the edge coloring is not efficient enough and the "
-                     "reducer strategy is used (hybrid parallel runs, see EDGE_COLORING_GROUP_SIZE).", CURRENT_FUNCTION);
+      SU2_MPI::Error("Internal error: the reducer strategy was selected for an edge loop that runs on the device.",
+                     CURRENT_FUNCTION);
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
   }

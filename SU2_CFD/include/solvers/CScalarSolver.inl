@@ -32,7 +32,7 @@
 template <class VariableType>
 CScalarSolver<VariableType>::CScalarSolver(CGeometry* geometry, CConfig* config, const CSolver* flow_solver,
                                            bool conservative, bool bounded_scalar,
-                                           LINEAR_SOLVER_MODE linear_solver_mode)
+                                           LINEAR_SOLVER_MODE linear_solver_mode, bool device_edge_loop)
     : CSolver(linear_solver_mode), Conservative(conservative), BoundedScalar(bounded_scalar),
       prim_idx(config->GetKind_Regime() == ENUM_REGIME::INCOMPRESSIBLE,
                config->GetNEMOProblem(), geometry->GetnDim(), config->GetnSpecies()) {
@@ -61,11 +61,12 @@ CScalarSolver<VariableType>::CScalarSolver(CGeometry* geometry, CConfig* config,
   const auto& coloring = geometry->GetEdgeColoring(&parallelEff);
 #endif
 
-  ReducerStrategy = parallelEff < COLORING_EFF_THRESH;
+  ReducerStrategy = !device_edge_loop && (parallelEff < COLORING_EFF_THRESH);
 
   if (ReducerStrategy && (coloring.getOuterSize() > 1)) geometry->SetNaturalEdgeColoring();
 
-  if (!coloring.empty()) {
+  /*--- As in CFVMFlowSolverBase, an inefficient coloring of a device edge loop is not kept. ---*/
+  if (!coloring.empty() && !(device_edge_loop && (parallelEff < COLORING_EFF_THRESH))) {
     auto groupSize = static_cast<su2uint>(ReducerStrategy ? 1ul : geometry->GetEdgeColorGroupSize());
     auto nColor = coloring.getOuterSize();
     EdgeColoring.reserve(nColor);

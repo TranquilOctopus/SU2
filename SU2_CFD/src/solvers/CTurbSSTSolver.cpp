@@ -37,7 +37,9 @@
 
 CTurbSSTSolver::CTurbSSTSolver(CGeometry *geometry, CConfig *config, const CSolver* flow_solver,
                                unsigned short iMesh)
-    : CTurbSolver(geometry, config, flow_solver, true) {
+    : CTurbSolver(geometry, config, flow_solver, true,
+                  /*--- Same condition as DecideDeviceRun. ---*/
+                  config->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE) && (iMesh == MESH_0)) {
   SU2_ZONE_SCOPED
   unsigned long iPoint;
   ifstream restart_file;

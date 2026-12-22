@@ -430,9 +430,12 @@ class CScalarSolver : public CSolver {
    * \param[in] config - Definition of the particular problem.
    * \param[in] flow_solver - Flow solver the boundary ghost states mirror, null for a solver that
    *            has no flow to read (the heat equation on a solid zone).
+   * \param[in] device_edge_loop - The edge loop of this solver never runs on the CPU (it runs on the device), so the
+   *            reducer strategy is not needed.
    */
   CScalarSolver(CGeometry* geometry, CConfig* config, const CSolver* flow_solver, bool conservative,
-                bool bounded_scalar, LINEAR_SOLVER_MODE linear_solver_mode = LINEAR_SOLVER_MODE::STANDARD);
+                bool bounded_scalar, LINEAR_SOLVER_MODE linear_solver_mode = LINEAR_SOLVER_MODE::STANDARD,
+                bool device_edge_loop = false);
 
   /*!
    * \brief Impose the Far Field boundary condition.
