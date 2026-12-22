@@ -6087,6 +6087,9 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                              Kind_Centered_Flow == CENTERED::LD2)))) {
       reason = "only the FDS, JST, LAX-FRIEDRICH and LD2 convective schemes (CONV_NUM_METHOD_FLOW) have a GPU kernel "
                "for the incompressible solvers.";
+    } else if (Kind_Solver == MAIN_SOLVER::INC_EULER && centered && Kind_Centered_Flow == CENTERED::LD2) {
+      reason = "the LD2 scheme needs the gradients of the primitives, which the inviscid incompressible solver does not "
+               "allocate (the CPU cannot run it either), use JST or SOLVER= INC_NAVIER_STOKES.";
     } else if (compressible && !((upwind && (Kind_Upwind_Flow == UPWIND::ROE || Kind_Upwind_Flow == UPWIND::MSW)) ||
                  (centered && (Kind_Centered_Flow == CENTERED::JST || Kind_Centered_Flow == CENTERED::JST_KE ||
                                Kind_Centered_Flow == CENTERED::JST_MAT || Kind_Centered_Flow == CENTERED::LAX)))) {

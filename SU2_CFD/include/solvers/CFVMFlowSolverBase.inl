@@ -2042,8 +2042,7 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
       const auto kind = config->GetKind_Centered_Flow();
       const bool jst = (MGLevel == MESH_0) && (kind == CENTERED::JST || kind == CENTERED::LD2);
       incSetup.scheme = jst ? ef::IncFluxScheme::JST : ef::IncFluxScheme::LAX;
-      /*--- The inviscid solver does not compute the gradients for LD2 (they are zero on the CPU). ---*/
-      incSetup.ld2 = jst && (kind == CENTERED::LD2) && incSetup.viscous;
+      incSetup.ld2 = jst && (kind == CENTERED::LD2);
       incSetup.kappa0 = config->GetKappa_1st_Flow();
       incSetup.kappa2 = config->GetKappa_2nd_Flow();
       incSetup.kappa4 = config->GetKappa_4th_Flow();
