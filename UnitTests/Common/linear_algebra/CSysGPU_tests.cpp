@@ -314,6 +314,51 @@ TEST_CASE("CSysVector dot, norm and multiDot on the device match the CPU", "[Lin
   }
 }
 
+TEST_CASE("CSysVector multiDot on the device splits requests larger than one launch", "[LinearAlgebra][CUDA]") {
+  /*--- Offset into V and {n, m}: one column, too many vectors on the long side (both orientations, as
+   * multiDot swaps the operands to keep the long side first), too many entries, too many on both sides. ---*/
+  struct Shape {
+    size_t i0, n, m;
+  };
+  const Shape shapes[] = {{0, 600, 1}, {0, 300, 3}, {2, 3, 300}, {1, 40, 40}, {0, 70, 70}, {3, 129, 65}};
+  const unsigned long size = 1000;
+
+  for (const auto& shape : shapes) {
+    INFO("i0 " << shape.i0 << ", n " << shape.n << ", m " << shape.m);
+
+    std::vector<TestVec> V, W;
+    std::vector<std::vector<double>> hV, hW;
+    for (size_t i = 0; i < shape.i0 + shape.n; ++i) {
+      hV.push_back(RandomHost(size, 1000 + i));
+      V.push_back(MakeVec(hV.back()));
+    }
+    for (size_t j = 0; j < shape.m; ++j) {
+      hW.push_back(RandomHost(size, 5000 + j));
+      W.push_back(MakeVec(hW.back()));
+    }
+
+    const su2matrix<TestScalar> cpuM = TestVec::multiDot(V, shape.i0, shape.n, W, shape.m);
+
+    for (const auto& v : V) v.HtDTransfer();
+    for (const auto& w : W) w.HtDTransfer();
+    su2matrix<TestScalar> gpuM;
+    {
+      DeviceExpressions on(true);
+      gpuM = TestVec::multiDot(V, shape.i0, shape.n, W, shape.m);
+    }
+
+    REQUIRE(gpuM.rows() == shape.n);
+    REQUIRE(gpuM.cols() == shape.m);
+    for (size_t i = 0; i < shape.n; ++i) {
+      for (size_t j = 0; j < shape.m; ++j) {
+        double scale = 0.0;
+        for (unsigned long k = 0; k < size; ++k) scale += std::fabs(hV[shape.i0 + i][k] * hW[j][k]);
+        CHECK(std::fabs(SU2_TYPE::GetValue(gpuM(i, j)) - SU2_TYPE::GetValue(cpuM(i, j))) <= kRelTol * scale);
+      }
+    }
+  }
+}
+
 TEST_CASE("CSysVector dot, norm and multiDot on the device are bitwise reproducible", "[LinearAlgebra][CUDA]") {
   /*--- Large enough for the full grid of the reductions (1024 blocks) with several elements per thread, and not a
    * multiple of the block size. The same reduction repeated many times has to give the same bits every time,
