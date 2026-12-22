@@ -1,8 +1,8 @@
 /*!
  * \file flow_state_gpu.cpp
  * \brief Tests of the device kernels of the flow state of the compressible solvers (CFlowStateDevice): primitive
- *        variables, local time step, right hand side with its norms, and the update of the solution, against the
- *        host code of the solver.
+ *        variables, local time step, right hand side with its norms, the update of the solution, and the CFL
+ *        adaption, against the host code of the solver.
  * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
@@ -404,6 +404,125 @@ void RunDissipationData(unsigned nDim, const char* scheme, bool lambda, bool sen
   CHECK(worstLaplacian <= kTolerance);
 }
 
+/*--- The CFL adaption of the device against the rule of the CPU loop (CFLAdaptRule, the same function), which only
+ *    multiplies and compares, so the CFL numbers are bit exact. Random CFL numbers around and between the limits,
+ *    under-relaxation factors on and around the thresholds, with and without a turbulence model, twice in a row (the
+ *    device holds the CFL numbers) and again after a write of the host. ---*/
+void RunCFLAdaption(unsigned seed) {
+  UnitQuadTestCase testCase;
+  testCase.config_options = MakeConfig(3, "SUTHERLAND");
+  testCase.InitConfig();
+  testCase.InitGeometry();
+  testCase.InitSolver();
+  auto& geometry = *testCase.geometry;
+  auto& config = *testCase.config;
+  auto* solver = static_cast<CNSSolver*>(testCase.solver[FLOW_SOL]);
+
+  const size_t nPoint = geometry.GetnPoint(), nPointDomain = geometry.GetnPointDomain();
+  const auto setup = solver->BuildDeviceFlowSetup(&config, testCase.solver);
+  std::vector<uint8_t> physBoundary(nPoint, 0);
+  flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
+
+  std::mt19937 gen(seed);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  const double cflMin = 1.3, cflMax = 97.0, factorDown = 0.7, factorUp = 1.17, turbReduction = 0.3;
+  auto randomCFL = [&]() {
+    const double r = uni(gen);
+    if (r < 0.1) return cflMin;
+    if (r < 0.2) return cflMax;
+    return cflMin * 0.5 * std::pow(4.0 * cflMax / cflMin, uni(gen));
+  };
+  auto randomRelaxation = [&]() {
+    const double values[] = {0.0, 0.05, std::nextafter(0.1, 0.0), 0.1, 0.5, std::nextafter(1.0, 0.0), 1.0, 1.0, 1.0};
+    const double r = uni(gen);
+    return (r < 0.9) ? values[static_cast<int>(r * 10.0)] : uni(gen);
+  };
+
+  /*--- Before any update the device under-relaxation is 1, as the one of the host. ---*/
+  std::vector<double> relax0(nPoint);
+  REQUIRE(cudaMemcpy(relax0.data(), state.UnderRelaxation(), nPoint * sizeof(double), cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+  CHECK(relax0 == std::vector<double>(nPoint, 1.0));
+
+  size_t nDecrease = 0, nHold = 0, nIncrease = 0, nMin = 0, nMax = 0;
+
+  for (int iCase = 0; iCase < 32; ++iCase) {
+    const bool reduce = iCase & 1, canIncrease = iCase & 2, reset = iCase & 4, turbulent = iCase & 8;
+    const double mgFactor = (iCase & 16) ? 0.25 : 1.0;
+    const CFLAdaptRule<double> rule = {factorDown, factorUp, cflMin, cflMax, mgFactor, reduce, canIncrease, reset};
+
+    std::vector<double> cfl(nPoint), relaxFlow(nPoint), relaxTurb(nPoint);
+    for (size_t i = 0; i < nPoint; ++i) {
+      cfl[i] = randomCFL();
+      relaxFlow[i] = randomRelaxation();
+      relaxTurb[i] = randomRelaxation();
+    }
+    REQUIRE(cudaMemcpy(state.UnderRelaxation(), relaxFlow.data(), nPoint * sizeof(double), cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    const double* dRelaxTurb = turbulent ? state.UploadTurbulenceRelaxation(relaxTurb.data()) : nullptr;
+    Dev<double> dTurbCFL(std::vector<double>(nPoint, -1.0)), dTurbFlowCFL(std::vector<double>(nPoint, -1.0));
+
+    std::vector<double> expected = cfl;
+    auto adaptOnHost = [&](flow_gpu::CFLRange& range) {
+      range = flow_gpu::CFLRange();
+      for (size_t i = 0; i < nPointDomain; ++i) {
+        const double relax = turbulent ? std::min(relaxFlow[i], relaxTurb[i]) : relaxFlow[i];
+        const double before = expected[i];
+        expected[i] = rule(before, relax);
+        range.min = std::min(range.min, expected[i]);
+        range.max = std::max(range.max, expected[i]);
+        range.sum += expected[i];
+        if (reset) continue;
+        const bool down = relax < 0.1 || reduce, up = !down && relax >= 1.0 && canIncrease;
+        nDecrease += down;
+        nIncrease += up;
+        nHold += !down && !up;
+        const double factor = down ? factorDown : (up ? factorUp : 1.0);
+        nMin += (before * factor <= cflMin);
+        nMax += (before * factor >= cflMax);
+      }
+    };
+    auto compare = [&](const flow_gpu::CFLRange& range, const flow_gpu::CFLRange& expRange) {
+      std::vector<double> result(nPoint, -1.0);
+      state.DownloadLocalCFL(result.data());
+      for (size_t i = 0; i < nPoint; ++i) CHECK(result[i] == expected[i]);
+      CHECK(range.min == expRange.min);
+      CHECK(range.max == expRange.max);
+      CHECK(RelDiff(range.sum, expRange.sum) <= 1e-13);  // the sum is in another order
+    };
+
+    INFO("case " << iCase);
+    state.LocalCFLModifiedOnHost();
+    flow_gpu::CFLRange expRange;
+
+    /*--- Twice with the same host array: the second call starts from the device values. ---*/
+    state.AdaptLocalCFL(cfl.data(), rule, dRelaxTurb, turbReduction, dTurbCFL.ptr, dTurbFlowCFL.ptr);
+    adaptOnHost(expRange);
+    const auto range = state.AdaptLocalCFL(cfl.data(), rule, dRelaxTurb, turbReduction, dTurbCFL.ptr,
+                                           dTurbFlowCFL.ptr);
+    adaptOnHost(expRange);
+    compare(range, expRange);
+    const auto turbCFL = dTurbCFL.Down(), turbFlowCFL = dTurbFlowCFL.Down();
+    for (size_t i = 0; i < nPoint; ++i) {
+      CHECK(turbCFL[i] == (i < nPointDomain ? expected[i] * turbReduction : -1.0));
+      CHECK(turbFlowCFL[i] == (i < nPointDomain ? expected[i] : -1.0));
+    }
+
+    /*--- A write of the host after an adaption on the device, of the same values as before it. ---*/
+    state.AdaptLocalCFL(cfl.data(), rule, dRelaxTurb, turbReduction, nullptr, nullptr);
+    state.LocalCFLModifiedOnHost();
+    expected = cfl;
+    const auto again = state.AdaptLocalCFL(cfl.data(), rule, dRelaxTurb, turbReduction, nullptr, nullptr);
+    adaptOnHost(expRange);
+    compare(again, expRange);
+  }
+  CHECK(nDecrease > 0);
+  CHECK(nHold > 0);
+  CHECK(nIncrease > 0);
+  CHECK(nMin > 0);
+  CHECK(nMax > 0);
+}
+
 }  // namespace
 
 TEST_CASE("Flow state on the GPU matches the CPU (3D, constant viscosity)", "[CUDA]") {
@@ -434,5 +553,7 @@ TEST_CASE("Data of the JST family on the GPU matches the CPU", "[CUDA]") {
 TEST_CASE("Sensor of MSW on the GPU matches the CPU", "[CUDA]") {
   for (const unsigned nDim : {2u, 3u}) RunDissipationData(nDim, "MSW", false, true, false, 61 + nDim);
 }
+
+TEST_CASE("CFL adaption on the GPU matches the CPU rule", "[CUDA]") { RunCFLAdaption(71); }
 
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE
