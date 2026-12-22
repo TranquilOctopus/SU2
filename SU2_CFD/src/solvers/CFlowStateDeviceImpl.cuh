@@ -251,6 +251,9 @@ namespace inc {
 unsigned long ComputePrimitives(CFlowStateDevice::Impl& s, double* solution, const double* solutionOld,
                                 double* primitives, double* velocity2);
 void LaunchTimeStepRadius(CFlowStateDevice::Impl& s, const double* primitives);
+void LaunchSpectralRadius(CFlowStateDevice::Impl& s, const double* primitives);
+void LaunchSensor(CFlowStateDevice::Impl& s, const double* primitives);
+void LaunchLaplacian(CFlowStateDevice::Impl& s, const double* solution);
 void LaunchPrepareSystem(CFlowStateDevice::Impl& s, su2mixedfloat* diagonal, double* residual, double* increment,
                          double* truncError, const double* primitives);
 void LaunchExplicitUpdate(CFlowStateDevice::Impl& s, double* solution, const double* solutionOld,

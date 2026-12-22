@@ -845,7 +845,11 @@ void LaunchSpectralRadius(const CGeometryDevice& geometry, const GeomRef& g, siz
 
 void CFlowStateDevice::ComputeSpectralRadius(const double* primitives) {
   auto& s = *impl;
-  if (s.setup.incompressible) throw std::logic_error("CFlowStateDevice: no centered schemes for incompressible flow.");
+  if (s.setup.incompressible) {
+    inc::LaunchSpectralRadius(s, primitives);
+    s.Exchange(s.lambda.get(), 1, 1);
+    return;
+  }
   const GeomRef g = s.Geom();
   if (s.nDim == 2) {
     LaunchSpectralRadius<2>(s.geometry, g, s.nPointDomain, primitives, s.lambda.get());
@@ -857,7 +861,12 @@ void CFlowStateDevice::ComputeSpectralRadius(const double* primitives) {
 
 void CFlowStateDevice::ComputeSensor(const double* primitives, bool msw) {
   auto& s = *impl;
-  if (s.setup.incompressible) throw std::logic_error("CFlowStateDevice: no centered schemes for incompressible flow.");
+  if (s.setup.incompressible) {
+    if (msw) throw std::logic_error("CFlowStateDevice: no MSW scheme for incompressible flow.");
+    inc::LaunchSensor(s, primitives);
+    s.Exchange(s.sensor.get(), 1, 1);
+    return;
+  }
   const GeomRef g = s.Geom();
   if (s.nPointDomain > 0) {
     if (s.nDim == 2) {
@@ -884,7 +893,11 @@ void CFlowStateDevice::ComputeSensor(const double* primitives, bool msw) {
 
 void CFlowStateDevice::ComputeLaplacian(const double* solution, const double* primitives) {
   auto& s = *impl;
-  if (s.setup.incompressible) throw std::logic_error("CFlowStateDevice: no centered schemes for incompressible flow.");
+  if (s.setup.incompressible) {
+    inc::LaunchLaplacian(s, solution);
+    s.Exchange(s.laplacian.get(), s.nVar, s.nVar);
+    return;
+  }
   const GeomRef g = s.Geom();
   if (s.nPointDomain > 0) {
     if (s.nDim == 2) {

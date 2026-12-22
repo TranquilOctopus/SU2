@@ -184,11 +184,13 @@ class CEdgeFluxDevice {
                double* edgeMassFlux = nullptr, EdgeFluxTiming* timing = nullptr);
 
   /*!
-   * \brief The edges of the density-based incompressible solver (CIncEulerSolver::Upwind_Residual): FDS
-   *        (CUpwFDSInc_Flow) with MUSCL reconstruction and the point limiters or VAN_ALBADA_EDGE, the fall back to
-   *        first order of non-physical reconstructions (with the energy equation), and the viscous terms of
-   *        CAvgGradInc_Flow. The views hold nDim + 10 primitives and nDim + 4 rows of gradients and limiters. The
-   *        other arguments and the sign convention of the assembly are those of Compute, the density flux is the
+   * \brief The edges of the density-based incompressible solver (CIncEulerSolver::Upwind_Residual and
+   *        Centered_Residual): FDS (CUpwFDSInc_Flow) with MUSCL reconstruction and the point limiters or
+   *        VAN_ALBADA_EDGE and the fall back to first order of non-physical reconstructions (with the energy equation),
+   *        or JST, LD2 and Lax-Friedrich (CCentJSTInc_Flow, CCentLaxInc_Flow), and the viscous terms of
+   *        CAvgGradInc_Flow. The views hold nDim + 10 primitives and nDim + 4 rows of gradients and limiters (nDim + 2
+   *        rows of gradients with a centered scheme, which also reads lambda, sensor, undivLaplacian and nNeighbor).
+   *        The other arguments and the sign convention of the assembly are those of Compute, the density flux is the
    *        convective one. The object (colouring, maps, resident data, counters) is the same for both.
    * \return False, without doing anything, if the setup is not 2D or 3D.
    */

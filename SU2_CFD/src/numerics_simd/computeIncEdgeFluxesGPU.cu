@@ -1,8 +1,8 @@
 /*!
  * \file computeIncEdgeFluxesGPU.cu
  * \brief Device edge kernel of the density-based incompressible flow, see CEdgeFluxDevice::ComputeInc.
- * \details One thread per edge of a colour does what CIncEulerSolver::Upwind_Residual does for that edge, with the
- *          operations of CUpwFDSInc_Flow::ComputeResidual, CAvgGradInc_Flow::ComputeResidual (and the functions of
+ * \details One thread per edge of a colour does what CIncEulerSolver::Upwind_Residual or Centered_Residual do for
+ *          that edge, with the operations of CUpwFDSInc_Flow, CCentJSTInc_Flow or CCentLaxInc_Flow::ComputeResidual, CAvgGradInc_Flow::ComputeResidual (and the functions of
  *          CNumerics and CAvgGrad_Base that they call) in the order of the CPU, and the update of the residual and of
  *          the blocks of the matrix of CFVMFlowSolverBase (convective added to i and subtracted from j, viscous the
  *          opposite, one Jacobian update with the difference of the two).
@@ -230,6 +230,130 @@ __device__ void IncFdsFlux(const ef::IncEdgeSetup& setup, bool implicit, const d
   }
 }
 
+/*--- CCentJSTInc_Flow and CCentLaxInc_Flow::ComputeResidual. ---*/
+template <int nDim>
+__device__ void IncCentFlux(const IncKernelArgs& a, size_t iPoint, size_t jPoint, const double* vi, const double* vj,
+                            const double* normal, double (&flux)[nDim + 2], double (&jacI)[nDim + 2][nDim + 2],
+                            double (&jacJ)[nDim + 2][nDim + 2]) {
+  constexpr int nVar = nDim + 2;
+  const auto& setup = a.setup;
+  const auto& view = a.view;
+  const bool jst = (setup.scheme == ef::IncFluxScheme::JST);
+
+  double area2 = 0.0, projI = 0.0, projJ = 0.0;
+  for (int d = 0; d < nDim; ++d) {
+    projI += vi[d + 1] * normal[d];
+    projJ += vj[d + 1] * normal[d];
+    area2 += normal[d] * normal[d];
+  }
+  const double area = sqrt(area2);
+
+  /*--- The mean state, as the primitives that the flux and the Jacobian read. ---*/
+  double mean[nDim + 10] = {};
+  for (int d = 0; d < nDim; ++d) mean[d + 1] = 0.5 * (vi[d + 1] + vj[d + 1]);
+  mean[0] = 0.5 * (vi[0] + vj[0]);
+  mean[nDim + 2] = 0.5 * (vi[nDim + 2] + vj[nDim + 2]);
+  mean[nDim + 3] = 0.5 * (vi[nDim + 3] + vj[nDim + 3]);
+  mean[nDim + 4] = 0.5 * (vi[nDim + 4] + vj[nDim + 4]);
+  const double meanCp = 0.5 * (vi[nDim + 8] + vj[nDim + 8]);
+  const double meanTemperature = 0.5 * (vi[nDim + 1] + vj[nDim + 1]);
+
+  if (setup.ld2) {
+    constexpr double alphaLD2 = 0.36;
+    double dij[nDim], diffPresGrad[nDim];
+    for (int d = 0; d < nDim; ++d) dij[d] = view.coord(jPoint, d) - view.coord(iPoint, d);
+    for (int i = 0; i < nDim; ++i) {
+      diffPresGrad[i] = view.gradPrim(iPoint, 0, i) - view.gradPrim(jPoint, 0, i);
+      double dot = 0.0;
+      for (int j = 0; j < nDim; ++j) dot += (view.gradPrim(iPoint, i + 1, j) - view.gradPrim(jPoint, i + 1, j)) * dij[j];
+      mean[i + 1] += 0.5 * alphaLD2 * dot;
+    }
+    double dot = 0.0;
+    for (int d = 0; d < nDim; ++d) dot += diffPresGrad[d] * dij[d];
+    mean[0] += 0.5 * alphaLD2 * dot;
+  }
+
+  const double meanDensity = mean[nDim + 2], meanEnthalpy = mean[nDim + 3], meanBeta2 = mean[nDim + 4];
+  const double* meanVel = mean + 1;
+  const double meanDRhodh = setup.variableDensity ? -meanDensity / (meanTemperature * meanCp) : 0.0;
+
+  IncProjFlux<nDim>(mean, normal, flux);
+  if (a.implicit) {
+    IncProjJac<nDim>(mean, meanDRhodh, normal, jacI);
+    for (int i = 0; i < nVar; ++i)
+      for (int j = 0; j < nVar; ++j) jacJ[i][j] = jacI[i][j];
+  }
+
+  double diff[nVar];
+  for (int v = 0; v < nVar - 1; ++v) diff[v] = vi[v] - vj[v];
+  diff[nVar - 1] = vi[nDim + 3] - vj[nDim + 3];
+
+  /*--- CNumerics::GetPreconditioner. ---*/
+  double precon[nVar][nVar];
+  precon[0][0] = 1.0 / meanBeta2;
+  for (int i = 0; i < nDim; ++i) precon[i + 1][0] = meanVel[i] / meanBeta2;
+  precon[nVar - 1][0] = meanEnthalpy / meanBeta2;
+  for (int j = 0; j < nDim; ++j) {
+    precon[0][j + 1] = 0.0;
+    for (int i = 0; i < nDim; ++i) precon[i + 1][j + 1] = (i == j) ? meanDensity : 0.0;
+    precon[nVar - 1][j + 1] = 0.0;
+  }
+  precon[0][nVar - 1] = meanDRhodh;
+  for (int i = 0; i < nDim; ++i) precon[i + 1][nVar - 1] = meanVel[i] * meanDRhodh;
+  precon[nVar - 1][nVar - 1] = meanDRhodh * meanEnthalpy + meanDensity;
+
+  /*--- Local spectral radius of the preconditioned system and stretching factor. ---*/
+  const double localLambdaI = fabs(projI) + sqrt(vi[nDim + 4] * area * area);
+  const double localLambdaJ = fabs(projJ) + sqrt(vj[nDim + 4] * area * area);
+  const double meanLambda = 0.5 * (localLambdaI + localLambdaJ);
+  const double phiI = pow(view.lambda(iPoint) / (4.0 * meanLambda), 0.3);
+  const double phiJ = pow(view.lambda(jPoint) / (4.0 * meanLambda), 0.3);
+  const double stretching = 4.0 * phiI * phiJ / (phiI + phiJ);
+
+  const double ni = view.nNeighbor[iPoint], nj = view.nNeighbor[jPoint];
+  const double scale = 3.0 * (ni + nj) / (ni * nj);
+
+  if (jst) {
+    const double sc4 = scale * scale / 4.0;
+    const double eps2 = setup.kappa2 * 0.5 * (view.sensor(iPoint) + view.sensor(jPoint)) * scale;
+    const double eps4 = fmax(0.0, setup.kappa4 - eps2) * sc4;
+    double diffLapl[nVar];
+    for (int v = 0; v < nVar; ++v) diffLapl[v] = view.undivLaplacian(iPoint, v) - view.undivLaplacian(jPoint, v);
+    for (int i = 0; i < nVar; ++i) {
+      for (int j = 0; j < nVar; ++j) {
+        flux[i] += precon[i][j] * (eps2 * diff[j] - eps4 * diffLapl[j]) * stretching * meanLambda;
+        if (a.implicit) {
+          jacI[i][j] += setup.fixFactor * precon[i][j] * (eps2 + eps4 * (ni + 1)) * stretching * meanLambda;
+          jacJ[i][j] -= setup.fixFactor * precon[i][j] * (eps2 + eps4 * (nj + 1)) * stretching * meanLambda;
+        }
+      }
+    }
+  } else {
+    const double eps0 = setup.kappa0 * scale * double(nDim) / 3.0;
+    for (int i = 0; i < nVar; ++i) {
+      for (int j = 0; j < nVar; ++j) {
+        flux[i] += precon[i][j] * eps0 * diff[j] * stretching * meanLambda;
+        if (a.implicit) {
+          jacI[i][j] += setup.fixFactor * precon[i][j] * eps0 * stretching * meanLambda;
+          jacJ[i][j] -= setup.fixFactor * precon[i][j] * eps0 * stretching * meanLambda;
+        }
+      }
+    }
+  }
+
+  if (!setup.energy) {
+    flux[nVar - 1] = 0.0;
+    if (a.implicit) {
+      for (int i = 0; i < nVar; ++i) {
+        jacI[i][nVar - 1] = 0.0;
+        jacJ[i][nVar - 1] = 0.0;
+        jacI[nVar - 1][i] = 0.0;
+        jacJ[nVar - 1][i] = 0.0;
+      }
+    }
+  }
+}
+
 /*--- CAvgGradInc_Flow::ComputeResidual, the Jacobians are subtracted from those given (the Jacobian of the edge is the
  *    convective minus the viscous one, and the viscous one of j is minus that of i). ---*/
 template <int nDim>
@@ -321,7 +445,7 @@ __device__ void IncViscousFlux(const IncKernelArgs& a, size_t iEdge, size_t iPoi
  * One thread per edge of a colour. Two edges of a colour never share a point, so there are no races (the counter of
  * the non-physical reconstructions is per edge).
  */
-template <int nDim>
+template <int nDim, bool kCentered>
 __global__ void IncEdgeAssemblyKernel(IncKernelArgs a, const uint32_t* __restrict__ colorEdges, size_t nColorEdges) {
   constexpr int nVar = nDim + 2;
   constexpr int nPrim = nDim + 10;
@@ -386,7 +510,11 @@ __global__ void IncEdgeAssemblyKernel(IncKernelArgs a, const uint32_t* __restric
   }
 
   double conv[nVar], jacI[nVar][nVar], jacJ[nVar][nVar];
-  IncFdsFlux<nDim>(setup, a.implicit, vi, vj, normal, conv, jacI, jacJ);
+  if constexpr (kCentered) {
+    IncCentFlux<nDim>(a, iPoint, jPoint, vi, vj, normal, conv, jacI, jacJ);
+  } else {
+    IncFdsFlux<nDim>(setup, a.implicit, vi, vj, normal, conv, jacI, jacJ);
+  }
 
   double visc[nVar];
   if (setup.viscous) IncViscousFlux<nDim>(a, iEdge, iPoint, jPoint, normal, visc, jacI, jacJ);
@@ -419,7 +547,7 @@ __global__ void IncEdgeAssemblyKernel(IncKernelArgs a, const uint32_t* __restric
   }
 }
 
-template <int nDim>
+template <int nDim, bool kCentered>
 void LaunchIncColors(const IncKernelArgs& args, const uint32_t* colorEdges, const std::vector<size_t>& colorBegin,
                      std::vector<cudaEvent_t>* events) {
   const size_t nColor = colorBegin.size() - 1;
@@ -428,7 +556,7 @@ void LaunchIncColors(const IncKernelArgs& args, const uint32_t* colorEdges, cons
     const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
     if (n > 0) {
       const unsigned blocks = static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE);
-      IncEdgeAssemblyKernel<nDim><<<blocks, BLOCK_SIZE>>>(args, colorEdges + colorBegin[iColor], n);
+      IncEdgeAssemblyKernel<nDim, kCentered><<<blocks, BLOCK_SIZE>>>(args, colorEdges + colorBegin[iColor], n);
     }
     if (events) gpuErrChk(cudaEventRecord((*events)[iColor + 1]));
   }
@@ -482,6 +610,25 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
       s.counterReady = true;
     }
   }
+  if (setup.scheme != ef::IncFluxScheme::FDS) {
+    auto vector = [&](ef::VectorView<double>& dst, const ef::VectorView<double>& src, Slot slot) {
+      if (src.ptr != nullptr) dst = {s.staging[slot].Upload(src.ptr, nPoint)};
+    };
+    vector(v.lambda, h.lambda, SLOT_LAMBDA);
+    if (setup.scheme == ef::IncFluxScheme::JST) {
+      vector(v.sensor, h.sensor, SLOT_SENSOR);
+      matrix(v.undivLaplacian, h.undivLaplacian, SLOT_LAPLACIAN, nPoint);
+    }
+    if (h.nNeighbor != nullptr) {
+      if (s.resident && s.neighborsReady) {
+        v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Get<unsigned short>();
+      } else {
+        v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Upload(h.nNeighbor, nPoint);
+        s.neighborsReady = true;
+      }
+    }
+  }
+
   if (counter && v.nonPhysCounter == nullptr) {
     throw std::runtime_error("CEdgeFluxDevice::ComputeInc: the counters of the non-physical edges are missing.");
   }
@@ -518,10 +665,13 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
     events = &s.events;
   }
 
-  if (setup.nDim == 2) {
-    LaunchIncColors<2>(args, s.colorEdges.Get<uint32_t>(), s.colorBegin, events);
+  const uint32_t* colorEdges = s.colorEdges.Get<uint32_t>();
+  if (setup.scheme == ef::IncFluxScheme::FDS) {
+    if (setup.nDim == 2) LaunchIncColors<2, false>(args, colorEdges, s.colorBegin, events);
+    else LaunchIncColors<3, false>(args, colorEdges, s.colorBegin, events);
   } else {
-    LaunchIncColors<3>(args, s.colorEdges.Get<uint32_t>(), s.colorBegin, events);
+    if (setup.nDim == 2) LaunchIncColors<2, true>(args, colorEdges, s.colorBegin, events);
+    else LaunchIncColors<3, true>(args, colorEdges, s.colorBegin, events);
   }
 
   /*--- Results to the host. The copies wait for the kernels (same stream). ---*/

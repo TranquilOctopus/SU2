@@ -2036,7 +2036,20 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     incSetup.variableDensity = config->GetVariable_Density_Model();
     incSetup.viscous = config->GetViscous();
     incSetup.correct = (MGLevel == MESH_0);
-    incSetup.muscl = (MGLevel == MESH_0) && config->GetMUSCL_Flow();
+    const bool centered = (config->GetKind_ConvNumScheme_Flow() == SPACE_CENTERED);
+    if (centered) {
+      /*--- JST (and LD2) on the finest grid, Lax-Friedrich on the coarse ones, see CDriver. ---*/
+      const auto kind = config->GetKind_Centered_Flow();
+      const bool jst = (MGLevel == MESH_0) && (kind == CENTERED::JST || kind == CENTERED::LD2);
+      incSetup.scheme = jst ? ef::IncFluxScheme::JST : ef::IncFluxScheme::LAX;
+      /*--- The inviscid solver does not compute the gradients for LD2 (they are zero on the CPU). ---*/
+      incSetup.ld2 = jst && (kind == CENTERED::LD2) && incSetup.viscous;
+      incSetup.kappa0 = config->GetKappa_1st_Flow();
+      incSetup.kappa2 = config->GetKappa_2nd_Flow();
+      incSetup.kappa4 = config->GetKappa_4th_Flow();
+      incSetup.fixFactor = config->GetCent_Inc_Jac_Fix_Factor();
+    }
+    incSetup.muscl = (MGLevel == MESH_0) && config->GetMUSCL_Flow() && !centered;
     incSetup.umusclKappa = config->GetMUSCL_Kappa_Flow();
     incSetup.limiterType = config->GetKind_SlopeLimit_Flow();
 
@@ -2044,6 +2057,12 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     hostView.gradRecon = ef::makeMatrix3View(nodes->GetGradient_Reconstruction());
     hostView.gradPrim = ef::makeMatrix3View(nodes->GetGradient_Primitive());
     hostView.limiter = ef::makeMatrixView(nodes->GetLimiter_Primitive());
+    if (centered) {
+      hostView.lambda = ef::makeVectorView(nodes->GetLambda());
+      hostView.sensor = ef::makeVectorView(nodes->GetSensor());
+      hostView.undivLaplacian = ef::makeMatrixView(nodes->GetUndivided_Laplacian());
+      hostView.nNeighbor = geometry->nodes->GetnNeighbor().data();
+    }
 
     useGradRecon = incSetup.muscl;
     useLimiter = useGradRecon && pointLimiter(incSetup.limiterType);
@@ -2148,7 +2167,7 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
 
   /*--- Resident mode: the data of the JST scheme is computed on the device, the counters live there. ---*/
   if (resident && flowState) edgeFluxDevice->SetResident(true);
-  if (!incompressible && resident && flowState) {
+  if (resident && flowState) {
     deviceView.lambda = {flowState->Lambda()};
     deviceView.sensor = {flowState->Sensor()};
     deviceView.undivLaplacian = {flowState->Laplacian(), static_cast<size_t>(nVar)};
@@ -2364,7 +2383,7 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
   /*--- The coarse levels have the first order (Lax) centered scheme, with the spectral radius and no sensor. ---*/
   const bool fineLevel = (MGLevel == MESH_0);
   const bool jstFamily = fineLevel && center && (kindCentered == CENTERED::JST || kindCentered == CENTERED::JST_KE ||
-                                                 kindCentered == CENTERED::JST_MAT);
+                                                 kindCentered == CENTERED::JST_MAT || kindCentered == CENTERED::LD2);
   const bool msw = !center && (config->GetKind_Upwind_Flow() == UPWIND::MSW);
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
@@ -2408,6 +2427,10 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
                                                 d.primitives.DeviceWrite(), d.velocity2.DeviceWrite());
 
     if constexpr (R == ENUM_REGIME::INCOMPRESSIBLE) {
+      /*--- The CPU computes the spectral radius of the centered schemes before it updates beta, with the beta of the
+       *    last evaluation. ---*/
+      if (center && !output) flowState->ComputeSpectralRadius(d.primitives.DeviceRead());
+
       /*--- The artificial compressibility factor (SetBeta_Parameter): the finest active grid stores the maximum of the
        *    velocity for all the levels. ---*/
       if (MGLevel == config->GetFinestMesh()) {
@@ -2440,7 +2463,7 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
      *    grid), the pressure sensor of the JST family and of MSW (a different one), and the undivided Laplacian of
      *    JST and JST_MAT. ---*/
     if (!output) {
-      if (center && (kindCentered != CENTERED::JST_MAT || !fineLevel)) {
+      if (R != ENUM_REGIME::INCOMPRESSIBLE && center && (kindCentered != CENTERED::JST_MAT || !fineLevel)) {
         flowState->ComputeSpectralRadius(d.primitives.DeviceRead());
       }
       if (jstFamily || msw) flowState->ComputeSensor(d.primitives.DeviceRead(), msw);

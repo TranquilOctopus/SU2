@@ -1132,8 +1132,8 @@ void CIncEulerSolver::CommonPreprocessing(CGeometry *geometry, CSolver **solver_
   SU2_ZONE_SCOPED
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*--- CUDA_OFFLOAD= (FLUXES): primitives, beta and pressure range on the device. The configuration refuses what the
-   *    rest of this routine would do (centered schemes, dual time, pressure-based solver). ---*/
+  /*--- CUDA_OFFLOAD= (FLUXES): primitives, beta and pressure range (and the data of the centered schemes) on the
+   *    device. The configuration refuses what else this routine would do (dual time, pressure-based solver). ---*/
   if (UseDeviceState(config)) {
     DeviceCommonPreprocessing(geometry, solver_container, config, Output);
 
@@ -1417,6 +1417,13 @@ void CIncEulerSolver::SetTime_Step(CGeometry *geometry, CSolver **solver_contain
 void CIncEulerSolver::Centered_Residual(CGeometry *geometry, CSolver **solver_container, CNumerics **numerics_container,
                                      CConfig *config, unsigned short iMesh, unsigned short iRKStep) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (UseDeviceEdgeLoop(config)) {
+    EdgeFluxResidualOnDevice(geometry, config);
+    return;
+  }
+#endif
 
   CNumerics* numerics = numerics_container[CONV_TERM + omp_get_thread_num()*MAX_TERMS];
 

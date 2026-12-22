@@ -31,6 +31,11 @@
 namespace ef {
 
 /*!
+ * \brief Convective scheme of the incompressible edge kernel.
+ */
+enum class IncFluxScheme { FDS, JST, LAX };
+
+/*!
  * \brief What the incompressible edge kernel needs to know of the problem. Whether to compute the Jacobians and the
  *        ramp of the reconstruction change during the run, they are given to each call.
  */
@@ -43,6 +48,13 @@ struct IncEdgeSetup {
   bool muscl = false;
   su2double umusclKappa = 0.0;
   LIMITER limiterType = LIMITER::NONE;
+  /*--- Centered schemes (CCentJSTInc_Flow, CCentLaxInc_Flow). ---*/
+  IncFluxScheme scheme = IncFluxScheme::FDS;
+  bool ld2 = false;        /*!< \brief LD2 correction of the mean velocity and pressure (needs the gradients). */
+  su2double kappa0 = 0.0;  /*!< \brief Lax-Friedrich dissipation (CConfig::GetKappa_1st_Flow). */
+  su2double kappa2 = 0.0;  /*!< \brief JST second order dissipation. */
+  su2double kappa4 = 0.0;  /*!< \brief JST fourth order dissipation. */
+  su2double fixFactor = 1.0; /*!< \brief CConfig::GetCent_Inc_Jac_Fix_Factor. */
 };
 
 }  // namespace ef

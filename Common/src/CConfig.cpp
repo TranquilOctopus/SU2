@@ -6082,8 +6082,11 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       reason = "only an ideal gas is supported (FLUID_MODEL= STANDARD_AIR or IDEAL_GAS).";
     } else if (Low_Mach_Corr) {
       reason = "LOW_MACH_CORR= YES is not supported (the CPU does not use the vectorized edge loop with it).";
-    } else if (incompressible && !(upwind && Kind_Upwind_Flow == UPWIND::FDS)) {
-      reason = "only the FDS convective scheme (CONV_NUM_METHOD_FLOW) has a GPU kernel for the incompressible solvers.";
+    } else if (incompressible && !((upwind && Kind_Upwind_Flow == UPWIND::FDS) ||
+               (centered && (Kind_Centered_Flow == CENTERED::JST || Kind_Centered_Flow == CENTERED::LAX ||
+                             Kind_Centered_Flow == CENTERED::LD2)))) {
+      reason = "only the FDS, JST, LAX-FRIEDRICH and LD2 convective schemes (CONV_NUM_METHOD_FLOW) have a GPU kernel "
+               "for the incompressible solvers.";
     } else if (compressible && !((upwind && (Kind_Upwind_Flow == UPWIND::ROE || Kind_Upwind_Flow == UPWIND::MSW)) ||
                  (centered && (Kind_Centered_Flow == CENTERED::JST || Kind_Centered_Flow == CENTERED::JST_KE ||
                                Kind_Centered_Flow == CENTERED::JST_MAT || Kind_Centered_Flow == CENTERED::LAX)))) {

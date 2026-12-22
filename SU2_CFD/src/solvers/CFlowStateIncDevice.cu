@@ -283,6 +283,88 @@ __global__ void IncTimeStepBoundaryKernel(size_t nVertex, const unsigned long* n
   lambdaVisc[i] += ((lambda1 + lambda2) / vi[nDim + 2]) * area2;
 }
 
+/*--- Spectral radius of the centered schemes (CIncEulerSolver::SetMax_Eigenvalue, SetMax_Eigenvalue_impl with the
+ *    artificial sound speed), edges and vertices. ---*/
+template <int nDim>
+__global__ void IncLambdaEdgesKernel(GeomRef g, size_t nPointDomain, const double* primitives, double* lambda) {
+  constexpr int nPrim = nDim + 10;
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nPointDomain) return;
+  const double* vi = primitives + i * nPrim;
+  double sum = 0.0;
+  for (auto k = g.nbrOuter[i]; k < g.nbrOuter[i + 1]; ++k) {
+    const size_t j = g.nbrIdx[k];
+    const double* n = g.normal + static_cast<size_t>(g.edgeIdx[k]) * nDim;
+    const double* vj = primitives + j * nPrim;
+    double area2 = 0.0;
+    for (int d = 0; d < nDim; ++d) area2 += n[d] * n[d];
+    double projI = 0.0, projJ = 0.0;
+    for (int d = 0; d < nDim; ++d) projI += vi[1 + d] * n[d];
+    for (int d = 0; d < nDim; ++d) projJ += vj[1 + d] * n[d];
+    const double meanProjVel = 0.5 * (projI + projJ);
+    const double meanSoundSpeed = sqrt(0.5 * (vi[nDim + 4] + vj[nDim + 4])) * sqrt(area2);
+    sum += fabs(meanProjVel) + meanSoundSpeed;
+  }
+  lambda[i] = sum;
+}
+
+template <int nDim>
+__global__ void IncLambdaBoundaryKernel(size_t nVertex, const unsigned long* node, const double* vertexNormal,
+                                        const uint8_t* domain, const double* primitives, double* lambda) {
+  constexpr int nPrim = nDim + 10;
+  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= nVertex) return;
+  const size_t i = node[k];
+  if (!domain[i]) return;
+  const double* n = vertexNormal + k * nDim;
+  const double* vi = primitives + i * nPrim;
+  double area2 = 0.0;
+  for (int d = 0; d < nDim; ++d) area2 += n[d] * n[d];
+  double proj = 0.0;
+  for (int d = 0; d < nDim; ++d) proj += vi[1 + d] * n[d];
+  lambda[i] += fabs(proj) + sqrt(vi[nDim + 4]) * sqrt(area2);
+}
+
+/*--- Sensor of JST on the density (CIncEulerSolver::SetCentered_Dissipation_Sensor), zero for a constant density. A
+ *    point of a physical boundary only takes the contributions of the other points of physical boundaries. ---*/
+template <int nDim>
+__global__ void IncSensorKernel(GeomRef g, size_t nPointDomain, const double* primitives, const uint8_t* physBoundary,
+                                double* sensor) {
+  constexpr int nPrim = nDim + 10;
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nPointDomain) return;
+  const bool boundaryI = physBoundary[i] != 0;
+  const double di = primitives[i * nPrim + nDim + 2];
+  double diff = 0.0, sum = 0.0;
+  for (auto k = g.nbrOuter[i]; k < g.nbrOuter[i + 1]; ++k) {
+    const size_t j = g.nbrIdx[k];
+    if (boundaryI && !physBoundary[j]) continue;
+    const double dj = primitives[j * nPrim + nDim + 2];
+    diff += dj - di;
+    sum += dj + di;
+  }
+  sensor[i] = fabs(diff) / sum;
+}
+
+/*--- CSolver::SetUndivided_Laplacian: differences of the solution (pressure, velocity, temperature), without the
+ *    pressure correction of the compressible solver. ---*/
+template <int nDim>
+__global__ void IncLaplacianKernel(GeomRef g, size_t nPointDomain, const double* solution, const uint8_t* physBoundary,
+                                   double* laplacian) {
+  constexpr int nVar = nDim + 2;
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nPointDomain) return;
+  const bool boundaryI = physBoundary[i] != 0;
+  double l[nVar];
+  for (int v = 0; v < nVar; ++v) l[v] = 0.0;
+  for (auto k = g.nbrOuter[i]; k < g.nbrOuter[i + 1]; ++k) {
+    const size_t j = g.nbrIdx[k];
+    if (boundaryI && !physBoundary[j]) continue;
+    for (int v = 0; v < nVar; ++v) l[v] += solution[j * nVar + v] - solution[i * nVar + v];
+  }
+  for (int v = 0; v < nVar; ++v) laplacian[i * nVar + v] = l[v];
+}
+
 /*--- CIncEulerSolver::SetPreconditioner of one point: the preconditioner (implicit, delta = Vol/dt) or its inverse
  *    (explicit, delta unused). ---*/
 template <int nDim>
@@ -560,6 +642,57 @@ void LaunchTimeStepRadius(CFlowStateDevice::Impl& s, const double* primitives) {
     }
     gpuErrChk(cudaGetLastError());
   }
+}
+
+void LaunchSpectralRadius(CFlowStateDevice::Impl& s, const double* primitives) {
+  const GeomRef g = s.Geom();
+  double* lambda = s.lambda.get();
+  if (s.nPointDomain > 0) {
+    if (s.nDim == 2) {
+      IncLambdaEdgesKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, lambda);
+    } else {
+      IncLambdaEdgesKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, lambda);
+    }
+    gpuErrChk(cudaGetLastError());
+  }
+  for (size_t iMarker = 0; iMarker < s.geometry.GetnMarker(); ++iMarker) {
+    const auto marker = s.geometry.GetMarker(iMarker);
+    if (!MarkerContributesToSpectralRadius(marker.kindBC) || marker.nVertex == 0) continue;
+    if (s.nDim == 2) {
+      IncLambdaBoundaryKernel<2><<<Blocks(marker.nVertex), BLOCK_SIZE>>>(marker.nVertex, marker.node, marker.normal,
+                                                                         s.geometry.GetDomain(), primitives, lambda);
+    } else {
+      IncLambdaBoundaryKernel<3><<<Blocks(marker.nVertex), BLOCK_SIZE>>>(marker.nVertex, marker.node, marker.normal,
+                                                                         s.geometry.GetDomain(), primitives, lambda);
+    }
+    gpuErrChk(cudaGetLastError());
+  }
+}
+
+void LaunchSensor(CFlowStateDevice::Impl& s, const double* primitives) {
+  if (s.nPointDomain == 0) return;
+  const GeomRef g = s.Geom();
+  if (s.nDim == 2) {
+    IncSensorKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, s.physBoundary.get(),
+                                                               s.sensor.get());
+  } else {
+    IncSensorKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, s.physBoundary.get(),
+                                                               s.sensor.get());
+  }
+  gpuErrChk(cudaGetLastError());
+}
+
+void LaunchLaplacian(CFlowStateDevice::Impl& s, const double* solution) {
+  if (s.nPointDomain == 0) return;
+  const GeomRef g = s.Geom();
+  if (s.nDim == 2) {
+    IncLaplacianKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, solution, s.physBoundary.get(),
+                                                                  s.laplacian.get());
+  } else {
+    IncLaplacianKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, solution, s.physBoundary.get(),
+                                                                  s.laplacian.get());
+  }
+  gpuErrChk(cudaGetLastError());
 }
 
 void LaunchPrepareSystem(CFlowStateDevice::Impl& s, su2mixedfloat* diagonal, double* residual, double* increment,
