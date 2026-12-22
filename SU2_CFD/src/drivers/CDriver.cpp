@@ -565,6 +565,8 @@ void CDriver::PreprocessInput(CConfig **&config, CConfig *&driver_config) {
     /*--- Set the MPI communicator ---*/
 
     config[iZone]->SetMPICommunicator(SU2_MPI::GetComm());
+
+    if (dry_run) config[iZone]->DisableCUDA_Offload();
   }
 
 

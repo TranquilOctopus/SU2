@@ -6810,6 +6810,13 @@ public:
   }
 
   /*!
+   * \brief Offload nothing, for dry runs (SU2_CFD -d): their dummy geometry has no connectivity and the offloaded
+   *        parts would need it on the device. The requirements of CUDA_OFFLOAD are checked when the config is read,
+   *        so unsupported combinations are still reported.
+   */
+  void DisableCUDA_Offload() { nCUDA_Offload = 0; }
+
+  /*!
    * \brief Subtract one to the index of the finest grid (full multigrid strategy).
    * \return Change the index of the finest grid.
    */
