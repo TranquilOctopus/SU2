@@ -60,6 +60,7 @@
 #include "../limiters/CLimiterDetails.hpp"
 #include "../variables/CVariable.hpp"
 #include "CFlowDeviceData.hpp"
+#include "CFLAdaptRule.hpp"
 #include "CFlowStateDevice.hpp"
 
 #include "../output/CTurboOutput.hpp"

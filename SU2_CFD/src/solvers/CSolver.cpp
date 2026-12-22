@@ -2040,6 +2040,9 @@ void CSolver::AdaptCFLNumber(CGeometry **geometry,
 
     /* Loop over all points on this grid and apply CFL adaption. */
 
+    const CFLAdaptRule<su2double> rule = {CFLFactorDecrease, CFLFactorIncrease, CFLMin,   CFLMax,
+                                          MGFactor[iMesh],   reduceCFL,         canIncrease, resetCFL};
+
     su2double myCFLMin = 1e30, myCFLMax = 0.0, myCFLSum = 0.0;
     const su2double CFLTurbReduction = config->GetCFLRedCoeff_Turb();
     const su2double CFLSpeciesReduction = config->GetCFLRedCoeff_Species();
@@ -2070,41 +2073,9 @@ void CSolver::AdaptCFLNumber(CGeometry **geometry,
         underRelaxationTurb = solverTurb->GetNodes()->GetUnderRelaxation(iPoint);
       const su2double underRelaxation = min(underRelaxationFlow,underRelaxationTurb);
 
-      /* If we apply a small under-relaxation parameter for stability,
-       then we should reduce the CFL before the next iteration. If we
-       are able to add the entire nonlinear update (under-relaxation = 1)
-       then we schedule an increase the CFL number for the next iteration. */
-
-      su2double CFLFactor = 1.0;
-      if (underRelaxation < 0.1 || reduceCFL) {
-        CFLFactor = CFLFactorDecrease;
-      } else if ((underRelaxation >= 0.1 && underRelaxation < 1.0) || !canIncrease) {
-        CFLFactor = 1.0;
-      } else {
-        CFLFactor = CFLFactorIncrease;
-      }
-
-      /* Check if we are hitting the min or max and adjust. */
-
-      if (CFL*CFLFactor <= CFLMin) {
-        CFL       = CFLMin;
-        CFLFactor = MGFactor[iMesh];
-      } else if (CFL*CFLFactor >= CFLMax) {
-        CFL       = CFLMax;
-        CFLFactor = MGFactor[iMesh];
-      }
-
-      /* If we detect a stalled nonlinear residual, then force the CFL
-       for all points to the minimum temporarily to restart the ramp. */
-
-      if (resetCFL) {
-        CFL       = CFLMin;
-        CFLFactor = MGFactor[iMesh];
-      }
-
       /* Apply the adjustment to the CFL and store local values. */
 
-      CFL *= CFLFactor;
+      CFL = rule(CFL, underRelaxation);
       solverFlow->GetNodes()->SetLocalCFL(iPoint, CFL);
       if ((iMesh == MESH_0) && solverTurb) {
         solverTurb->GetNodes()->SetLocalCFL(iPoint, CFL * CFLTurbReduction);
