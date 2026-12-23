@@ -420,6 +420,8 @@ bool CMultizoneDriver::OuterConvergence(unsigned long OuterIter) {
 
     for (unsigned short iSol = 0; iSol < MAX_SOLS; iSol++){
       if (solvers[iSol] != nullptr) {
+        /*--- The residual and the solution of the outer iteration are those of the host. ---*/
+        solvers[iSol]->SyncHostSolution();
         solvers[iSol]->ComputeResidual_Multizone(geometry_container[iZone][INST_0][MESH_0], config_container[iZone]);
         solvers[iSol]->GetNodes()->Set_BGSSolution_k();
       }
