@@ -94,7 +94,8 @@
     "cylinder_ffd_def": {"flow": "cpu"},
     "sphere_ffd_def": {"flow": "cpu"},
     "sphere_ffd_def_bspline": {"flow": "cpu"},
-    "square_cylinder": {"flow": "cpu", "all": "cpu"}
+    "square_cylinder": {"flow": "cpu", "all": "cpu"},
+    "ddes_flatplate": {"flow": "cpu", "all": "cpu"}
   },
   "parallel_regression": {
     "naca0012_su2bin_convert": {"flow": "host", "all": "host"},
@@ -229,7 +230,8 @@
     "sphere_ffd_def": {"flow": "cpu"},
     "sphere_ffd_def_bspline": {"flow": "cpu"},
     "naca0012_cst": {"flow": "cpu", "all": "cpu"},
-    "square_cylinder": {"flow": "cpu", "all": "cpu"}
+    "square_cylinder": {"flow": "cpu", "all": "cpu"},
+    "ddes_flatplate": {"flow": "cpu", "all": "cpu"}
   },
   "hybrid_regression": {
     "channel_2D_su2bin_convert": {"flow": "host", "all": "host"},
@@ -310,7 +312,8 @@
       "flow": {"test_vals": [-7.169704, 0.332779, 2.1e-05, 0.312114]},
       "all": {"test_vals": [-7.169704, 0.332779, 2.1e-05, 0.312114]}
     },
-    "square_cylinder": {"flow": "cpu", "all": "cpu"}
+    "square_cylinder": {"flow": "cpu", "all": "cpu"},
+    "ddes_flatplate": {"flow": "cpu", "all": "cpu"}
   },
   "vandv": {
     "flatplate_sst1994m": {
