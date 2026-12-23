@@ -36,6 +36,7 @@
 #include "../numerics/flow/vorticity_strain.hpp"
 #include "../numerics_simd/CNumericsSIMD.hpp"
 #include "../numerics_simd/flow/edge_view_host.hpp"
+#include "../variables/CNSVariable.hpp"
 #include "CFVMFlowSolverBase.hpp"
 
 template <class V, ENUM_REGIME R>
@@ -2079,11 +2080,50 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     useLimiter = useGradRecon && pointLimiter(incSetup.limiterType);
     useGradPrim = incSetup.viscous;
   } else {
-    if (!edgeNumerics || !edgeNumerics->GetEdgeKernelSetup(setup, hostView, *geometry, *nodes) ||
-        !ef_device::CEdgeFluxDevice::HasKernel(setup)) {
+    bool slau = false;
+    /*--- Not for NEMO, which shares this code. ---*/
+    if constexpr (std::is_base_of_v<CEulerVariable, V>) {
+      const auto kind = config->GetKind_Upwind_Flow();
+      slau = (config->GetKind_ConvNumScheme_Flow() == SPACE_UPWIND) && (kind == UPWIND::SLAU || kind == UPWIND::SLAU2);
+      if (slau) {
+        /*--- There are no vectorized numerics to describe the problem, see CEulerSolver::Upwind_Residual. ---*/
+        setup.nDim = nDim;
+        setup.scheme = (kind == UPWIND::SLAU) ? ef::FluxScheme::SLAU : ef::FluxScheme::SLAU2;
+        setup.viscous = config->GetViscous();
+        setup.supported = true;
+        auto& p = setup.params;
+        p.gamma = config->GetGamma();
+        p.gasConst = config->GetGas_ConstantND();
+        p.dynamicGrid = config->GetDynamic_Grid();
+        p.muscl = (MGLevel == MESH_0) && config->GetMUSCL_Flow();
+        p.umusclKappa = config->GetMUSCL_Kappa_Flow();
+        p.limiterType = config->GetKind_SlopeLimit_Flow();
+        p.roeLowDiss = static_cast<ENUM_ROELOWDISS>(config->GetKind_RoeLowDiss());
+        p.accurateJacobian = config->GetUse_Accurate_Jacobians();
+        p.prandtlTurb = config->GetPrandtl_Turb();
+        p.correct = (MGLevel == MESH_0);
+        p.useSA_QCR = config->GetSAParsedOptions().qcr2000;
+        p.wallFun = config->GetWall_Functions();
+        /*--- There is no UQ kernel, HasKernel must see it to refuse. ---*/
+        p.uq = config->GetSSTParsedOptions().uq;
+
+        const CEulerVariable& solution = *nodes;
+        hostView = ef::makeFlowView(*geometry, solution);
+        hostView.gradPrim = ef::makeMatrix3View(solution.GetGradient_Primitive());
+        if (setup.viscous) {
+          const auto& nsSolution = static_cast<const CNSVariable&>(solution);
+          hostView.tauWall = ef::makeVectorView(nsSolution.GetTau_Wall());
+          if (p.roeLowDiss != NO_ROELOWDISS) {
+            hostView.roeDissip = ef::makeVectorView(nsSolution.GetRoe_Dissipation());
+          }
+        }
+      }
+    }
+    if (!slau && (!edgeNumerics || !edgeNumerics->GetEdgeKernelSetup(setup, hostView, *geometry, *nodes))) {
       return false;
     }
-    const bool upwind = (setup.scheme == ef::FluxScheme::ROE || setup.scheme == ef::FluxScheme::MSW);
+    if (!ef_device::CEdgeFluxDevice::HasKernel(setup)) return false;
+    const bool upwind = slau || setup.scheme == ef::FluxScheme::ROE || setup.scheme == ef::FluxScheme::MSW;
     useGradRecon = upwind && setup.params.muscl;
     useLimiter = useGradRecon && pointLimiter(setup.params.limiterType);
     useGradPrim = setup.viscous;
@@ -2356,7 +2396,8 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
                                                  projected));
   /*--- Low dissipation Roe schemes (compressible, viscous, see CConfig). ---*/
   if (R != ENUM_REGIME::INCOMPRESSIBLE && config->GetKind_RoeLowDiss() != NO_ROELOWDISS &&
-      config->GetKind_Upwind_Flow() == UPWIND::ROE) {
+      (config->GetKind_Upwind_Flow() == UPWIND::ROE || config->GetKind_Upwind_Flow() == UPWIND::SLAU ||
+       config->GetKind_Upwind_Flow() == UPWIND::SLAU2)) {
     std::vector<double> wallDistance(nPoint), maxLength(nPoint);
     for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
       wallDistance[iPoint] = SU2_TYPE::GetValue(geometry->nodes->GetWall_Distance(iPoint));

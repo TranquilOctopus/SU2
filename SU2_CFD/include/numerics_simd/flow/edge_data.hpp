@@ -154,6 +154,8 @@ struct FlowParams {
   ENUM_ROELOWDISS roeLowDiss = NO_ROELOWDISS;
   /*--- MSW. ---*/
   su2double mswAlpha = 0.0;
+  /*--- SLAU and SLAU2. ---*/
+  bool accurateJacobian = false; /*!< \brief USE_ACCURATE_FLUX_JACOBIANS. */
   /*--- Centered schemes. ---*/
   su2double fixFactor = 0.0;
   su2double stretchParam = 0.3;
@@ -174,8 +176,10 @@ struct FlowParams {
 
 /*!
  * \brief The schemes of the flow edge kernels (the "Flux" types of convection/*_flux.hpp).
+ * \note SLAU and SLAU2 have no vectorized CPU numerics, their kernel (scalar_upwind_flux.hpp) reproduces the scalar
+ *       edge loop of CEulerSolver::Upwind_Residual.
  */
-enum class FluxScheme { ROE, MSW, JST, JST_KE, JST_MAT, LAX };
+enum class FluxScheme { ROE, MSW, JST, JST_KE, JST_MAT, LAX, SLAU, SLAU2 };
 
 /*!
  * \brief What the numerics object of the host (see CNumericsSIMD) tells to the device about the kernel that

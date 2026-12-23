@@ -1,8 +1,10 @@
 /*!
  * \file computeEdgeFluxesGPU.hpp
  * \brief Device edge kernels of the flow: CEdgeFluxDevice::Compute (compressible) computes the fluxes and Jacobians
- *        of the edges, one thread per edge, with the code that the SIMD numerics run on the host (ef::upwindEdgeFlux, ef::centeredEdgeFlux), and
- *        assembles them into the residual vector and the blocks of the Jacobian that live on the device.
+ *        of the edges, one thread per edge, with the code that the SIMD numerics run on the host
+ *        (ef::upwindEdgeFlux, ef::centeredEdgeFlux) or, for SLAU and SLAU2, a kernel that reproduces the scalar edge
+ *        loop of the host (ef::scalarUpwindEdgeFlux), and assembles them into the residual vector and the blocks of
+ *        the Jacobian that live on the device.
  *        CEdgeFluxDevice::ComputeInc (computeIncEdgeFluxesGPU.cu) does the same for the density-based incompressible
  *        solver.
  * \author P. Gomes
@@ -113,8 +115,9 @@ struct EdgeFluxTiming {
  * \details The kernel is launched once per colour, so that each point is updated by one edge at a time: no atomics,
  *          and the order in which the edges add to a point is that of the colours, the same as the CPU loop (which
  *          also adds colour by colour), so the sums are the same for the same fluxes. Roe (+MUSCL), MSW (+MUSCL), JST,
- *          JST_KE, JST_MAT and LAX, 2D and 3D, with and without the compressible viscous terms of an ideal gas are
- *          implemented (every scheme of ef::FluxScheme); a scheme that is not one of them returns false. Not thread safe, one thread drives the object.
+ *          JST_KE, JST_MAT, LAX, SLAU (+MUSCL) and SLAU2 (+MUSCL), 2D and 3D, with and without the compressible viscous
+ *          terms of an ideal gas are implemented (every scheme of ef::FluxScheme); a scheme that is not one of them
+ *          returns false. Not thread safe, one thread drives the object.
  */
 class CEdgeFluxDevice {
  public:

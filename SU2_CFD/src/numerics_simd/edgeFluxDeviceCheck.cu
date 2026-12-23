@@ -145,6 +145,10 @@ bool Dispatch(Scheme scheme, bool viscous, const ef::FlowParams& params, bool im
       if (viscous) return false;
       Launch<nDim, ef::LaxFlux<nDim>, NoTerms, false>(params, implicit, umusclRamp, dView, nEdge, flux, jacI, jacJ);
       return true;
+    case Scheme::SLAU:
+    case Scheme::SLAU2:
+      /*--- Tested with the kernel of the solver (CEdgeFluxDevice). ---*/
+      return false;
   }
   return false;
 }

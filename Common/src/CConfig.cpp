@@ -6093,15 +6093,23 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     } else if (Kind_Solver == MAIN_SOLVER::INC_EULER && centered && Kind_Centered_Flow == CENTERED::LD2) {
       reason = "the LD2 scheme needs the gradients of the primitives, which the inviscid incompressible solver does not "
                "allocate (the CPU cannot run it either), use JST or SOLVER= INC_NAVIER_STOKES.";
-    } else if (compressible && !((upwind && (Kind_Upwind_Flow == UPWIND::ROE || Kind_Upwind_Flow == UPWIND::MSW)) ||
+    } else if (compressible && !((upwind && (Kind_Upwind_Flow == UPWIND::ROE || Kind_Upwind_Flow == UPWIND::MSW ||
+                 Kind_Upwind_Flow == UPWIND::SLAU || Kind_Upwind_Flow == UPWIND::SLAU2)) ||
                  (centered && (Kind_Centered_Flow == CENTERED::JST || Kind_Centered_Flow == CENTERED::JST_KE ||
                                Kind_Centered_Flow == CENTERED::JST_MAT || Kind_Centered_Flow == CENTERED::LAX)))) {
-      reason = "only the ROE, MSW, JST, JST_KE, JST_MAT and LAX convective schemes (CONV_NUM_METHOD_FLOW) have a GPU "
-               "kernel.";
-    } else if (compressible && !viscousFlow && upwind && Kind_Upwind_Flow == UPWIND::ROE &&
+      reason = "only the ROE, MSW, SLAU, SLAU2, JST, JST_KE, JST_MAT and LAX convective schemes "
+               "(CONV_NUM_METHOD_FLOW) have a GPU kernel.";
+    } else if (compressible && !viscousFlow && upwind &&
+               (Kind_Upwind_Flow == UPWIND::ROE || Kind_Upwind_Flow == UPWIND::SLAU ||
+                Kind_Upwind_Flow == UPWIND::SLAU2) &&
                Kind_RoeLowDiss != NO_ROELOWDISS) {
-      reason = "the low dissipation Roe schemes (ROE_LOW_DISSIPATION) need SOLVER= NAVIER_STOKES or RANS (the CPU "
+      reason = "the low dissipation schemes (ROE_LOW_DISSIPATION) need SOLVER= NAVIER_STOKES or RANS (the CPU "
                "cannot run them with the Euler solver either).";
+    } else if (compressible && upwind && (Kind_Upwind_Flow == UPWIND::SLAU || Kind_Upwind_Flow == UPWIND::SLAU2) &&
+               Kind_RoeLowDiss != NO_ROELOWDISS && nMGLevels != 0) {
+      /*--- The CPU loop overwrites the coefficient of the coarse points while it runs over the edges. ---*/
+      reason = "ROE_LOW_DISSIPATION with SLAU or SLAU2 and MGLEVEL > 0 is not supported (on the coarse levels the "
+               "result of the CPU depends on the order of the edges).";
     } else if (PyCustomSource) {
       reason = "PYTHON_CUSTOM_SOURCE= YES is not supported (the custom source is added to the residual on the host, "
                "only the rows of the boundary points reach the device, the interior source would be lost).";

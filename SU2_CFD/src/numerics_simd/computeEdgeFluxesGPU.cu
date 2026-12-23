@@ -2,9 +2,10 @@
  * \file computeEdgeFluxesGPU.cu
  * \brief Device edge kernel of the compressible flow, see computeEdgeFluxesGPU.hpp.
  * \note The kernels call the same functions as the numerics classes of the host (ef::upwindEdgeFlux and
- * ef::centeredEdgeFlux, whose arguments are only data: ef::FlowParams and ef::FlowView), one edge per thread, with
- * the scalar type double, and add the result to the residual and the blocks of the matrix like
- * CSysVector::UpdateBlocks and CSysMatrix::SetBlocks do for a pack of edges of one colour.
+ * ef::centeredEdgeFlux, whose arguments are only data: ef::FlowParams and ef::FlowView) or, for the schemes without
+ * vectorized numerics, ef::scalarUpwindEdgeFlux, one edge per thread, with the scalar type double, and add the result
+ * to the residual and the blocks of the matrix like CSysVector::UpdateBlocks and CSysMatrix::SetBlocks do for a pack
+ * of edges of one colour.
  * \author P. Gomes
  * \version 8.6.0 "Harrier"
  *
@@ -45,6 +46,8 @@
 #include "../../include/gradients/greenGaussPoint.hpp"
 #include "../../include/numerics_simd/flow/convection/upwind_flux.hpp"
 #include "../../include/numerics_simd/flow/convection/centered_flux.hpp"
+#include "../../include/numerics_simd/flow/convection/scalar_upwind_flux.hpp"
+#include "../../include/numerics_simd/flow/convection/slau_flux.hpp"
 #include "../../include/numerics_simd/flow/diffusion/viscous_terms.hpp"
 #include "computeEdgeFluxesGPUImpl.cuh"
 
@@ -71,13 +74,16 @@ struct KernelArgs {
   double* massFlux;
 };
 
+/*--- The function that computes the flux of an edge. ---*/
+enum class EdgeFamily { CENTERED, UPWIND, SCALAR_UPWIND };
+
 /*!
  * One thread per edge of a colour: the flux and Jacobians (the function shared with the CPU), then the update of
  * the residual and the matrix. Two edges of a colour never share a point, so there are no races. The updates are
  * those of CSysVector::UpdateBlocks (+ to i, - to j) and CSysMatrix::SetBlocks (the SIMD overload): the diagonal
  * blocks accumulate (D_i - (-jac_i), D_j - jac_j), the off-diagonal blocks are overwritten (U = jac_j, L = -jac_i).
  */
-template <size_t nDim, class Flux, class Terms, bool Upwind>
+template <size_t nDim, class Flux, class Terms, EdgeFamily Family>
 __global__ void EdgeAssemblyKernel(KernelArgs a, const uint32_t* __restrict__ colorEdges, size_t nColorEdges) {
   constexpr size_t nVar = nDim + 2;
   constexpr size_t blkSz = nVar * nVar;
@@ -88,9 +94,11 @@ __global__ void EdgeAssemblyKernel(KernelArgs a, const uint32_t* __restrict__ co
 
   Vector<double, nVar> f;
   Matrix<double, nVar, nVar> ji, jj;
-  if constexpr (Upwind) {
+  if constexpr (Family == EdgeFamily::UPWIND) {
     ef::upwindEdgeFlux<double, nDim, Flux, Terms, gg::NoPreacc>(iEdge, a.params, a.implicit, a.umusclRamp, a.view, f, ji,
                                                                 jj);
+  } else if constexpr (Family == EdgeFamily::SCALAR_UPWIND) {
+    ef::scalarUpwindEdgeFlux<nDim, Flux, Terms>(iEdge, a.params, a.implicit, a.umusclRamp, a.view, f, ji, jj);
   } else {
     ef::centeredEdgeFlux<double, nDim, Flux, Terms, gg::NoPreacc>(iEdge, a.params, a.implicit, a.view, f, ji, jj);
   }
@@ -128,7 +136,11 @@ struct FieldUse {
       numNeighbors, outlierAndCounter;
 };
 
-bool IsUpwindScheme(ef::FluxScheme scheme) { return scheme == ef::FluxScheme::ROE || scheme == ef::FluxScheme::MSW; }
+bool IsSLAU(ef::FluxScheme scheme) { return scheme == ef::FluxScheme::SLAU || scheme == ef::FluxScheme::SLAU2; }
+
+bool IsUpwindScheme(ef::FluxScheme scheme) {
+  return scheme == ef::FluxScheme::ROE || scheme == ef::FluxScheme::MSW || IsSLAU(scheme);
+}
 
 FieldUse FieldsRead(const ef::EdgeKernelSetup& setup) {
   const auto scheme = setup.scheme;
@@ -142,7 +154,7 @@ FieldUse FieldsRead(const ef::EdgeKernelSetup& setup) {
   use.viscousGradient = setup.viscous;
   use.wallShear = setup.viscous && p.wallFun;
   use.gridVelocity = p.dynamicGrid;
-  use.roeDissipation = scheme == ef::FluxScheme::ROE && p.roeLowDiss != NO_ROELOWDISS;
+  use.roeDissipation = (scheme == ef::FluxScheme::ROE || IsSLAU(scheme)) && p.roeLowDiss != NO_ROELOWDISS;
   /*--- The pressure sensor: MSW (switch to SW), JST, JST_KE and JST_MAT. The spectral radius: JST, JST_KE and LAX
    *    (JST_MAT scales its dissipation with the eigenvalues of the edge). The Laplacian: JST and JST_MAT. ---*/
   use.sensor = use.roeDissipation || scheme == ef::FluxScheme::MSW || scheme == ef::FluxScheme::JST ||
@@ -201,7 +213,7 @@ std::vector<std::vector<uint32_t>> GreedyColoring(size_t nPoint, size_t nEdge, c
   return colors;
 }
 
-template <size_t nDim, class Flux, class Terms, bool Upwind>
+template <size_t nDim, class Flux, class Terms, EdgeFamily Family>
 void LaunchColors(const KernelArgs& args, const uint32_t* colorEdges, const std::vector<size_t>& colorBegin,
                   std::vector<cudaEvent_t>* events) {
   const size_t nColor = colorBegin.size() - 1;
@@ -210,7 +222,7 @@ void LaunchColors(const KernelArgs& args, const uint32_t* colorEdges, const std:
     const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
     if (n > 0) {
       const unsigned blocks = static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE);
-      EdgeAssemblyKernel<nDim, Flux, Terms, Upwind><<<blocks, BLOCK_SIZE>>>(args, colorEdges + colorBegin[iColor], n);
+      EdgeAssemblyKernel<nDim, Flux, Terms, Family><<<blocks, BLOCK_SIZE>>>(args, colorEdges + colorBegin[iColor], n);
     }
     if (events) gpuErrChk(cudaEventRecord((*events)[iColor + 1]));
   }
@@ -218,13 +230,13 @@ void LaunchColors(const KernelArgs& args, const uint32_t* colorEdges, const std:
 }
 
 /*--- With or without the viscous terms. ---*/
-template <size_t nDim, class Flux, bool Upwind>
+template <size_t nDim, class Flux, EdgeFamily Family>
 void LaunchScheme(const ef::EdgeKernelSetup& setup, const KernelArgs& args, const uint32_t* colorEdges,
                   const std::vector<size_t>& colorBegin, std::vector<cudaEvent_t>* events) {
   if (setup.viscous) {
-    LaunchColors<nDim, Flux, ViscousTerms<nDim>, Upwind>(args, colorEdges, colorBegin, events);
+    LaunchColors<nDim, Flux, ViscousTerms<nDim>, Family>(args, colorEdges, colorBegin, events);
   } else {
-    LaunchColors<nDim, Flux, ef::NoViscousTerms<nDim>, Upwind>(args, colorEdges, colorBegin, events);
+    LaunchColors<nDim, Flux, ef::NoViscousTerms<nDim>, Family>(args, colorEdges, colorBegin, events);
   }
 }
 
@@ -233,22 +245,30 @@ void Dispatch(const ef::EdgeKernelSetup& setup, const KernelArgs& args, const ui
               const std::vector<size_t>& colorBegin, std::vector<cudaEvent_t>* events) {
   switch (setup.scheme) {
     case ef::FluxScheme::ROE:
-      LaunchScheme<nDim, ef::RoeFlux<nDim>, true>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::RoeFlux<nDim>, EdgeFamily::UPWIND>(setup, args, colorEdges, colorBegin, events);
       break;
     case ef::FluxScheme::MSW:
-      LaunchScheme<nDim, ef::MSWFlux<nDim>, true>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::MSWFlux<nDim>, EdgeFamily::UPWIND>(setup, args, colorEdges, colorBegin, events);
       break;
     case ef::FluxScheme::JST:
-      LaunchScheme<nDim, ef::JSTFlux<nDim>, false>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::JSTFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin, events);
       break;
     case ef::FluxScheme::JST_KE:
-      LaunchScheme<nDim, ef::JSTkeFlux<nDim>, false>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::JSTkeFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin, events);
       break;
     case ef::FluxScheme::JST_MAT:
-      LaunchScheme<nDim, ef::JSTmatFlux<nDim>, false>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::JSTmatFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin, events);
       break;
     case ef::FluxScheme::LAX:
-      LaunchScheme<nDim, ef::LaxFlux<nDim>, false>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::LaxFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin, events);
+      break;
+    case ef::FluxScheme::SLAU:
+      LaunchScheme<nDim, ef::SLAUFlux<nDim, false>, EdgeFamily::SCALAR_UPWIND>(setup, args, colorEdges, colorBegin,
+                                                                                events);
+      break;
+    case ef::FluxScheme::SLAU2:
+      LaunchScheme<nDim, ef::SLAUFlux<nDim, true>, EdgeFamily::SCALAR_UPWIND>(setup, args, colorEdges, colorBegin,
+                                                                               events);
       break;
     default:
       break;
@@ -358,6 +378,10 @@ bool CEdgeFluxDevice::HasKernel(const ef::EdgeKernelSetup& setup) {
     case ef::FluxScheme::JST_MAT:
     case ef::FluxScheme::LAX:
       return true;
+    case ef::FluxScheme::SLAU:
+    case ef::FluxScheme::SLAU2:
+      /*--- The kernel has no edge limiter. ---*/
+      return !(setup.params.muscl && setup.params.limiterType == LIMITER::VAN_ALBADA_EDGE);
   }
   return false;
 }

@@ -1855,6 +1855,15 @@ void CEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_contain
     }
   }
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (FLUXES): of the schemes of the loop below, SLAU and SLAU2 have a kernel (which reproduces the
+   *    loop, see ef::scalarUpwindEdgeFlux), CConfig refuses the others. ---*/
+  if (UseDeviceEdgeLoop(config)) {
+    EdgeFluxResidualOnDevice(geometry, config);
+    return;
+  }
+#endif
+
   const bool implicit         = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
   const bool bounded_scalar   = config->GetBounded_Scalar();
 
@@ -1881,6 +1890,18 @@ void CEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_contain
   /*--- Static arrays of MUSCL-reconstructed primitives and secondaries (thread safety). ---*/
   su2double Primitive_i[MAXNVAR] = {0.0}, Primitive_j[MAXNVAR] = {0.0};
   su2double Secondary_i[MAXNVAR] = {0.0}, Secondary_j[MAXNVAR] = {0.0};
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- SU2_GPU_CHECK_FLUXES, as in EdgeFluxResidual. ---*/
+  const bool checkDevice = ef_device::CheckFluxesRequested() && !ReducerStrategy;
+  if (checkDevice) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      const auto* counters = nodes->NonPhysicalEdgeCounter.data();
+      edgeFluxCounters0.assign(counters, counters + geometry->GetnEdge());
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
 
   /*--- For hybrid parallel AD, pause preaccumulation if there is shared reading of
   * variables, otherwise switch to the faster adjoint evaluation mode. ---*/
@@ -2052,6 +2073,15 @@ void CEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_contain
   }
   END_SU2_OMP_FOR
   } // end color loop
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  if (checkDevice) {
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      CheckEdgeFluxesDevice(geometry, config);
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+  }
+#endif
 
   FinalizeResidualComputation(geometry, pausePreacc, counter_local, config);
 }

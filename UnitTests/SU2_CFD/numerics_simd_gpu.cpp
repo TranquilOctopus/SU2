@@ -34,6 +34,8 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <sstream>
 #include <random>
 #include <string>
 #include <numeric>
@@ -42,6 +44,12 @@
 #include <cuda_runtime.h>
 
 #include "catch.hpp"
+#include "../../SU2_CFD/include/numerics/flow/convection/ausm_slau.hpp"
+#include "../../SU2_CFD/include/numerics/flow/flow_diffusion.hpp"
+#include "../../Common/include/geometry/CGeometry.hpp"
+#include "../../SU2_CFD/include/limiters/CLimiterDetails.hpp"
+#include "../../SU2_CFD/include/numerics_simd/flow/convection/scalar_upwind_flux.hpp"
+#include "../../SU2_CFD/include/numerics_simd/flow/convection/slau_flux.hpp"
 #include "../../SU2_CFD/include/gradients/AdPreacc.hpp"
 #include "../../SU2_CFD/include/gradients/greenGaussPoint.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/convection/upwind_flux.hpp"
@@ -734,7 +742,375 @@ void CheckAssemblyAll() {
                                                                          true);
 }
 
+/*============================================================================================================
+ * SLAU and SLAU2 have no SIMD numerics: ef::scalarUpwindEdgeFlux (host and the device edge kernel of the solver)
+ * against the classes of the scalar edge loop of the CPU, CUpwSLAU_Flow / CUpwSLAU2_Flow and CAvgGrad_Flow, with the
+ * reconstruction of CEulerSolver::Upwind_Residual (which is part of the solver, it is repeated here).
+ *============================================================================================================*/
+
+/*--- Round-off of the Jacobians of the CPU numerics themselves: a change of one ulp of the input moves them by 1.2e-12
+ *    (3D). The accurate Jacobians are differences for a perturbation of 1e-4, which amplifies it to 3e-10. ---*/
+constexpr double kToleranceJacobian = 1e-11;
+constexpr double kToleranceFiniteDiff = 1e-8;
+
+struct SlauCase {
+  bool slau2 = false;
+  bool viscous = false;
+  bool implicit = true;
+  bool accurate = false;
+  ENUM_ROELOWDISS lowDiss = NO_ROELOWDISS;
+  bool muscl = false;
+  LIMITER limiter = LIMITER::NONE;
+  double kappa = 0.0, ramp = 1.0;
+  bool correct = true, qcr = false;
+};
+
+/*--- Flow regimes on top of the random data (the edges connect pairs of points): subsonic, supersonic in both
+ *    directions and both ways (|M| > 1 branches), stagnation and reconstructions that are not physical. ---*/
+template <size_t nDim>
+void SlauStates(Synthetic<nDim>& data) {
+  constexpr size_t nPrimVar = Synthetic<nDim>::nPrimVar;
+  constexpr size_t nRows = Synthetic<nDim>::nGradRows;
+  std::mt19937_64 gen(2024);
+  std::uniform_real_distribution<double> uni(0.0, 1.0), sgn(-1.0, 1.0);
+
+  /*--- Gradients of (T, v, p, rho, h) by meaning. ---*/
+  for (auto* g : {&data.gradRecon, &data.gradPrim}) {
+    for (size_t iPoint = 0; iPoint < data.nPoint; ++iPoint) {
+      for (size_t iRow = 0; iRow < nRows; ++iRow) {
+        double scale = 300;
+        if (iRow == 0) scale = 100;
+        if (iRow == nDim + 1) scale = 2e4;
+        if (iRow == nDim + 2) scale = 0.5;
+        if (iRow == nDim + 3) scale = 1e5;
+        for (size_t iDim = 0; iDim < nDim; ++iDim) (*g)[(iPoint * nRows + iRow) * nDim + iDim] = scale * sgn(gen);
+      }
+    }
+  }
+
+  for (size_t iEdge = 0; iEdge < data.nEdge; ++iEdge) {
+    const auto regime = iEdge % 8;
+    double n[nDim], area = 0;
+    for (size_t iDim = 0; iDim < nDim; ++iDim) area += std::pow(data.normal[iEdge * nDim + iDim], 2);
+    for (size_t iDim = 0; iDim < nDim; ++iDim) n[iDim] = data.normal[iEdge * nDim + iDim] / std::sqrt(area);
+
+    for (size_t side = 0; side < 2; ++side) {
+      const size_t iPoint = side == 0 ? data.node0[iEdge] : data.node1[iEdge];
+      double* V = &data.prim[iPoint * nPrimVar];
+      const double c = V[nDim + 4];
+      double v2 = 0;
+      for (size_t iDim = 0; iDim < nDim; ++iDim) {
+        double& u = V[1 + iDim];
+        if (regime == 1) u = (1.5 + uni(gen)) * c * n[iDim] + 20 * sgn(gen);
+        if (regime == 2) u = -(1.5 + uni(gen)) * c * n[iDim] + 20 * sgn(gen);
+        if (regime == 3) u = (side == 0 ? 1.5 : -1.5) * c * n[iDim];
+        if (regime == 4) u = 0.0;
+        if (regime == 5) u = (1.0 + 0.2 * sgn(gen)) * c * n[iDim]; /*--- About sonic. ---*/
+        v2 += u * u;
+      }
+      V[nDim + 3] = V[nDim + 8] * V[0] + 0.5 * v2;
+      /*--- Negative pressure or density (regime 6), negative sound speed (regime 7). ---*/
+      for (size_t iDim = 0; iDim < nDim; ++iDim) {
+        const double along = (side == 0 ? 1.0 : -1.0) * (data.coord[data.node1[iEdge] * nDim + iDim] -
+                                                         data.coord[data.node0[iEdge] * nDim + iDim]);
+        if (regime == 6 && side == iEdge / 8 % 2) {
+          const size_t row = (iEdge / 16 % 2) ? nDim + 1 : nDim + 2;
+          data.gradRecon[(iPoint * nRows + row) * nDim + iDim] = -1e8 * along;
+        }
+        if (regime == 7) data.gradRecon[(iPoint * nRows + nDim + 3) * nDim + iDim] = -1e9 * along;
+      }
+      if (regime == 6 || regime == 7) data.outlier[iPoint] = 0;
+    }
+    /*--- Limiters that do not remove the non-physical values, and no memory of earlier reconstructions. ---*/
+    if (regime == 6 || regime == 7) data.counter[iEdge] = 0;
+  }
+  for (size_t iEdge = 6; iEdge < data.nEdge; iEdge += 8) {
+    for (auto iPoint : {data.node0[iEdge], data.node1[iEdge], data.node0[iEdge + 1], data.node1[iEdge + 1]}) {
+      for (size_t iRow = 0; iRow < nRows; ++iRow) data.limiter[iPoint * nRows + iRow] = 1.0;
+    }
+  }
+}
+
+/*--- The scalar loop of the CPU, one edge. ---*/
+template <size_t nDim>
+Result RunSlauCPU(const SlauCase& c, const CConfig* config, Synthetic<nDim>& data, size_t& nNonPhysical) {
+  constexpr size_t nVar = nDim + 2;
+  constexpr size_t nPrimVar = Synthetic<nDim>::nPrimVar;
+  constexpr size_t nRows = Synthetic<nDim>::nGradRows;
+  const size_t nEdge = data.nEdge;
+  const bool lowDiss = c.lowDiss != NO_ROELOWDISS;
+
+  std::unique_ptr<CNumerics> conv;
+  if (c.slau2) {
+    conv.reset(new CUpwSLAU2_Flow(nDim, nVar, config, lowDiss));
+  } else {
+    conv.reset(new CUpwSLAU_Flow(nDim, nVar, config, lowDiss));
+  }
+  CAvgGrad_Flow visc(nDim, nVar, c.correct, config);
+
+  Result res;
+  res.flux.resize(nEdge * nVar);
+  res.jac_i.assign(nEdge * nVar * nVar, 0.0);
+  res.jac_j.assign(nEdge * nVar * nVar, 0.0);
+  nNonPhysical = 0;
+
+  for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+    const size_t iPoint = data.node0[iEdge], jPoint = data.node1[iEdge];
+    const su2double* V_i = &data.prim[iPoint * nPrimVar];
+    const su2double* V_j = &data.prim[jPoint * nPrimVar];
+    const su2double* Coord_i = &data.coord[iPoint * nDim];
+    const su2double* Coord_j = &data.coord[jPoint * nDim];
+    const su2double* Normal = &data.normal[iEdge * nDim];
+
+    conv->SetNormal(Normal);
+
+    su2double Primitive_i[nPrimVar] = {0.0}, Primitive_j[nPrimVar] = {0.0};
+    if (!c.muscl) {
+      conv->SetPrimitive(V_i, V_j);
+    } else {
+      for (size_t iVar = 0; iVar < nRows; ++iVar) {
+        const su2double V_ij = V_j[iVar] - V_i[iVar];
+        su2double proj_i = 0.0, proj_j = 0.0;
+        for (size_t iDim = 0; iDim < nDim; ++iDim) {
+          proj_i += data.gradRecon[(iPoint * nRows + iVar) * nDim + iDim] * (Coord_j[iDim] - Coord_i[iDim]);
+          proj_j += data.gradRecon[(jPoint * nRows + iVar) * nDim + iDim] * (Coord_j[iDim] - Coord_i[iDim]);
+        }
+        proj_i = c.ramp * LimiterHelpers<>::umusclProjection(proj_i, V_ij, c.kappa);
+        proj_j = c.ramp * LimiterHelpers<>::umusclProjection(proj_j, V_ij, c.kappa);
+        su2double lim_i = 1.0, lim_j = 1.0;
+        if (c.limiter != LIMITER::NONE) {
+          lim_i = data.limiter[iPoint * nRows + iVar];
+          lim_j = data.limiter[jPoint * nRows + iVar];
+        }
+        lim_i *= 1 - data.outlier[iPoint] / 255.0;
+        lim_j *= 1 - data.outlier[jPoint] / 255.0;
+        Primitive_i[iVar] = V_i[iVar] + 0.5 * lim_i * proj_i;
+        Primitive_j[iVar] = V_j[iVar] - 0.5 * lim_j * proj_j;
+      }
+      const bool neg_i = (Primitive_i[nDim + 1] < 0.0) || (Primitive_i[nDim + 2] < 0.0);
+      const bool neg_j = (Primitive_j[nDim + 1] < 0.0) || (Primitive_j[nDim + 2] < 0.0);
+      const su2double R = sqrt(fabs(Primitive_j[nDim + 2] / Primitive_i[nDim + 2]));
+      su2double sq_vel = 0.0;
+      for (size_t iDim = 0; iDim < nDim; ++iDim) {
+        const su2double roeVelocity = (R * Primitive_j[iDim + 1] + Primitive_i[iDim + 1]) / (R + 1);
+        sq_vel += pow(roeVelocity, 2);
+      }
+      const su2double roeEnthalpy = (R * Primitive_j[nDim + 3] + Primitive_i[nDim + 3]) / (R + 1);
+      bool bad = ((1.4 - 1) * (roeEnthalpy - 0.5 * sq_vel) < 0.0) || neg_i || neg_j;
+
+      /*--- CFlowVariable::UpdateNonPhysicalEdgeCounter. ---*/
+      if (bad) data.counter[iEdge] = 21;
+      data.counter[iEdge] = std::max<int8_t>(0, data.counter[iEdge] - 1);
+      bad = data.counter[iEdge] > 0;
+      nNonPhysical += bad;
+
+      conv->SetPrimitive(bad ? V_i : Primitive_i, bad ? V_j : Primitive_j);
+    }
+    if (lowDiss) {
+      conv->SetDissipation(data.roeDissip[iPoint], data.roeDissip[jPoint]);
+      conv->SetSensor(data.sensor[iPoint], data.sensor[jPoint]);
+    }
+
+    const auto flux = conv->ComputeResidual(config);
+    for (size_t iVar = 0; iVar < nVar; ++iVar) {
+      res.flux[iEdge * nVar + iVar] = flux[iVar];
+      if (!c.implicit) continue;
+      for (size_t jVar = 0; jVar < nVar; ++jVar) {
+        res.jac_i[iEdge * nVar * nVar + iVar * nVar + jVar] = flux.jacobian_i[iVar][jVar];
+        res.jac_j[iEdge * nVar * nVar + iVar * nVar + jVar] = flux.jacobian_j[iVar][jVar];
+      }
+    }
+
+    if (!c.viscous) continue;
+    visc.SetCoord(Coord_i, Coord_j);
+    visc.SetNormal(Normal);
+    visc.SetPrimitive(V_i, V_j);
+    visc.SetPrimVarGradient(CMatrixView<const su2double>(&data.gradPrim[iPoint * nRows * nDim], nDim),
+                            CMatrixView<const su2double>(&data.gradPrim[jPoint * nRows * nDim], nDim));
+    visc.SetTau_Wall(-1.0, -1.0);
+    const auto viscous = visc.ComputeResidual(config);
+    for (size_t iVar = 0; iVar < nVar; ++iVar) {
+      res.flux[iEdge * nVar + iVar] -= viscous[iVar];
+      if (!c.implicit) continue;
+      for (size_t jVar = 0; jVar < nVar; ++jVar) {
+        res.jac_i[iEdge * nVar * nVar + iVar * nVar + jVar] -= viscous.jacobian_i[iVar][jVar];
+        res.jac_j[iEdge * nVar * nVar + iVar * nVar + jVar] -= viscous.jacobian_j[iVar][jVar];
+      }
+    }
+  }
+  return res;
+}
+
+/*--- The shared function on the host. ---*/
+template <size_t nDim, class Flux, class Terms>
+Result RunSlauHost(const ef::FlowParams& p, bool implicit, double ramp, const ef::FlowView& view, size_t nEdge) {
+  constexpr size_t nVar = nDim + 2;
+  Result res;
+  res.flux.resize(nEdge * nVar);
+  res.jac_i.assign(nEdge * nVar * nVar, 0.0);
+  res.jac_j.assign(nEdge * nVar * nVar, 0.0);
+  for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+    Vector<double, nVar> flux;
+    Matrix<double, nVar, nVar> jac_i, jac_j;
+    ef::scalarUpwindEdgeFlux<nDim, Flux, Terms>(iEdge, p, implicit, ramp, view, flux, jac_i, jac_j);
+    for (size_t iVar = 0; iVar < nVar; ++iVar) {
+      res.flux[iEdge * nVar + iVar] = flux(iVar);
+      if (!implicit) continue;
+      for (size_t jVar = 0; jVar < nVar; ++jVar) {
+        res.jac_i[iEdge * nVar * nVar + iVar * nVar + jVar] = jac_i(iVar, jVar);
+        res.jac_j[iEdge * nVar * nVar + iVar * nVar + jVar] = jac_j(iVar, jVar);
+      }
+    }
+  }
+  return res;
+}
+
+template <size_t nDim>
+void CheckSlau(const std::string& name, const SlauCase& c) {
+  constexpr size_t nVar = nDim + 2;
+  const size_t nEdge = 256, nPoint = 2 * nEdge;
+
+  std::stringstream options;
+  options << "SOLVER= " << (c.qcr ? "RANS\nKIND_TURB_MODEL= SA\nSA_OPTIONS= QCR2000" : "NAVIER_STOKES") << "\n";
+  options << "REYNOLDS_NUMBER= 1000\nCONV_NUM_METHOD_FLOW= " << (c.slau2 ? "SLAU2" : "SLAU") << "\n";
+  options << "USE_ACCURATE_FLUX_JACOBIANS= " << (c.accurate ? "YES" : "NO") << "\n";
+  const char* lowDissName[] = {"FD", "NTS", "NTS_DUCROS", "FD_DUCROS"};
+  if (c.lowDiss != NO_ROELOWDISS) {
+    const auto k = c.lowDiss == FD ? 0 : c.lowDiss == NTS ? 1 : c.lowDiss == NTS_DUCROS ? 2 : 3;
+    options << "ROE_LOW_DISSIPATION= " << lowDissName[k] << "\n";
+  }
+  std::streambuf* original = std::cout.rdbuf(nullptr);
+  std::unique_ptr<CConfig> config(new CConfig(options, SU2_COMPONENT::SU2_CFD, false));
+  std::cout.rdbuf(original);
+  config->SetKind_TimeIntScheme(c.implicit ? EULER_IMPLICIT : EULER_EXPLICIT);
+  REQUIRE(config->GetGamma() == 1.4);
+  REQUIRE(config->GetPrandtl_Turb() == 0.9);
+  REQUIRE(config->GetKind_RoeLowDiss() == c.lowDiss);
+
+  ef::FlowParams p;
+  p.gamma = 1.4;
+  p.gasConst = 287.058;
+  p.prandtlTurb = 0.9;
+  p.muscl = c.muscl;
+  p.limiterType = c.limiter;
+  p.umusclKappa = c.kappa;
+  p.roeLowDiss = c.lowDiss;
+  p.accurateJacobian = c.accurate;
+  p.correct = c.correct;
+  p.useSA_QCR = c.qcr;
+
+  Synthetic<nDim> data(nEdge, nPoint, 99 + nDim, true);
+  SlauStates(data);
+  /*--- No wall functions, as CConfig requires. ---*/
+  Synthetic<nDim> dataHost = data, dataDevice = data;
+
+  size_t nNonPhysical = 0;
+  const auto cpu = RunSlauCPU<nDim>(c, config.get(), data, nNonPhysical);
+  if (c.muscl) {
+    /*--- The regimes 6 and 7 must be non-physical, and not every edge. ---*/
+    CHECK(nNonPhysical >= nEdge / 8);
+    CHECK(nNonPhysical <= nEdge * 3 / 4);
+  }
+
+  Result host;
+  using NoTerms = ef::NoViscousTerms<nDim>;
+  auto runHost = [&](auto flux) {
+    using Flux = decltype(flux);
+    if (c.viscous) return RunSlauHost<nDim, Flux, ViscousTerms<nDim>>(p, c.implicit, c.ramp, dataHost.View(), nEdge);
+    return RunSlauHost<nDim, Flux, NoTerms>(p, c.implicit, c.ramp, dataHost.View(), nEdge);
+  };
+  host = c.slau2 ? runHost(ef::SLAUFlux<nDim, true>()) : runHost(ef::SLAUFlux<nDim, false>());
+
+  /*--- The kernel of the solver, one edge per pair of points, so the assembled entries are those of the edges. ---*/
+  std::vector<uint32_t> all(nEdge), toLower(nEdge);
+  std::iota(all.begin(), all.end(), 0u);
+  std::iota(toLower.begin(), toLower.end(), 0u);
+  ef_device::CEdgeFluxDevice device(nPoint, nEdge, dataDevice.node0.data(), dataDevice.node1.data(), toLower.data(),
+                                    {{all.data(), all.size()}});
+  DeviceCopy<double> dRes(std::vector<double>(nPoint * nVar, 7.0));
+  DeviceCopy<double> dDiag(std::vector<double>(nPoint * nVar * nVar, 7.0));
+  DeviceCopy<double> dLower(std::vector<double>(nEdge * nVar * nVar, 7.0));
+  DeviceCopy<double> dUpper(std::vector<double>(nEdge * nVar * nVar, 7.0));
+  ef_device::AssemblyTargets targets{dRes.get(), dDiag.get(), dLower.get(), dUpper.get(), nEdge, nEdge};
+  std::vector<double> massFlux(nEdge, -1.0);
+  const auto scheme = c.slau2 ? ef::FluxScheme::SLAU2 : ef::FluxScheme::SLAU;
+  REQUIRE(device.Compute(MakeSetup(nDim, scheme, c.viscous, p), c.implicit, c.ramp, ef::FlowView(), dataDevice.View(),
+                         targets, ef_device::ClearMode::ALL, massFlux.data()));
+
+  Result dev;
+  const auto res = dRes.Download();
+  dev.flux.resize(nEdge * nVar);
+  for (size_t iEdge = 0; iEdge < nEdge; ++iEdge) {
+    for (size_t iVar = 0; iVar < nVar; ++iVar) dev.flux[iEdge * nVar + iVar] = res[2 * iEdge * nVar + iVar];
+    CHECK(massFlux[iEdge] == res[2 * iEdge * nVar]);
+  }
+  dev.jac_j = dUpper.Download();
+  dev.jac_i = dLower.Download();
+  for (auto& x : dev.jac_i) x = -x;
+
+  auto jacDiff = [&](const Result& r) {
+    if (!c.implicit) return 0.0;
+    return std::max(Compare(cpu.jac_i, r.jac_i, nEdge).max, Compare(cpu.jac_j, r.jac_j, nEdge).max);
+  };
+  const double dFlux = Compare(cpu.flux, dev.flux, nEdge).max, dJac = jacDiff(dev);
+  const double hFlux = Compare(cpu.flux, host.flux, nEdge).max, hJac = jacDiff(host);
+
+  std::cout << std::scientific << std::setprecision(2) << (c.slau2 ? "SLAU2 " : "SLAU ") << nDim << "D " << name
+            << ": vs CNumerics max rel. diff, device flux " << dFlux << " jac " << dJac << ", host flux " << hFlux
+            << " jac " << hJac << ", non-physical edges " << nNonPhysical << "/" << nEdge << std::endl;
+
+  const double jacTolerance = c.accurate ? kToleranceFiniteDiff : kToleranceJacobian;
+  CHECK(dFlux <= kTolerance);
+  CHECK(hFlux <= kTolerance);
+  CHECK(dJac <= jacTolerance);
+  CHECK(hJac <= jacTolerance);
+  CHECK(data.counter == dataDevice.counter);
+  CHECK(data.counter == dataHost.counter);
+}
+
+template <size_t nDim>
+void CheckSlauAll() {
+  for (bool slau2 : {false, true}) {
+    for (bool accurate : {false, true}) {
+      const std::string jac = accurate ? " accurate Jac." : "";
+      SlauCase c;
+      c.slau2 = slau2;
+      c.accurate = accurate;
+      CheckSlau<nDim>("first order" + jac, c);
+      c.viscous = true;
+      CheckSlau<nDim>("first order viscous" + jac, c);
+      c.muscl = true;
+      c.limiter = LIMITER::VENKATAKRISHNAN;
+      c.kappa = 0.25;
+      c.ramp = 0.9;
+      CheckSlau<nDim>("MUSCL limited viscous" + jac, c);
+      c.limiter = LIMITER::NONE;
+      c.viscous = false;
+      CheckSlau<nDim>("MUSCL" + jac, c);
+      for (auto type : {FD, FD_DUCROS, NTS, NTS_DUCROS}) {
+        c.lowDiss = type;
+        c.viscous = true;
+        CheckSlau<nDim>("MUSCL low diss. " + std::to_string(type) + jac, c);
+      }
+    }
+    SlauCase c;
+    c.slau2 = slau2;
+    c.viscous = true;
+    c.implicit = false;
+    c.muscl = true;
+    CheckSlau<nDim>("explicit", c);
+    c.implicit = true;
+    c.correct = false;
+    c.qcr = true;
+    CheckSlau<nDim>("QCR, no gradient correction", c);
+  }
+}
+
 }  // namespace
+
+TEST_CASE("SLAU and SLAU2 edge flux against the CPU numerics, 2D", "[CUDA]") { CheckSlauAll<2>(); }
+
+TEST_CASE("SLAU and SLAU2 edge flux against the CPU numerics, 3D", "[CUDA]") { CheckSlauAll<3>(); }
 
 TEST_CASE("Compressible flow edge fluxes on the GPU, 2D", "[CUDA]") { CheckAll<2>(); }
 
@@ -751,10 +1127,17 @@ TEST_CASE("Edge kernel of the flow on the GPU, assembly with colors, 3D", "[CUDA
 TEST_CASE("Edge kernel of the flow on the GPU, schemes without a kernel", "[CUDA]") {
   auto setup = MakeSetup(2, ef::FluxScheme::ROE, false, BaseParams());
   for (auto scheme : {ef::FluxScheme::ROE, ef::FluxScheme::MSW, ef::FluxScheme::JST, ef::FluxScheme::JST_KE,
-                      ef::FluxScheme::JST_MAT, ef::FluxScheme::LAX}) {
+                      ef::FluxScheme::JST_MAT, ef::FluxScheme::LAX, ef::FluxScheme::SLAU, ef::FluxScheme::SLAU2}) {
     setup.scheme = scheme;
     CHECK(ef_device::CEdgeFluxDevice::HasKernel(setup));
   }
+  /*--- The kernel of SLAU has no edge limiter. ---*/
+  setup.scheme = ef::FluxScheme::SLAU2;
+  setup.params.muscl = true;
+  setup.params.limiterType = LIMITER::VAN_ALBADA_EDGE;
+  CHECK_FALSE(ef_device::CEdgeFluxDevice::HasKernel(setup));
+  setup.params.muscl = false;
+  CHECK(ef_device::CEdgeFluxDevice::HasKernel(setup));
   /*--- A scheme of the host that the device does not know, and a dimension that it does not have. ---*/
   setup.scheme = static_cast<ef::FluxScheme>(99);
   CHECK_FALSE(ef_device::CEdgeFluxDevice::HasKernel(setup));
