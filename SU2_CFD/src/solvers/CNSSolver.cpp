@@ -135,6 +135,10 @@ void CNSSolver::Preprocessing(CGeometry *geometry, CSolver **solver_container, C
   if ((Output && hostVorticity) || config->GetVorticityConfinement()) {
     ComputeVorticityAndStrainMag(*config, geometry, iMesh);
   }
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (FLUXES) with ROE_LOW_DISSIPATION: the device keeps its own, updated at the same places. ---*/
+  if (Output) DeviceRoeVorticityStrain();
+#endif
 
   /*--- Compute the TauWall from the wall functions ---*/
 

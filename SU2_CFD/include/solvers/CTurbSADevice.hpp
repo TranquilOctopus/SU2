@@ -56,6 +56,7 @@
 #include <vector>
 
 #include "CScalarTurbDevice.hpp"
+#include "../numerics/turbulent/turb_sa_des.hpp"
 #include "../numerics/turbulent/turb_sa_edge_flux_gpu.hpp"
 
 namespace sa_gpu {
@@ -161,6 +162,39 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
    */
   bool ComputeEdgeResidual(const FlowInputs& flow, const EdgeInputs& edge, const ef_device::AssemblyTargets& targets,
                            ef_device::ClearMode clear);
+
+  /*!
+   * \brief Hybrid RANS/LES (HYBRID_RANSLES): from this call on the distance of the source is the length scale of
+   *        ComputeDESLengthScale (zero until then) with zero roughness, as CTurbSASolver::Source_Residual does. The
+   *        eddy viscosity keeps the wall distance.
+   * \param[in] params - Model and settings.
+   * \param[in] maxLength - Host array (nPoint values), CPoint::GetMaxLength, uploaded once.
+   */
+  void EnableDES(const sa_des::Params& params, const double* maxLength);
+
+  /*!
+   * \brief What CTurbSASolver::Preprocessing does after CommonPreprocessing: the vortex tilting of all the points
+   *        (SA_EDDES), the length scale and LES mode of the domain points and the halo exchange of the length scale.
+   *        The previous values are kept (DownloadPreviousDES). Reads the velocity gradient, density and laminar
+   *        viscosity of the flow, the vorticity (ComputeVorticityStrain first) and the eddy viscosity of the device.
+   */
+  void ComputeDESLengthScale(const FlowInputs& flow);
+
+  /*!
+   * \brief The length scale and LES mode (nPoint values each) before the last ComputeDESLengthScale: those that the
+   *        flow solver of the CPU holds after its last evaluation of the primitives.
+   */
+  void DownloadPreviousDES(double* lengthScale, double* lesMode);
+
+  /*! \brief Length scale of the host to the device (SU2_GPU_CHECK_TURB). */
+  void UploadLengthScale(const double* host);
+
+  /*! \brief Eddy viscosity of the host to the device: the length scale of the first iteration reads it. */
+  void UploadEddyViscosity(const double* host);
+
+  const double* LengthScale() const;   /*!< \brief Device arrays (nPoint values), null without EnableDES. */
+  const double* LESMode() const;
+  const double* VortexTilting() const; /*!< \brief Null unless SA_EDDES. */
 
   /*! \brief Source term of the domain points: residual -= source, diagonal -= d source / d nu tilde (if implicit). */
   void ComputeSourceResidual(const FlowInputs& flow, bool implicit, const ef_device::AssemblyTargets& targets);

@@ -61,6 +61,7 @@ if get_option('enable-cuda')
                           'SU2_CFD/flow_state_gpu.cpp',
                           'SU2_CFD/flow_inc_gpu.cpp',
                           'SU2_CFD/unsteady_gpu.cpp',
+                          'SU2_CFD/des_gpu.cpp',
                           'SU2_CFD/mg_device_gpu.cpp'])
   su2_cuda_test_args = ['-DSU2_GPU_CHECK_STALE']
   foreach arg : su2_cpp_args

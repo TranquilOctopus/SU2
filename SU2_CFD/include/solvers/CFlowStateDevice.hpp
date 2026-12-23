@@ -356,6 +356,36 @@ class CFlowStateDevice {
   /*! \brief Undivided Laplacian (CEulerSolver::SetUndivided_Laplacian) of the domain points and its halo exchange. */
   void ComputeLaplacian(const double* solution, const double* primitives);
 
+  /*!
+   * \brief Low dissipation Roe schemes (ROE_LOW_DISSIPATION), compressible: the data of the kernels, once. The
+   *        coefficient, the vorticity and the strain rate are zero until they are computed.
+   * \param[in] kind - FD, NTS or one of them with the Ducros sensor.
+   * \param[in] constDES - DES_CONST (NTS).
+   * \param[in] invTimeScale - Freestream velocity over the reference length (NTS).
+   * \param[in] wallDistance, maxLength - Host arrays (nPoint values) of the geometry of this grid level.
+   */
+  void EnableRoeDissipation(ENUM_ROELOWDISS kind, double constDES, double invTimeScale, const double* wallDistance,
+                            const double* maxLength);
+
+  /*!
+   * \brief Vorticity and strain rate of all the points for ComputeRoeDissipation, when the CPU computes those of the
+   *        flow (the preprocessing of the output).
+   * \param[in] gradient - Device gradient of the primitives (rows of ld values), or nullptr for zero.
+   */
+  void ComputeVorticityStrain(const double* gradient, size_t ld);
+
+  /*!
+   * \brief The dissipation coefficient of all the points (CNSSolver::SetRoe_Dissipation) and, with Ducros, the sensor
+   *        of the domain points and its halo exchange (CEulerSolver::SetUpwind_Ducros_Sensor). The CPU calls both
+   *        before the gradients of a preprocessing, the gradient is the one of the previous preprocessing.
+   */
+  void ComputeRoeDissipation(const double* solution, const double* primitives, const double* gradient, size_t ld);
+
+  const double* RoeDissipation() const; /*!< \brief Device array (nPoint values), null without EnableRoeDissipation. */
+
+  /*! \brief The coefficient of all the points to the host (output). */
+  void DownloadRoeDissipation(double* host);
+
   const double* Lambda() const;     /*!< \brief Spectral radius of the points (JST). */
   const double* Sensor() const;     /*!< \brief Pressure sensor of the points (JST). */
   const double* Laplacian() const;  /*!< \brief Undivided Laplacian of the points (JST), nVar columns. */

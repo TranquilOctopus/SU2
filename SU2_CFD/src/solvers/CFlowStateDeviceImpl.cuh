@@ -174,6 +174,10 @@ struct CFlowStateDevice::Impl {
   DevArray<double> turbRelaxation;  // of a turbulence model of the host (CFL adaption), allocated on first use
   bool localCFLAdapted = false;     // the device CFL numbers are newer than the host ones (CFL adaption)
   DevArray<double> lambda, sensor, laplacian;
+  /*--- Low dissipation Roe schemes. ---*/
+  ENUM_ROELOWDISS roeKind = NO_ROELOWDISS;
+  double roeConstDES = 0.0, roeInvTimeScale = 0.0;
+  DevArray<double> roeDissipation, roeWallDist, roeMaxLength, vorticity, strain;
   /*--- Time levels of the dual time stepping, allocated by the first upload. ---*/
   DevArray<double> solutionTimeN, solutionTimeN1, densityTimeN, densityTimeN1;
   bool timeLevelsCurrent = false;

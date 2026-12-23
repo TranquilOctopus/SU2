@@ -279,6 +279,63 @@ void LaunchGhost(const GhostArgs& a) {
   gpuErrChk(cudaGetLastError());
 }
 
+/*============================================================================================================
+ * Hybrid RANS/LES.
+ *============================================================================================================*/
+
+struct DESArgs {
+  sa_des::Params par;
+  unsigned nDim;
+  size_t nPoint;
+  PrimIdx idx;
+  const double* prim;
+  size_t primLd;
+  const double* gradPrim;
+  size_t gradLd;
+  const double* vorticity;
+  const double* muT;
+  const double* wallDistance;
+  const double* maxLength;
+  const CGeometryDevice::PointIdx* nbrOuter;
+  const CGeometryDevice::PointIdx* nbrIdx;
+  const double* coord;
+  size_t coordLd;
+  double* vortexTilting;
+  double* lengthScale;
+  double* lesMode;
+
+  __device__ VelGrad Gradient(size_t iPoint) const {
+    return {gradPrim + iPoint * gradLd + static_cast<size_t>(idx.velocity) * nDim, nDim};
+  }
+};
+
+__global__ void VortexTiltingKernel(DESArgs a) {
+  const size_t iPoint = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (iPoint >= a.nPoint) return;
+  a.vortexTilting[iPoint] = sa_des::VortexTilting(a.nDim, a.Gradient(iPoint), a.vorticity + 3 * iPoint, a.muT[iPoint],
+                                                  a.prim[iPoint * a.primLd + a.idx.laminarViscosity]);
+}
+
+__global__ void LengthScaleKernel(DESArgs a) {
+  const size_t iPoint = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (iPoint >= a.nPoint) return;
+
+  sa_des::PointData p;
+  p.iPoint = iPoint;
+  p.nDim = a.nDim;
+  p.wallDistance = a.wallDistance[iPoint];
+  p.maxLength = a.maxLength[iPoint];
+  p.density = a.prim[iPoint * a.primLd + a.idx.density];
+  p.laminarViscosity = a.prim[iPoint * a.primLd + a.idx.laminarViscosity];
+  p.eddyViscosity = a.muT[iPoint];
+  p.vorticity = a.vorticity + 3 * iPoint;
+
+  const auto begin = a.nbrOuter[iPoint];
+  sa_des::LengthScale(a.par, p, a.Gradient(iPoint), a.nbrIdx + begin,
+                      static_cast<unsigned long>(a.nbrOuter[iPoint + 1] - begin), a.coord, a.coordLd, a.vortexTilting,
+                      a.lengthScale[iPoint], a.lesMode[iPoint]);
+}
+
 }  // namespace
 
 /*============================================================================================================
@@ -288,6 +345,9 @@ void LaunchGhost(const GhostArgs& a) {
 struct CTurbSADevice::SAImpl {
   Setup setup;
   DevBuf<double> sourceDist, roughness;
+  bool des = false;
+  sa_des::Params desParams;
+  DevBuf<double> maxLength, lengthScale, lesMode, prevLengthScale, prevLesMode, vortexTilting, zeroRoughness;
 };
 
 namespace {
@@ -319,9 +379,82 @@ CTurbSADevice::CTurbSADevice(const CGeometryDevice& geometry, const Setup& setup
 
 CTurbSADevice::~CTurbSADevice() = default;
 
+void CTurbSADevice::EnableDES(const sa_des::Params& params, const double* maxLength) {
+  const size_t nPoint = impl->nPoint;
+  sa->des = true;
+  sa->desParams = params;
+  sa->maxLength.Upload(maxLength, nPoint);
+  for (auto* buffer : {&sa->lengthScale, &sa->lesMode, &sa->prevLengthScale, &sa->prevLesMode, &sa->zeroRoughness}) {
+    buffer->Reserve(nPoint);
+    buffer->Zero();
+  }
+  if (params.kind == SA_EDDES) {
+    sa->vortexTilting.Reserve(nPoint);
+    sa->vortexTilting.Zero();
+  }
+}
+
+void CTurbSADevice::ComputeDESLengthScale(const FlowInputs& flow) {
+  auto& s = *impl;
+  if (!sa->des) throw std::logic_error("CTurbSADevice::ComputeDESLengthScale: EnableDES was not called.");
+  if (s.nPoint == 0) return;
+  const size_t bytes = s.nPoint * sizeof(double);
+  gpuErrChk(cudaMemcpy(sa->prevLengthScale.Get(), sa->lengthScale.Get(), bytes, cudaMemcpyDeviceToDevice));
+  gpuErrChk(cudaMemcpy(sa->prevLesMode.Get(), sa->lesMode.Get(), bytes, cudaMemcpyDeviceToDevice));
+
+  const auto geom = s.geometry.GetGeomView();
+  DESArgs a;
+  a.par = sa->desParams;
+  a.nDim = static_cast<unsigned>(s.nDim);
+  a.nPoint = s.nPoint;
+  a.idx = s.idx;
+  a.prim = flow.primitives.ptr;
+  a.primLd = flow.primitives.ld;
+  a.gradPrim = flow.gradPrim.ptr;
+  a.gradLd = flow.gradPrim.ld;
+  a.vorticity = s.vorticity.Get();
+  a.muT = s.muT.Get();
+  a.wallDistance = s.wallDist.Get();
+  a.maxLength = sa->maxLength.Get();
+  a.nbrOuter = geom.nbrOuter;
+  a.nbrIdx = geom.nbrIdx;
+  a.coord = geom.coord;
+  a.coordLd = geom.coordLd;
+  a.vortexTilting = sa->vortexTilting.Get();
+  a.lengthScale = sa->lengthScale.Get();
+  a.lesMode = sa->lesMode.Get();
+
+  if (a.par.kind == SA_EDDES) {
+    VortexTiltingKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(a);
+    gpuErrChk(cudaGetLastError());
+  }
+  a.nPoint = s.nPointDomain;
+  if (s.nPointDomain > 0) {
+    LengthScaleKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(a);
+    gpuErrChk(cudaGetLastError());
+  }
+  gpuErrChk(cudaDeviceSynchronize());
+  s.geometry.GetHalo().Exchange(sa->lengthScale.Get(), 1, 1);
+}
+
+void CTurbSADevice::DownloadPreviousDES(double* lengthScale, double* lesMode) {
+  DownloadArray(lengthScale, sa->prevLengthScale.Get(), impl->nPoint * sizeof(double));
+  DownloadArray(lesMode, sa->prevLesMode.Get(), impl->nPoint * sizeof(double));
+}
+
+void CTurbSADevice::UploadLengthScale(const double* host) { sa->lengthScale.Upload(host, impl->nPoint); }
+void CTurbSADevice::UploadEddyViscosity(const double* host) { impl->muT.Upload(host, impl->nPoint); }
+
+const double* CTurbSADevice::LengthScale() const { return sa->lengthScale.Get(); }
+const double* CTurbSADevice::LESMode() const { return sa->lesMode.Get(); }
+const double* CTurbSADevice::VortexTilting() const { return sa->vortexTilting.Get(); }
+
 const Setup& CTurbSADevice::GetSetup() const { return sa->setup; }
 const double* CTurbSADevice::SourceDistance() const { return sa->sourceDist.Get(); }
-size_t CTurbSADevice::BytesUploaded() const { return Base::BytesUploaded() + sa->sourceDist.Uploaded() + sa->roughness.Uploaded(); }
+size_t CTurbSADevice::BytesUploaded() const {
+  return Base::BytesUploaded() + sa->sourceDist.Uploaded() + sa->roughness.Uploaded() + sa->maxLength.Uploaded() +
+         sa->lengthScale.Uploaded();
+}
 
 ResidualNorm CTurbSADevice::PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual, double* increment) {
   return Base::PrepareImplicitSystem(diagonal, residual, increment)[0];
@@ -397,6 +530,11 @@ void CTurbSADevice::ComputeSourceResidual(const FlowInputs& flow, bool implicit,
                s.solution.Get(), flow.primitives.ptr, flow.primitives.ld, flow.gradPrim.ptr, flow.gradPrim.ld,
                sa->sourceDist.Get(), sa->roughness.Get(), s.strain.Get(), s.vorticity.Get(), s.gradient.Get(),
                geom.volume, targets.residual, targets.diagonal};
+  /*--- Hybrid RANS/LES: the length scale is the distance, and the host does not set a roughness. ---*/
+  if (sa->des) {
+    a.dist = sa->lengthScale.Get();
+    a.roughness = sa->zeroRoughness.Get();
+  }
   s.Timed(s.times.source, [&] {
     if (sa->setup.ft2) {
       DispatchSource<detail::ft2::Nonzero>(sa->setup.variant, a);

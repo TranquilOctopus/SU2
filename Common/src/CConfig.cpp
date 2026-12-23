@@ -6098,8 +6098,10 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                                Kind_Centered_Flow == CENTERED::JST_MAT || Kind_Centered_Flow == CENTERED::LAX)))) {
       reason = "only the ROE, MSW, JST, JST_KE, JST_MAT and LAX convective schemes (CONV_NUM_METHOD_FLOW) have a GPU "
                "kernel.";
-    } else if (compressible && upwind && Kind_Upwind_Flow == UPWIND::ROE && Kind_RoeLowDiss != NO_ROELOWDISS) {
-      reason = "the low dissipation Roe schemes (ROE_LOW_DISSIPATION) are not supported.";
+    } else if (compressible && !viscousFlow && upwind && Kind_Upwind_Flow == UPWIND::ROE &&
+               Kind_RoeLowDiss != NO_ROELOWDISS) {
+      reason = "the low dissipation Roe schemes (ROE_LOW_DISSIPATION) need SOLVER= NAVIER_STOKES or RANS (the CPU "
+               "cannot run them with the Euler solver either).";
     } else if (PyCustomSource) {
       reason = "PYTHON_CUSTOM_SOURCE= YES is not supported (the custom source is added to the residual on the host, "
                "only the rows of the boundary points reach the device, the interior source would be lost).";
@@ -6116,7 +6118,13 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       reason = "SA_OPTIONS= QCR2000 is not supported for the incompressible solver (its edge kernel does not have it).";
     } else if (incompressible && Kind_Turb_Model == TURB_MODEL::SST && GetSSTParsedOptions().uq) {
       reason = "the uncertainty quantification of SST (SST_OPTIONS= UQ) is not supported for the incompressible solver.";
-    } else if (incompressible && SBSParam.StochasticBackscatter) {
+    } else if (compressible && upwind && Kind_Upwind_Flow == UPWIND::ROE && nMGLevels != 0 &&
+               (Kind_RoeLowDiss == NTS || Kind_RoeLowDiss == NTS_DUCROS)) {
+      /*--- The maximum edge length is zero on the coarse levels: the coefficient is 0/0 where there is no vorticity,
+       *    and the maximum of the edge loop of the GPU would drop the NaN that stops the CPU. ---*/
+      reason = "ROE_LOW_DISSIPATION= NTS and NTS_DUCROS with MGLEVEL > 0 are not supported (the CPU diverges on the "
+               "coarse levels).";
+    } else if (SBSParam.StochasticBackscatter) {
       reason = "STOCHASTIC_BACKSCATTER= YES is not supported.";
     } else if (compressible && (Axisymmetric || Rotating_Frame || Body_Force || GravityForce || VorticityConfinement ||
                                 Radiation || Wind_Gust)) {
@@ -6156,8 +6164,12 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                !(incompressible && Kind_ConductivityModel == CONDUCTIVITYMODEL::POLYNOMIAL)) {
       reason = "only the constant and constant Prandtl conductivity models (and, for the incompressible solvers, the "
                "polynomial one) are supported (CONDUCTIVITY_MODEL).";
-    } else if (Kind_Trans_Model != TURB_TRANS_MODEL::NONE || Kind_HybridRANSLES != NO_HYBRIDRANSLES) {
-      reason = "transition models and hybrid RANS/LES are not supported.";
+    } else if (Kind_Trans_Model != TURB_TRANS_MODEL::NONE) {
+      reason = "transition models are not supported.";
+    } else if (Kind_HybridRANSLES != NO_HYBRIDRANSLES &&
+               ((Kind_Solver != MAIN_SOLVER::RANS && Kind_Solver != MAIN_SOLVER::INC_RANS) ||
+                Kind_Turb_Model != TURB_MODEL::SA)) {
+      reason = "hybrid RANS/LES (HYBRID_RANSLES) is supported with the RANS solvers and KIND_TURB_MODEL= SA.";
     } else if (Kind_Species_Model != SPECIES_MODEL::NONE || Weakly_Coupled_Heat) {
       reason = "species transport and the weakly coupled heat equation are not supported.";
     } else if (Fixed_CL_Mode) {
@@ -6221,8 +6233,10 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       reason = "the uncertainty quantification of SST (SST_OPTIONS= UQ) is not supported.";
     } else if (modelSST && (GetBoolTurbomachinery() || GetBoolMixingPlaneInterface() || nMarker_Fluid_InterfaceBound > 0)) {
       reason = "SST with turbomachinery, mixing planes or fluid interfaces is not supported.";
-    } else if (Kind_HybridRANSLES != NO_HYBRIDRANSLES || SBSParam.StochasticBackscatter) {
-      reason = "hybrid RANS/LES (DES, SA_EDDES, stochastic backscatter) is not supported.";
+    } else if (SBSParam.StochasticBackscatter) {
+      reason = "STOCHASTIC_BACKSCATTER= YES is not supported.";
+    } else if (Kind_HybridRANSLES != NO_HYBRIDRANSLES && !modelSA) {
+      reason = "hybrid RANS/LES (HYBRID_RANSLES) is supported with KIND_TURB_MODEL= SA.";
     } else if (Kind_Trans_Model != TURB_TRANS_MODEL::NONE) {
       reason = "transition models are not supported.";
     } else if (Wall_Functions) {

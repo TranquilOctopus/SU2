@@ -66,7 +66,7 @@ bool CTurbSASolver::DeviceSupported(const CGeometry* geometry, const CConfig* co
 
   if (nVar != 1) why = "stochastic backscatter (more than one equation)";
   else if (geometry->GetnDim() != 2 && geometry->GetnDim() != 3) why = "only 2D and 3D";
-  else if (config->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES) why = "hybrid RANS/LES";
+  else if (config->GetSBSParam().StochasticBackscatter) why = "stochastic backscatter";
   else if (config->GetKind_Trans_Model() != TURB_TRANS_MODEL::NONE) why = "transition models";
   else if (sa.comp || sa.bc) why = "the compressibility correction and the BC transition model";
   else if (sa.version != SA_OPTIONS::NONE && sa.version != SA_OPTIONS::NEG && sa.version != SA_OPTIONS::EDW) why = "SA version";
@@ -129,6 +129,18 @@ void CTurbSASolver::InitDeviceSA(const CGeometry* geometry, const CConfig* confi
                                            geometry->edges->GetNodePtr(1), edgeToLower, colors, wallDistance.data(),
                                            roughness.data(), config->GetReconstructionGradientRequired()));
   deviceSA->SetTiming(sa_gpu::TurbTimingRequested());
+  if (config->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES) {
+    sa_des::Params des;
+    des.kind = config->GetKind_HybridRANSLES();
+    des.constDES = SU2_TYPE::GetValue(config->GetConst_DES());
+    des.filterWidth = SU2_TYPE::GetValue(config->GetLES_FilterWidth());
+    des.enforceLES = config->GetEnforceLES();
+    std::vector<double> maxLength(nPoint_);
+    for (size_t iPoint = 0; iPoint < nPoint_; ++iPoint) {
+      maxLength[iPoint] = SU2_TYPE::GetValue(geometry->nodes->GetMaxLength(iPoint));
+    }
+    deviceSA->EnableDES(des, maxLength.data());
+  }
   StartupProfile::Mark("SA device setup");
 
   if (rank == MASTER_NODE) {
@@ -184,6 +196,15 @@ bool CTurbSASolver::ResidualOnDevice(CGeometry* geometry, CSolver** solver_conta
   auto& device = *deviceSA;
   const auto& geomDevice = geometry->GetDevice(config);
   const size_t nDim_ = geometry->GetnDim();
+
+  /*--- Hybrid RANS/LES: the check compares the source with the length scale of the host. ---*/
+  if (config->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES) {
+    std::vector<double> lengthScale(geometry->GetnPoint());
+    for (size_t iPoint = 0; iPoint < lengthScale.size(); ++iPoint) {
+      lengthScale[iPoint] = SU2_TYPE::GetValue(nodes->GetDES_LengthScale(iPoint));
+    }
+    device.UploadLengthScale(lengthScale.data());
+  }
 
   auto* flowSolver = solver_container[FLOW_SOL];
   auto* flowNodes = su2staticcast_p<CFlowVariable*>(flowSolver->GetNodes());
@@ -447,6 +468,8 @@ void CTurbSASolver::StartDeviceRun(CGeometry* geometry, CSolver** solver_contain
 
   /*--- The solution of the host (initial or restart) is the first one on the device. ---*/
   deviceSA->UploadSolution(nodes->GetSolution().data());
+  /*--- The DES length scale of the first iteration reads the eddy viscosity of that solution. ---*/
+  if (config->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES) deviceSA->UploadEddyViscosity(nodes->GetmuTData());
 
   if (rank == MASTER_NODE) {
     std::cout << "CUDA_OFFLOAD: the SA model of the finest grid runs on the GPU (gradients, limiter, edge fluxes, source, "
@@ -491,6 +514,25 @@ void CTurbSASolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_co
 
   /*--- Vorticity and strain rate of the flow (the host does not compute them with the model on the device). ---*/
   device.ComputeVorticityStrain(deviceFlow);
+
+  if (config->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES) device.ComputeDESLengthScale(deviceFlow);
+}
+
+void CTurbSASolver::ProvideDESToFlowNodes(CSolver** solver_container) {
+  auto* flowSolver = solver_container[FLOW_SOL];
+  if (flowSolver->GetFlowStateDevice() == nullptr) return;
+
+  /*--- CUDA_OFFLOAD= (FLUXES): the evaluation of the primitives on the device does not copy the length scale and the
+   *    LES mode to the flow nodes (only the output reads them), as CNSSolver::SetPrimitive_Variables does. Those of
+   *    the last evaluation of the primitives are the ones that are about to be overwritten here. ---*/
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    auto* flowNodes = flowSolver->GetNodes();
+    for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
+      flowNodes->SetDES_LengthScale(iPoint, nodes->GetDES_LengthScale(iPoint));
+      flowNodes->SetLES_Mode(iPoint, nodes->GetLES_Mode(iPoint));
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
 
 void CTurbSASolver::DeviceGhostBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config,
@@ -746,6 +788,21 @@ void CTurbSASolver::SyncHostFlowState(const CConfig* config) {
         auto* v = flowNodes->GetVorticity(iPoint);
         for (size_t k = 0; k < 3; ++k) v[k] = vorticity[3 * iPoint + k];
         flowNodes->GetStrainMag()(iPoint) = strain[iPoint];
+      }
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+
+  /*--- Hybrid RANS/LES: the length scale and the LES mode of the flow nodes, those of the last evaluation of the
+   *    primitives (the ones before the last preprocessing of the model), see ProvideDESToFlowNodes. ---*/
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    if (deviceFlowSolver != nullptr && config->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES) {
+      auto* flowNodes = deviceFlowSolver->GetNodes();
+      std::vector<double> lengthScale(nPoint), lesMode(nPoint);
+      deviceSA->DownloadPreviousDES(lengthScale.data(), lesMode.data());
+      for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
+        flowNodes->SetDES_LengthScale(iPoint, lengthScale[iPoint]);
+        flowNodes->SetLES_Mode(iPoint, lesMode[iPoint]);
       }
     }
   }

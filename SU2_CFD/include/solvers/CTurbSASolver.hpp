@@ -107,6 +107,10 @@ private:
   /*! \brief CTurbSASolver::Preprocessing on the device: gradients, limiter, flow data, local CFL, vorticity. */
   void DevicePreprocessing(CGeometry* geometry, CSolver** solver_container, CConfig* config);
 
+  /*! \brief Hybrid RANS/LES with the model on the host and the flow state on the device: the length scale and LES mode
+   *         of the flow nodes (output), before the new length scale replaces those of the model. */
+  void ProvideDESToFlowNodes(CSolver** solver_container);
+
   /*! \brief Far field, inlet and outlet: the flux against the ghost state, as BoundaryFluxResidual does. */
   void DeviceGhostBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short val_marker,
                            sa_gpu::GhostKind kind);

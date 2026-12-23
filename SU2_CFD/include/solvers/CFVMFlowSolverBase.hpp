@@ -438,6 +438,13 @@ class CFVMFlowSolverBase : public CSolver {
    */
   void DeviceCommonPreprocessing(CGeometry* geometry, CSolver** solvers, CConfig* config, bool output);
 
+  /*! \brief The device gradient of the primitives (null before the first one), and the length of its rows. */
+  const double* DeviceGradientPrimitive(size_t& rowLength);
+
+  /*! \brief Low dissipation Roe schemes: the vorticity and strain rate of the device flow state, where the CPU computes
+   *         those of the flow (the preprocessing of the output). */
+  void DeviceRoeVorticityStrain();
+
   /*!
    * \brief The update of the explicit schemes (explicit Euler, multi-stage Runge-Kutta) on the device: the host
    *        results at the boundary points (residual rows, old solution of the points where the strong boundary

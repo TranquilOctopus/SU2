@@ -2181,6 +2181,10 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
   if (resident && flowState) {
     deviceView.lambda = {flowState->Lambda()};
     deviceView.sensor = {flowState->Sensor()};
+    if (flowState->RoeDissipation() != nullptr) {
+      deviceView.roeDissip = {flowState->RoeDissipation()};
+      hostView.roeDissip = {};
+    }
     deviceView.undivLaplacian = {flowState->Laplacian(), static_cast<size_t>(nVar)};
     hostView.lambda = {};
     hostView.sensor = {};
@@ -2350,6 +2354,19 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
 
   flowState.reset(new flow_gpu::CFlowStateDevice(geomDevice, setup, physicalBoundary, stateRows, residualRows, walls,
                                                  projected));
+  /*--- Low dissipation Roe schemes (compressible, viscous, see CConfig). ---*/
+  if (R != ENUM_REGIME::INCOMPRESSIBLE && config->GetKind_RoeLowDiss() != NO_ROELOWDISS &&
+      config->GetKind_Upwind_Flow() == UPWIND::ROE) {
+    std::vector<double> wallDistance(nPoint), maxLength(nPoint);
+    for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
+      wallDistance[iPoint] = SU2_TYPE::GetValue(geometry->nodes->GetWall_Distance(iPoint));
+      maxLength[iPoint] = SU2_TYPE::GetValue(geometry->nodes->GetMaxLength(iPoint));
+    }
+    flowState->EnableRoeDissipation(static_cast<ENUM_ROELOWDISS>(config->GetKind_RoeLowDiss()),
+                                    SU2_TYPE::GetValue(config->GetConst_DES()),
+                                    SU2_TYPE::GetValue(config->GetModVel_FreeStream() / config->GetRefLength()),
+                                    wallDistance.data(), maxLength.data());
+  }
   StartupProfile::Mark("flow state on the device");
   /*--- The explicit schemes have no matrix. ---*/
   if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) Jacobian.SetBoundaryJoin(projected, deleted, added);
@@ -2469,6 +2486,14 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
       config->SetNonphysical_Points(ErrorCounter);
     }
 
+    /*--- Low dissipation Roe schemes, as CEulerSolver::CommonPreprocessing: after the primitives and before the new
+     *    gradients, so with the gradient of the previous preprocessing. ---*/
+    if (flowState->RoeDissipation() != nullptr) {
+      size_t rowLength = 0;
+      const double* gradient = DeviceGradientPrimitive(rowLength);
+      flowState->ComputeRoeDissipation(d.solution.DeviceRead(), d.primitives.DeviceRead(), gradient, rowLength);
+    }
+
     /*--- The data that the numerics of the scheme read besides the primitives (CommonPreprocessing): the spectral
      *    radius of the centered schemes (not JST_MAT, which scales with the eigenvalues of the edge, on the finest
      *    grid), the pressure sensor of the JST family and of MSW (a different one), and the undivided Laplacian of
@@ -2513,6 +2538,27 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
     if (implicit) Jacobian.SetValDiagonalZero();
     else {SU2_OMP_BARRIER}
   }
+}
+
+template <class V, ENUM_REGIME R>
+const double* CFVMFlowSolverBase<V, R>::DeviceGradientPrimitive(size_t& rowLength) {
+  const auto& gradient = nodes->GetGradient_Primitive();
+  rowLength = gradient.rows() * nDim;
+  auto& mirror = deviceData->gradient[0];
+  if (!mirror.IsAttached() || mirror.HostData() != gradient.data()) return nullptr;
+  mirror.ToDevice();
+  return mirror.DeviceRead();
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::DeviceRoeVorticityStrain() {
+  if (!flowState || flowState->RoeDissipation() == nullptr) return;
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    size_t rowLength = 0;
+    const double* gradient = DeviceGradientPrimitive(rowLength);
+    flowState->ComputeVorticityStrain(gradient, rowLength);
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
 
 template <class V, ENUM_REGIME R>
@@ -2902,6 +2948,12 @@ void CFVMFlowSolverBase<V, R>::SyncHostFlowState(const CConfig* config) {
       d.gradient[0].ToHost();
       d.gradient[1].ToHost();
       d.limiter.ToHost();
+    }
+    /*--- ROE_DISSIPATION of the volume output. ---*/
+    if (flowState->RoeDissipation() != nullptr) {
+      std::vector<double> dissipation(nPoint);
+      flowState->DownloadRoeDissipation(dissipation.data());
+      for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) nodes->SetRoe_Dissipation(iPoint, dissipation[iPoint]);
     }
     flowState->DownloadDeltaTime(nodes->GetDelta_TimeData(), nPointDomain);
     flowState->DownloadLocalCFL(nodes->GetLocalCFLData());

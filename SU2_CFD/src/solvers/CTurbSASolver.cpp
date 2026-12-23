@@ -251,6 +251,10 @@ void CTurbSASolver::Preprocessing(CGeometry *geometry, CSolver **solver_containe
 
     /*--- Compute the DES length scale ---*/
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+    ProvideDESToFlowNodes(solver_container);
+#endif
+
     SetDES_LengthScale(solver_container, geometry, config);
 
     InitiateComms(geometry, config, MPI_QUANTITIES::DES_LENGTHSCALE);
