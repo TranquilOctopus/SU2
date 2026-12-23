@@ -28,22 +28,111 @@
  */
 
 #include "CNumericsSIMD.hpp"
-#include "flow/upstream/convection/upwind.hpp"
-#include "flow/upstream/convection/centered.hpp"
-#include "flow/upstream/diffusion/viscous_fluxes.hpp"
+#include "flow/convection/upwind.hpp"
+#include "flow/convection/centered.hpp"
+#include "flow/diffusion/viscous_fluxes.hpp"
 
-/*--- Two implementations of the compressible edge fluxes:
- *    - upstream_simd (flow/upstream): the upstream SU2 code, verbatim. It is what the CPU runs, so that the CPU
- *      results are bit-for-bit those of upstream SU2. It is the only one compiled in this file: the compiler
- *      (-ffast-math) contracts and reassociates the sums according to its inlining decisions, which depend on what
- *      else is in the translation unit (with the other implementation here the discrete adjoint of the FSI airfoil
- *      test differed from upstream at the level of round-off).
- *    - gen_simd (global classes of flow/convection, flow/diffusion): the scalar-generic code that the CPU and the
- *      device share. It is what runs with CUDA_OFFLOAD= (FLUXES) and lives in CNumericsSIMD_gen.cpp. ---*/
+namespace {
 
-namespace upstream_simd {
-#include "CNumericsSIMD_factory.inc"
-}  // namespace upstream_simd
+/*!
+ * \brief Upwind factory implementation for ideal gas.
+ */
+template<class ViscousDecorator>
+CNumericsSIMD* createUpwindIdealNumerics(const CConfig& config, int iMesh, const CVariable* turbVars) {
+  CNumericsSIMD* obj = nullptr;
+  switch (config.GetKind_Upwind_Flow()) {
+    case UPWIND::ROE:
+      obj = new CRoeScheme<ViscousDecorator>(config, iMesh, turbVars);
+      break;
+    case UPWIND::MSW:
+      obj = new CMSWScheme<ViscousDecorator>(config, iMesh, turbVars);
+      break;
+    default:
+      break;
+  }
+  return obj;
+}
+
+/*!
+ * \brief Upwind factory implementation for real gas.
+ */
+template<class ViscousDecorator>
+CNumericsSIMD* createUpwindGeneralNumerics(const CConfig& config, int iMesh, const CVariable* turbVars) {
+  return nullptr;
+}
+
+/*!
+ * \brief Centered factory implementation.
+ */
+template<class ViscousDecorator>
+CNumericsSIMD* createCenteredNumerics(const CConfig& config, int iMesh, const CVariable* turbVars) {
+  CNumericsSIMD* obj = nullptr;
+  switch ((iMesh==MESH_0)? config.GetKind_Centered_Flow() : CENTERED::LAX) {
+    case CENTERED::NONE:
+      break;
+    case CENTERED::LAX:
+      obj = new CLaxScheme<ViscousDecorator>(config, iMesh, turbVars);
+      break;
+    case CENTERED::JST:
+      obj = new CJSTScheme<ViscousDecorator>(config, iMesh, turbVars);
+      break;
+    case CENTERED::JST_KE:
+      obj = new CJSTkeScheme<ViscousDecorator>(config, iMesh, turbVars);
+      break;
+    case CENTERED::JST_MAT:
+      obj = new CJSTmatScheme<ViscousDecorator>(config, iMesh, turbVars);
+      break;
+    case CENTERED::LD2: case CENTERED::CDS:
+      /*--- CDS and LD2 implemented only in the incompressible solver. ---*/
+      break;
+  }
+  return obj;
+}
+
+/*!
+ * \brief Generic factory implementation.
+ */
+template<int nDim>
+CNumericsSIMD* createNumerics(const CConfig& config, int iMesh, const CVariable* turbVars) {
+  CNumericsSIMD* obj = nullptr;
+  const bool ideal_gas = (config.GetKind_FluidModel() == STANDARD_AIR) ||
+                         (config.GetKind_FluidModel() == IDEAL_GAS);
+
+  switch (config.GetKind_ConvNumScheme_Flow()) {
+    case SPACE_UPWIND:
+      if (config.GetViscous()) {
+        if (ideal_gas)
+          obj = createUpwindIdealNumerics<CCompressibleViscousFlux<nDim> >(config, iMesh, turbVars);
+        else
+          obj = createUpwindGeneralNumerics<CGeneralCompressibleViscousFlux<nDim> >(config, iMesh, turbVars);
+      }
+      else {
+        if (ideal_gas)
+          obj = createUpwindIdealNumerics<CNoViscousFlux<nDim> >(config, iMesh, turbVars);
+        else
+          obj = createUpwindGeneralNumerics<CNoViscousFlux<nDim> >(config, iMesh, turbVars);
+      }
+      break;
+
+    case SPACE_CENTERED:
+      if (config.GetViscous()) {
+        if (ideal_gas)
+          obj = createCenteredNumerics<CCompressibleViscousFlux<nDim> >(config, iMesh, turbVars);
+        else
+          obj = createCenteredNumerics<CGeneralCompressibleViscousFlux<nDim> >(config, iMesh, turbVars);
+      }
+      else {
+        obj = createCenteredNumerics<CNoViscousFlux<nDim> >(config, iMesh, turbVars);
+      }
+      break;
+    default:
+    break;
+  }
+
+  return obj;
+}
+
+} // namespace
 
 /*!
  * \brief This function instantiates both 2D and 3D versions of the implementation in
@@ -58,8 +147,8 @@ CNumericsSIMD* CNumericsSIMD::CreateNumerics(const CConfig& config, int nDim, in
   }
 #endif
   if (config.GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) return CreateGenericNumerics(config, nDim, iMesh, turbVars);
-  if (nDim == 2) return upstream_simd::createNumerics<2>(config, iMesh, turbVars);
-  if (nDim == 3) return upstream_simd::createNumerics<3>(config, iMesh, turbVars);
+  if (nDim == 2) return createNumerics<2>(config, iMesh, turbVars);
+  if (nDim == 3) return createNumerics<3>(config, iMesh, turbVars);
 
   return nullptr;
 }

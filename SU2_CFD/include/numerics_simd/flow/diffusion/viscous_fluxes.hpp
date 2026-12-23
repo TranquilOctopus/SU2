@@ -25,23 +25,12 @@
  * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/*
- * NOTE (CPU path of the GPU port): this file is the upstream SU2 8.6.0 file, unchanged except for the location (one
- * level deeper, include paths adjusted) and for being enclosed in the namespace "upstream_simd". The compressible
- * edge fluxes of the CPU are computed by the classes of this directory, so that the CPU results are bit-for-bit those
- * of upstream SU2: the scalar-generic implementation that the CPU and the GPU share (the global classes of
- * ../convection and ../diffusion, namespace ef) restructures the arithmetic, which changes the rounding under
- * -ffast-math. The shared implementation is used when CUDA_OFFLOAD= (FLUXES) is requested, see CNumericsSIMD.cpp.
- */
-
 #pragma once
 
-#include "../../../CNumericsSIMD.hpp"
-#include "../../../util.hpp"
+#include "../../CNumericsSIMD.hpp"
+#include "../../util.hpp"
 #include "../variables.hpp"
 #include "common.hpp"
-
-namespace upstream_simd {
 
 /*!
  * \class CNoViscousFlux
@@ -166,7 +155,7 @@ protected:
     if(uq) {
       Double turb_ke = 0.5*(gatherVariables(iPoint, turbVars->GetSolution()) +
                             gatherVariables(jPoint, turbVars->GetSolution()));
-      upstream_simd::addPerturbedRSM(avgV, avgGrad, turb_ke, tau,
+      addPerturbedRSM(avgV, avgGrad, turb_ke, tau,
                       uq_eigval_comp, uq_permute, uq_delta_b, uq_urlx);
     }
 
@@ -377,5 +366,3 @@ public:
     return dEdU;
   }
 };
-
-}  // namespace upstream_simd
