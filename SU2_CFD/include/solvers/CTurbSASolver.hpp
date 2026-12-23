@@ -83,6 +83,10 @@ private:
   bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
   bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
   bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
+  bool hostGradientStale = false;      /*!< \brief The device gradient of the solution is newer than the host one. */
+  /*! \brief The host wrote the solution (Python interface), the device has not read it yet. Mutable: the getter of
+   *        the turbulent kinetic energy copies it. */
+  mutable bool hostSolutionModified = false;
   bool hostResidualStale = false;      /*!< \brief The device residual (right hand side of the last system) is newer. */
   bool hostLocalCFLStale = false;      /*!< \brief The device local CFL numbers are newer (CFL adaption). */
   bool hostDeltaTimeStale = false;     /*!< \brief The device local time step is newer. */
@@ -234,6 +238,11 @@ public:
   void SetResidual_DualTime(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iRKStep,
                             unsigned short iMesh, unsigned short RunTime_EqSystem) override;
   void TimeLevelsModifiedOnHost() override;
+  void PreviousSolutionsModifiedOnHost() override;
+  void SolutionModifiedOnHost() override;
+
+  /*! \brief Brings the gradient of the solution to the host, if the one of the device is newer. */
+  void SyncHostGradient() override;
   void LocalCFLModifiedOnHost() override;
   void SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iMesh,
                     unsigned long Iteration) override;

@@ -506,6 +506,7 @@ class CFVMFlowSolverBase : public CSolver {
   void SolutionModifiedOnHost() override;
   void LocalCFLModifiedOnHost() override;
   void TimeLevelsModifiedOnHost() override;
+  void PreviousSolutionsModifiedOnHost() override { DensityTimeLevelsModified(); }
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   bool GetDeviceDensityTimeLevels(const CConfig* config, DeviceDensityTimeLevels& levels) override;
   bool AdaptCFLOnDevice(const CGeometry* geometry, CConfig* config, CSolver* solverTurb,

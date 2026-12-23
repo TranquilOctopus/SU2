@@ -667,9 +667,16 @@ public:
   virtual void SyncHostResidual() {}
 
   /*!
-   * \brief Declares that the host wrote the solution (multigrid prolongation), the device copy is stale.
+   * \brief Declares that the host wrote the solution (multigrid prolongation, Python interface), the device copy is
+   *        stale. The host solution must have been current (SyncHostSolution).
    */
   virtual void SolutionModifiedOnHost() {}
+
+  /*!
+   * \brief Declares that the host wrote the solution at the previous time levels within a time step (Python
+   *        interface): the device reads them again. Unlike TimeLevelsModifiedOnHost, this is not a new time step.
+   */
+  virtual void PreviousSolutionsModifiedOnHost() {}
 
   /*!
    * \brief Declares that the host wrote the local CFL numbers of all the points. With CFL_ADAPT= YES the flow state on

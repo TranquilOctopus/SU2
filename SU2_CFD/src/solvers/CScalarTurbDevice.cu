@@ -603,9 +603,14 @@ void CScalarTurbDevice<nVar>::AddVolumeOverTimeStep(su2mixedfloat* diagonal, dou
 template <unsigned nVar>
 void CScalarTurbDevice<nVar>::TimeLevelsModifiedOnHost() {
   auto& s = *impl;
-  s.timeLevelsCurrent = false;
+  PreviousSolutionsModifiedOnHost();
   const std::vector<double> ones(s.nPoint, 1.0);
   s.underRelax.Upload(ones.data(), s.nPoint);
+}
+
+template <unsigned nVar>
+void CScalarTurbDevice<nVar>::PreviousSolutionsModifiedOnHost() {
+  impl->timeLevelsCurrent = false;
 }
 
 template <unsigned nVar>

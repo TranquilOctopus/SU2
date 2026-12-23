@@ -437,17 +437,21 @@ class CDriverBase {
 
   /*!
    * \brief Get a read/write view of the current solution on all mesh nodes of a solver.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapperMatrixView Solution(unsigned short iSolver) {
     auto* solver = GetSolverAndCheckMarker(iSolver);
+    PrepareHostView(solver, ViewData::SOLUTION);
     return CPyWrapperMatrixView(solver->GetNodes()->GetSolution(), "Solution of " + solver->GetSolverName(), false);
   }
 
   /*!
    * \brief Get read/write view of the gradients of a solver variable in a point.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapper3DMatrixView Gradient(unsigned short iSolver) {
     auto* solver = GetSolverAndCheckMarker(iSolver);
+    PrepareHostView(solver, ViewData::GRADIENT);
     return CPyWrapper3DMatrixView(solver->GetNodes()->GetGradient(), "Gradient of " + solver->GetSolverName(), false);
   }
 
@@ -462,9 +466,11 @@ class CDriverBase {
 
   /*!
    * \brief Get a read/write view of the current solution on the mesh nodes of a marker.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapperMarkerMatrixView MarkerSolution(unsigned short iSolver, unsigned short iMarker) {
     auto* solver = GetSolverAndCheckMarker(iSolver, iMarker);
+    PrepareHostView(solver, ViewData::SOLUTION);
     return CPyWrapperMarkerMatrixView(
         solver->GetNodes()->GetSolution(), main_geometry->vertex[iMarker], main_geometry->GetnVertex(iMarker),
         "MarkerSolution of " + solver->GetSolverName(), false);
@@ -472,18 +478,22 @@ class CDriverBase {
 
   /*!
    * \brief Get a read/write view of the solution at time N on all mesh nodes of a solver.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapperMatrixView SolutionTimeN(unsigned short iSolver) {
     auto* solver = GetSolverAndCheckMarker(iSolver);
+    PrepareHostView(solver, ViewData::PREVIOUS_SOLUTIONS);
     return CPyWrapperMatrixView(
         solver->GetNodes()->GetSolution_time_n(), "SolutionTimeN of " + solver->GetSolverName(), false);
   }
 
   /*!
    * \brief Get a read/write view of the solution at time N on the mesh nodes of a marker.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapperMarkerMatrixView MarkerSolutionTimeN(unsigned short iSolver, unsigned short iMarker) {
     auto* solver = GetSolverAndCheckMarker(iSolver, iMarker);
+    PrepareHostView(solver, ViewData::PREVIOUS_SOLUTIONS);
     return CPyWrapperMarkerMatrixView(
         solver->GetNodes()->GetSolution_time_n(), main_geometry->vertex[iMarker], main_geometry->GetnVertex(iMarker),
         "MarkerSolutionTimeN of " + solver->GetSolverName(), false);
@@ -491,18 +501,22 @@ class CDriverBase {
 
   /*!
    * \brief Get a read/write view of the solution at time N-1 on all mesh nodes of a solver.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapperMatrixView SolutionTimeN1(unsigned short iSolver) {
     auto* solver = GetSolverAndCheckMarker(iSolver);
+    PrepareHostView(solver, ViewData::PREVIOUS_SOLUTIONS);
     return CPyWrapperMatrixView(
         solver->GetNodes()->GetSolution_time_n1(), "SolutionTimeN1 of " + solver->GetSolverName(), false);
   }
 
   /*!
    * \brief Get a read/write view of the solution at time N-1 on the mesh nodes of a marker.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapperMarkerMatrixView MarkerSolutionTimeN1(unsigned short iSolver, unsigned short iMarker) {
     auto* solver = GetSolverAndCheckMarker(iSolver, iMarker);
+    PrepareHostView(solver, ViewData::PREVIOUS_SOLUTIONS);
     return CPyWrapperMarkerMatrixView(
         solver->GetNodes()->GetSolution_time_n1(), main_geometry->vertex[iMarker], main_geometry->GetnVertex(iMarker),
         "MarkerSolutionTimeN1 of " + solver->GetSolverName(), false);
@@ -517,18 +531,22 @@ class CDriverBase {
   /*!
    * \brief Get a read/write view of the current primitive variables on all mesh nodes of the flow solver.
    * \warning Primitive variables are only available for flow solvers.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapperMatrixView Primitives() {
     auto* solver = GetSolverAndCheckMarker(FLOW_SOL);
+    PrepareHostView(solver, ViewData::PRIMITIVES);
     return CPyWrapperMatrixView(const_cast<su2activematrix&>(solver->GetNodes()->GetPrimitive()), "Primitives", false);
   }
 
   /*!
    * \brief Get a read/write view of the current primitive variables on the mesh nodes of a marker.
    * \warning Primitive variables are only available for flow solvers.
+   * \note In GPU runs a view holds the values of the moment of the call, get it again after each iteration.
    */
   inline CPyWrapperMarkerMatrixView MarkerPrimitives(unsigned short iMarker) {
     auto* solver = GetSolverAndCheckMarker(FLOW_SOL, iMarker);
+    PrepareHostView(solver, ViewData::PRIMITIVES);
     return CPyWrapperMarkerMatrixView(
         const_cast<su2activematrix&>(solver->GetNodes()->GetPrimitive()), main_geometry->vertex[iMarker],
         main_geometry->GetnVertex(iMarker), "MarkerPrimitives", false);
@@ -765,6 +783,36 @@ class CDriverBase {
 /// \}
 
  protected:
+  /*! \brief The arrays of a solver that a view of the Python interface shows. */
+  enum class ViewData { SOLUTION, PREVIOUS_SOLUTIONS, PRIMITIVES, GRADIENT };
+
+  /*!
+   * \brief Call before a view of host arrays of a solver is created. In GPU runs it brings them to the host and, for
+   *        those that can be written, has the device read them again in the next iteration. Does nothing for solvers
+   *        without device state, before the first iteration, and in builds without CUDA.
+   * \param[in] solver - Solver that owns the arrays.
+   * \param[in] data - Arrays that the view shows.
+   */
+  inline void PrepareHostView(CSolver* solver, ViewData data) {
+    switch (data) {
+      case ViewData::SOLUTION:
+        solver->SyncHostSolution();
+        solver->SolutionModifiedOnHost();
+        break;
+      case ViewData::PREVIOUS_SOLUTIONS:
+        /*--- The host has them (CIntegration::SetDualTime_Solver), only written values have to reach the device. ---*/
+        solver->PreviousSolutionsModifiedOnHost();
+        break;
+      case ViewData::PRIMITIVES:
+        /*--- Each iteration computes them from the solution, what is written to them is not used. ---*/
+        solver->SyncHostFlowState(config_container[selected_zone]);
+        break;
+      case ViewData::GRADIENT:
+        solver->SyncHostGradient();
+        break;
+    }
+  }
+
   /*!
    * \brief Automates some boilerplate of accessing solution fields for the python wrapper.
    */

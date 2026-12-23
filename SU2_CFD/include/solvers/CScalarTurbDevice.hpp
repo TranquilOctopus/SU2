@@ -355,6 +355,9 @@ class CScalarTurbDevice {
    */
   void TimeLevelsModifiedOnHost();
 
+  /*! \brief The host wrote values of the time levels within a time step: only they are copied again. */
+  void PreviousSolutionsModifiedOnHost();
+
   /*! \brief The host wrote all the local CFL numbers: the next SetLocalCFL copies them, whatever they are. */
   void LocalCFLModifiedOnHost();
 

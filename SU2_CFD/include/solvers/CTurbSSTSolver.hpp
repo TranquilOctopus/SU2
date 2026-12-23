@@ -89,6 +89,10 @@ private:
   bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
   bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
   bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
+  bool hostGradientStale = false;      /*!< \brief The device gradient of the solution is newer than the host one. */
+  /*! \brief The host wrote the solution (Python interface), the device has not read it yet. Mutable: the getter of
+   *        the turbulent kinetic energy copies it. */
+  mutable bool hostSolutionModified = false;
   bool hostResidualStale = false;      /*!< \brief The device residual (right hand side of the last system) is newer. */
   bool hostLocalCFLStale = false;      /*!< \brief The device local CFL numbers are newer (CFL adaption). */
   bool hostDeltaTimeStale = false;     /*!< \brief The device local time step is newer. */
@@ -132,6 +136,14 @@ private:
 
   /*! \brief The solution rows of the boundary points to the host (the boundary conditions of the flow read them). */
   void SyncHostBoundaryRows();
+
+  /*! \brief Copies to the device a solution that the host wrote since the device last read it. One thread when there
+   *         is one to copy (only between iterations). */
+  void UploadModifiedSolution() const {
+    if (!hostSolutionModified) return;
+    deviceSST->UploadSolution(nodes->GetSolution().data());
+    hostSolutionModified = false;
+  }
 #endif
 
   /*!
@@ -183,6 +195,11 @@ public:
   void SetResidual_DualTime(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iRKStep,
                             unsigned short iMesh, unsigned short RunTime_EqSystem) override;
   void TimeLevelsModifiedOnHost() override;
+  void PreviousSolutionsModifiedOnHost() override;
+  void SolutionModifiedOnHost() override;
+
+  /*! \brief Brings the gradient of the solution to the host, if the one of the device is newer. */
+  void SyncHostGradient() override;
   void LocalCFLModifiedOnHost() override;
   void SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iMesh,
                     unsigned long Iteration) override;
@@ -204,7 +221,10 @@ public:
   /*! \brief The turbulent kinetic energy is the first of the two variables of the solution on the device. */
   const double* GetKineticEnergyDevice(size_t& stride) const override {
     stride = 2;
-    return (deviceRun && deviceMuTValid && deviceSST) ? deviceSST->Solution() : nullptr;
+    if (!(deviceRun && deviceMuTValid && deviceSST)) return nullptr;
+    /*--- The flow reads k before the preprocessing of this solver. ---*/
+    UploadModifiedSolution();
+    return deviceSST->Solution();
   }
 
   /*! \brief CUDA_OFFLOAD_VERBOSE: the bytes of the model that crossed the bus in this iteration, by kind. */

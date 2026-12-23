@@ -437,4 +437,72 @@ TEST_CASE("The multizone outer residuals of a GPU run are those of the CPU", "[C
   }
 }
 
+TEST_CASE("The Python accessors give the values of a GPU run", "[CUDA][Driver]") {
+  for (const auto model : {Model::SA, Model::SST}) {
+    INFO("model " << static_cast<int>(model));
+    auto values = [&](bool gpu) {
+      CSingleRun run(Options(model, gpu, "INNER_ITER= 1\n"));
+      Snapshot all;
+      for (int iter = 1; iter <= 3; ++iter) {
+        run.Iterate();
+        const auto s = ReadViews(run, true, "iteration " + std::to_string(iter));
+        all.insert(all.end(), s.begin(), s.end());
+      }
+      return all;
+    };
+    CheckClose(values(false), values(true));
+  }
+}
+
+TEST_CASE("Values written through the Python accessors reach the GPU", "[CUDA][Driver]") {
+  for (const auto model : {Model::SA, Model::SST}) {
+    const auto unmodified = RunWithWrite(model, false, Write::NONE, 2);
+    for (const auto kind : {Write::FIELD, Write::MARKER}) {
+      INFO("model " << static_cast<int>(model) << ", write " << static_cast<int>(kind));
+      const auto cpu = RunWithWrite(model, false, kind, 2);
+      /*--- The modification matters. ---*/
+      for (size_t i = 0; i < cpu.size(); ++i) CHECK(Difference(unmodified[i].second, cpu[i].second) > 1e-5);
+      CheckClose(cpu, RunWithWrite(model, true, kind, 2));
+    }
+  }
+}
+
+TEST_CASE("An initial condition written through the Python accessors is used on the GPU", "[CUDA][Driver]") {
+  const auto unmodified = RunWithWrite(Model::SA, false, Write::NONE, 0);
+  const auto cpu = RunWithWrite(Model::SA, false, Write::FIELD, 0);
+  for (size_t i = 0; i < cpu.size(); ++i) CHECK(Difference(unmodified[i].second, cpu[i].second) > 1e-5);
+  CheckClose(cpu, RunWithWrite(Model::SA, true, Write::FIELD, 0));
+}
+
+TEST_CASE("Reading through the Python accessors does not change a GPU run", "[CUDA][Driver]") {
+  for (const auto model : {Model::SA, Model::SST}) {
+    INFO("model " << static_cast<int>(model));
+    auto solutions = [&](bool read) {
+      CSingleRun run(Options(model, true, "INNER_ITER= 1\n"));
+      for (int iter = 0; iter < 4; ++iter) {
+        run.Iterate();
+        if (read) ReadViews(run, true, "");
+      }
+      Snapshot s;
+      s.emplace_back("flow Solution", Read(run.driver().Solution(FLOW_SOL)));
+      s.emplace_back("turbulence Solution", Read(run.driver().Solution(TURB_SOL)));
+      return s;
+    };
+    const auto plain = solutions(false);
+    CheckSameBits(plain, solutions(false));
+    CheckSameBits(plain, solutions(true));
+  }
+}
+
+TEST_CASE("The time levels of the Python accessors and a GPU run", "[CUDA][Driver]") {
+  const auto unmodified = RunUnsteady(false, TimeLevels::IGNORE);
+  const auto cpu = RunUnsteady(false, TimeLevels::WRITE);
+  for (size_t i = 0; i < cpu.size(); ++i) CHECK(Difference(unmodified[i].second, cpu[i].second) > 1e-5);
+  CheckClose(cpu, RunUnsteady(true, TimeLevels::WRITE));
+
+  const auto plain = RunUnsteady(true, TimeLevels::IGNORE);
+  CheckClose(unmodified, plain);
+  CheckSameBits(plain, RunUnsteady(true, TimeLevels::READ));
+}
+
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE

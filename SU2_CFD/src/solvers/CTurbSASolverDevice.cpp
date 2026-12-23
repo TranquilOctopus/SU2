@@ -481,6 +481,12 @@ void CTurbSASolver::StartDeviceRun(CGeometry* geometry, CSolver** solver_contain
 void CTurbSASolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_container, CConfig* config) {
   StartDeviceRun(geometry, solver_container, config);
   auto& device = *deviceSA;
+
+  /*--- A solution written on the host since the last iteration (Python interface). ---*/
+  if (hostSolutionModified) {
+    device.UploadSolution(nodes->GetSolution().data());
+    hostSolutionModified = false;
+  }
   const auto& geomDevice = geometry->GetDevice(config);
   const size_t nDim_ = geometry->GetnDim();
 
@@ -503,6 +509,7 @@ void CTurbSASolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_co
   }
   ls_gpu::ComputeFieldGradient(geomDevice, config->GetKind_Gradient_Method() == WEIGHTED_LEAST_SQUARES, true,
                                device.Solution(), 1, device.Gradient(), 1, -1);
+  hostGradientStale = true;
   if (limiter && muscl) {
     lim_gpu::ComputeFieldLimiter(*geometry, geomDevice, *config, config->GetKind_SlopeLimit(), config->GetMUSCL_Kappa(),
                                  device.Solution(), 1, device.GradRecon(), nDim_, device.Limiter(), 1, 1);
@@ -697,6 +704,28 @@ void CTurbSASolver::SetResidual_DualTime(CGeometry* geometry, CSolver** solver_c
 void CTurbSASolver::TimeLevelsModifiedOnHost() {
   if (!deviceRun || !deviceSA) return;
   SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSA->TimeLevelsModifiedOnHost();)
+}
+
+void CTurbSASolver::PreviousSolutionsModifiedOnHost() {
+  if (!deviceRun || !deviceSA) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSA->PreviousSolutionsModifiedOnHost();)
+}
+
+void CTurbSASolver::SolutionModifiedOnHost() {
+  if (!deviceRun || !deviceSA) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(hostSolutionModified = true;)
+}
+
+void CTurbSASolver::SyncHostGradient() {
+  if (!deviceRun || !deviceSA) return;
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    if (hostGradientStale) {
+      auto& gradient = nodes->GetGradient();
+      sa_gpu::DownloadArray(gradient.data(), deviceSA->Gradient(), nPoint * nVar * nDim * sizeof(double));
+      hostGradientStale = false;
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
 
 void CTurbSASolver::LocalCFLModifiedOnHost() {

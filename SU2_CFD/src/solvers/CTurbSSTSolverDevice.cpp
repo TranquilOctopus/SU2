@@ -610,6 +610,8 @@ void CTurbSSTSolver::StartDeviceRun(CGeometry* geometry, CSolver** solver_contai
 void CTurbSSTSolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_container, CConfig* config) {
   StartDeviceRun(geometry, solver_container, config);
   auto& device = *deviceSST;
+  /*--- A solution written on the host since the last iteration (Python interface). ---*/
+  UploadModifiedSolution();
   const auto& geomDevice = geometry->GetDevice(config);
   const size_t nDim_ = geometry->GetnDim();
 
@@ -632,6 +634,7 @@ void CTurbSSTSolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_c
   }
   ls_gpu::ComputeFieldGradient(geomDevice, config->GetKind_Gradient_Method() == WEIGHTED_LEAST_SQUARES, true,
                                device.Solution(), 2, device.Gradient(), 2, -1);
+  hostGradientStale = true;
   if (limiter && muscl) {
     lim_gpu::ComputeFieldLimiter(*geometry, geomDevice, *config, config->GetKind_SlopeLimit(), config->GetMUSCL_Kappa(),
                                  device.Solution(), 2, device.GradRecon(), 2 * nDim_, device.Limiter(), 2, 2);
@@ -663,6 +666,7 @@ void CTurbSSTSolver::DevicePostprocessing(CGeometry* geometry, CConfig* config) 
 
   deviceMuTValid = true;
   hostSolutionStale = true;
+  hostGradientStale = true;
 }
 
 void CTurbSSTSolver::DeviceGhostBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config,
@@ -866,6 +870,28 @@ void CTurbSSTSolver::SetResidual_DualTime(CGeometry* geometry, CSolver** solver_
 void CTurbSSTSolver::TimeLevelsModifiedOnHost() {
   if (!deviceRun || !deviceSST) return;
   SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSST->TimeLevelsModifiedOnHost();)
+}
+
+void CTurbSSTSolver::PreviousSolutionsModifiedOnHost() {
+  if (!deviceRun || !deviceSST) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSST->PreviousSolutionsModifiedOnHost();)
+}
+
+void CTurbSSTSolver::SolutionModifiedOnHost() {
+  if (!deviceRun || !deviceSST) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(hostSolutionModified = true;)
+}
+
+void CTurbSSTSolver::SyncHostGradient() {
+  if (!deviceRun || !deviceSST) return;
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    if (hostGradientStale) {
+      auto& gradient = nodes->GetGradient();
+      turb_gpu::DownloadArray(gradient.data(), deviceSST->Gradient(), nPoint * nVar * nDim * sizeof(double));
+      hostGradientStale = false;
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
 
 void CTurbSSTSolver::LocalCFLModifiedOnHost() {
