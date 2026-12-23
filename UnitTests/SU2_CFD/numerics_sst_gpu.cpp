@@ -45,7 +45,7 @@
 #include "catch.hpp"
 #include "../../SU2_CFD/include/gradients/AdPreacc.hpp"
 #include "../../SU2_CFD/include/gradients/greenGaussPoint.hpp"
-#include "../../SU2_CFD/include/numerics/turbulent/sstDeviceCheck.hpp"
+#include "device_checks/sstDeviceCheck.hpp"
 #include "../../SU2_CFD/include/numerics/turbulent/turb_sources.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/edge_view_host.hpp"
 #include "../../SU2_CFD/include/numerics/turbulent/turb_sst_edge_flux.hpp"

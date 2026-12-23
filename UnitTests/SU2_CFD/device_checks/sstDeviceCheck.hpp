@@ -28,7 +28,7 @@
 
 #pragma once
 
-#include "../../../../Common/include/code_config.hpp"
+#include "../../../Common/include/code_config.hpp"
 
 /*--- Only exists in builds with CUDA that are not AD builds, the header is empty otherwise. ---*/
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
@@ -36,11 +36,11 @@
 #include <cstddef>
 #include <vector>
 
-#include "../scalar/scalar_edge_data.hpp"
-#include "../scalar/scalar_edge_flux_gpu.hpp"
+#include "../../../SU2_CFD/include/numerics/scalar/scalar_edge_data.hpp"
+#include "../../../SU2_CFD/include/numerics/scalar/scalar_edge_flux_gpu.hpp"
 #include "saDeviceCheck.hpp"
-#include "turb_sst_edge_flux_gpu.hpp"
-#include "turb_sst_functions.hpp"
+#include "../../../SU2_CFD/include/numerics/turbulent/turb_sst_edge_flux_gpu.hpp"
+#include "../../../SU2_CFD/include/numerics/turbulent/turb_sst_functions.hpp"
 
 namespace sst_device {
 

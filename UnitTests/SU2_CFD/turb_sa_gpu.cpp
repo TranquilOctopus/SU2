@@ -607,8 +607,8 @@ void CheckPointsOther(CGeometry& geometry, const CConfig& config) {
       diag0[iPoint] = 2.0 + 0.01 * iPoint;
       res0[iPoint] = 1.0 + 0.001 * iPoint;
     }
-    DeviceCopy<double> dDiag(diag0), dRes(res0);
-    device.AddVolumeOverTimeStep(dDiag.get(), dRes.get());
+    DeviceCopy<double> dDiag(diag0), dRes(res0), dInc(res0);
+    device.PrepareImplicitSystem(dDiag.get(), dRes.get(), dInc.get());
     const auto diag = dDiag.Download(), res = dRes.Download();
     std::vector<double> hDiag = diag0, hRes = res0;
     for (size_t iPoint = 0; iPoint < nDomain; ++iPoint) {
@@ -619,6 +619,8 @@ void CheckPointsOther(CGeometry& geometry, const CConfig& config) {
         hRes[iPoint] = 0.0;
       }
     }
+    /*--- The right hand side of the system is -(residual), the halo rows of it are zero. ---*/
+    for (size_t iPoint = 0; iPoint < nPoint; ++iPoint) hRes[iPoint] = iPoint < nDomain ? -hRes[iPoint] : 0.0;
     const auto dDiagDiff = CompareField(hDiag, diag), dResDiff = CompareField(hRes, res);
 
     std::cout << std::scientific << std::setprecision(2) << (IsIncompressible<Indices>() ? "inc. " : "") << "SA " << nDim << "D " << (negative ? "negative" : "baseline")

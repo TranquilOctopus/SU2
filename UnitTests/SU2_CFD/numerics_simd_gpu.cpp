@@ -55,7 +55,7 @@
 #include "../../SU2_CFD/include/numerics_simd/flow/convection/upwind_flux.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/convection/centered_flux.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/diffusion/viscous_terms.hpp"
-#include "../../SU2_CFD/include/numerics_simd/flow/edgeFluxDeviceCheck.hpp"
+#include "device_checks/edgeFluxDeviceCheck.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/computeEdgeFluxesGPU.hpp"
 #include "block_diff.hpp"
 

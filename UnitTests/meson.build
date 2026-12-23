@@ -41,9 +41,11 @@ su2_cfd_tests_ad = files(['Common/simple_ad_test.cpp',
 su2_cfd_tests_dd = files(['Common/simple_directdiff_test.cpp',
                           'SU2_CFD/solvers/under_relaxation_ad_tests.cpp'])
 
-# Tests of the CUDA kernels, they need a device. The .cu file is built by nvcc, which takes only
+# Tests of the CUDA kernels, they need a device. The .cu files are built by nvcc, which takes only
 # the defines out of su2_cpp_args (see common_cuda_src in Common/src/meson.build). The stale data
-# checks of the device mirrors are switched on for these tests.
+# checks of the device mirrors are switched on for these tests. The files of SU2_CFD/device_checks are
+# the proof that the numerics of the edge fluxes and sources of the flow, SA and SST equations compile
+# for the device, and what the unit tests run on it.
 su2_cuda_tests = []
 su2_cuda_test_args = []
 su2_cuda_test_cuda_args = []
@@ -53,6 +55,9 @@ if get_option('enable-cuda')
                           'Common/geometry/CGeometryDevice_tests.cpp',
                           'SU2_CFD/gradients_gpu.cpp',
                           'SU2_CFD/limiters_gpu.cpp',
+                          'SU2_CFD/device_checks/edgeFluxDeviceCheck.cu',
+                          'SU2_CFD/device_checks/saDeviceCheck.cu',
+                          'SU2_CFD/device_checks/sstDeviceCheck.cu',
                           'SU2_CFD/numerics_simd_gpu.cpp',
                           'SU2_CFD/numerics_sa_gpu.cpp',
                           'SU2_CFD/numerics_sst_gpu.cpp',

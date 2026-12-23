@@ -28,16 +28,16 @@
  * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "../../../../Common/include/basic_types/codi_host_only.hpp"
+#include "../../../Common/include/basic_types/codi_host_only.hpp"
 
-#include "../../../include/numerics/turbulent/sstDeviceCheck.hpp"
+#include "sstDeviceCheck.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
-#include "../../../../Common/include/linear_algebra/GPUComms.cuh"
-#include "../../../include/gradients/greenGaussPoint.hpp"
-#include "../../../include/variables/CEulerVariable.hpp"
-#include "../../../include/variables/CIncEulerVariable.hpp"
+#include "../../../Common/include/linear_algebra/GPUComms.cuh"
+#include "../../../SU2_CFD/include/gradients/greenGaussPoint.hpp"
+#include "../../../SU2_CFD/include/variables/CEulerVariable.hpp"
+#include "../../../SU2_CFD/include/variables/CIncEulerVariable.hpp"
 
 namespace sst_device {
 namespace {

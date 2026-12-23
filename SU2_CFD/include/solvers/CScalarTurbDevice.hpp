@@ -301,12 +301,6 @@ class CScalarTurbDevice {
   void ComputeTimeStep(const FlowInputs& flow);
 
   /*!
-   * \brief Adds Vol/dt to the diagonal of the domain points (CScalarSolver::PrepareImplicitIteration), where the time
-   *        step is zero the diagonal block is set to the identity and the residual to 0.
-   */
-  void AddVolumeOverTimeStep(su2mixedfloat* diagonal, double* residual);
-
-  /*!
    * \brief The host wrote the time levels of the dual time stepping: the device copies are stale, the under-relaxation
    *        is 1.
    */

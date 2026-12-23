@@ -31,19 +31,19 @@
  * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "../../../../Common/include/basic_types/codi_host_only.hpp"
+#include "../../../Common/include/basic_types/codi_host_only.hpp"
 
-#include "../../../include/numerics/turbulent/saDeviceCheck.hpp"
+#include "saDeviceCheck.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
-#include "../../../../Common/include/linear_algebra/GPUComms.cuh"
-#include "../../../include/gradients/greenGaussPoint.hpp"
-#include "../../../include/numerics/flow/vorticity_strain.hpp"
-#include "../../../include/numerics/turbulent/turb_sa_eddy_viscosity.hpp"
-#include "../../../include/numerics/turbulent/turb_sources.hpp"
-#include "../../../include/variables/CEulerVariable.hpp"
-#include "../../../include/variables/CIncEulerVariable.hpp"
+#include "../../../Common/include/linear_algebra/GPUComms.cuh"
+#include "../../../SU2_CFD/include/gradients/greenGaussPoint.hpp"
+#include "../../../SU2_CFD/include/numerics/flow/vorticity_strain.hpp"
+#include "../../../SU2_CFD/include/numerics/turbulent/turb_sa_eddy_viscosity.hpp"
+#include "../../../SU2_CFD/include/numerics/turbulent/turb_sources.hpp"
+#include "../../../SU2_CFD/include/variables/CEulerVariable.hpp"
+#include "../../../SU2_CFD/include/variables/CIncEulerVariable.hpp"
 
 namespace sa_device {
 namespace {

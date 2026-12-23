@@ -28,7 +28,7 @@
 
 #pragma once
 
-#include "../../../../Common/include/code_config.hpp"
+#include "../../../Common/include/code_config.hpp"
 
 /*--- Only exists in builds with CUDA that are not AD builds, the header is empty otherwise. ---*/
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
@@ -37,7 +37,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "edge_data.hpp"
+#include "../../../SU2_CFD/include/numerics_simd/flow/edge_data.hpp"
 
 namespace ef_device {
 

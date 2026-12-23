@@ -31,15 +31,15 @@
 
 #include "../../../Common/include/basic_types/codi_host_only.hpp"
 
-#include "../../include/numerics_simd/flow/edgeFluxDeviceCheck.hpp"
+#include "edgeFluxDeviceCheck.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
-#include "../../include/gradients/greenGaussPoint.hpp"
-#include "../../include/numerics_simd/flow/convection/upwind_flux.hpp"
-#include "../../include/numerics_simd/flow/convection/centered_flux.hpp"
-#include "../../include/numerics_simd/flow/diffusion/viscous_terms.hpp"
+#include "../../../SU2_CFD/include/gradients/greenGaussPoint.hpp"
+#include "../../../SU2_CFD/include/numerics_simd/flow/convection/upwind_flux.hpp"
+#include "../../../SU2_CFD/include/numerics_simd/flow/convection/centered_flux.hpp"
+#include "../../../SU2_CFD/include/numerics_simd/flow/diffusion/viscous_terms.hpp"
 
 namespace ef_device {
 namespace {

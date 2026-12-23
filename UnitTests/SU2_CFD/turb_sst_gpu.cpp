@@ -623,8 +623,8 @@ void CheckTimeStep(CGeometry& geometry, const CConfig& config) {
   std::vector<double> diag0(nPoint * 4), res0(nPoint * 2);
   for (size_t k = 0; k < diag0.size(); ++k) diag0[k] = 2.0 + 0.01 * k;
   for (size_t k = 0; k < res0.size(); ++k) res0[k] = 1.0 + 0.001 * k;
-  DeviceCopy<double> dDiag(diag0), dRes(res0);
-  device.AddVolumeOverTimeStep(dDiag.get(), dRes.get());
+  DeviceCopy<double> dDiag(diag0), dRes(res0), dInc(res0);
+  device.PrepareImplicitSystem(dDiag.get(), dRes.get(), dInc.get());
   const auto diag = dDiag.Download(), res = dRes.Download();
   std::vector<double> hDiag = diag0, hRes = res0;
   for (size_t iPoint = 0; iPoint < nDomain; ++iPoint) {
@@ -639,6 +639,8 @@ void CheckTimeStep(CGeometry& geometry, const CConfig& config) {
       hRes[2 * iPoint + 1] = 0.0;
     }
   }
+  /*--- The right hand side of the system is -(residual), the halo rows of it are zero. ---*/
+  for (size_t k = 0; k < hRes.size(); ++k) hRes[k] = k < 2 * nDomain ? -hRes[k] : 0.0;
   const auto dd = CompareField(hDiag, diag), dr = CompareField(hRes, res);
   std::cout << std::scientific << std::setprecision(2) << (IsIncompressible<Indices>() ? "inc. " : "") << "SST " << nDim << "D time step " << dDt.Rel()
             << " Vol/dt 2x2 diagonal " << dd.Rel() << " (" << nZero << " zero time steps)" << std::endl;

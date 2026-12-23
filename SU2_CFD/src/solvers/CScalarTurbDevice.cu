@@ -95,23 +95,6 @@ __global__ void TimeStepKernel(size_t nPointDomain, const double* cflTurb, const
   dt[iPoint] = cflTurb[iPoint] / cflFlow[iPoint] * flowDt[iPoint];
 }
 
-template <unsigned nVar>
-__global__ void VolumeOverDtKernel(size_t nPointDomain, const double* dt, const double* volume,
-                                   const double* periodicVolume, su2mixedfloat* diagonal, double* residual) {
-  const size_t iPoint = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (iPoint >= nPointDomain) return;
-  su2mixedfloat* block = diagonal + iPoint * nVar * nVar;
-  if (dt[iPoint] != 0.0) {
-    const double vol = volume[iPoint] + periodicVolume[iPoint];
-    for (unsigned v = 0; v < nVar; ++v) block[v * (nVar + 1)] += static_cast<su2mixedfloat>(vol / dt[iPoint]);
-  } else {
-    /*--- CSysMatrix::SetVal2Diag: the block is cleared, then its diagonal is one. ---*/
-    for (unsigned k = 0; k < nVar * nVar; ++k) block[k] = 0.0;
-    for (unsigned v = 0; v < nVar; ++v) block[v * (nVar + 1)] += 1.0;
-    for (unsigned v = 0; v < nVar; ++v) residual[iPoint * nVar + v] = 0.0;
-  }
-}
-
 /*--- CScalarSolver::SetResidual_DualTime on a static mesh. The densities are one for the variables that are not
  *    conservative (null arrays). ---*/
 template <unsigned nVar>
@@ -560,17 +543,6 @@ void CScalarTurbDevice<nVar>::ComputeTimeStep(const FlowInputs& flow) {
   if (s.nPointDomain == 0) return;
   TimeStepKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, s.cflTurb.Get(), s.cflFlow.Get(),
                                                             flow.deltaTime, s.dt.Get());
-  gpuErrChk(cudaGetLastError());
-  gpuErrChk(cudaDeviceSynchronize());
-}
-
-template <unsigned nVar>
-void CScalarTurbDevice<nVar>::AddVolumeOverTimeStep(su2mixedfloat* diagonal, double* residual) {
-  auto& s = *impl;
-  if (s.nPointDomain == 0) return;
-  const auto geom = s.geometry.GetGeomView();
-  VolumeOverDtKernel<nVar><<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, s.dt.Get(), geom.volume,
-                                                                      geom.periodicVolume, diagonal, residual);
   gpuErrChk(cudaGetLastError());
   gpuErrChk(cudaDeviceSynchronize());
 }
