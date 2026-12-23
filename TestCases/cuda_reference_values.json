@@ -93,7 +93,8 @@
     "brick_hex_rans_def": {"flow": "cpu"},
     "cylinder_ffd_def": {"flow": "cpu"},
     "sphere_ffd_def": {"flow": "cpu"},
-    "sphere_ffd_def_bspline": {"flow": "cpu"}
+    "sphere_ffd_def_bspline": {"flow": "cpu"},
+    "square_cylinder": {"flow": "cpu", "all": "cpu"}
   },
   "parallel_regression": {
     "naca0012_su2bin_convert": {"flow": "host", "all": "host"},
@@ -227,7 +228,8 @@
     },
     "sphere_ffd_def": {"flow": "cpu"},
     "sphere_ffd_def_bspline": {"flow": "cpu"},
-    "naca0012_cst": {"flow": "cpu", "all": "cpu"}
+    "naca0012_cst": {"flow": "cpu", "all": "cpu"},
+    "square_cylinder": {"flow": "cpu", "all": "cpu"}
   },
   "hybrid_regression": {
     "channel_2D_su2bin_convert": {"flow": "host", "all": "host"},
@@ -307,7 +309,8 @@
     "inc_turb_naca0012_sst_sust": {
       "flow": {"test_vals": [-7.169704, 0.332779, 2.1e-05, 0.312114]},
       "all": {"test_vals": [-7.169704, 0.332779, 2.1e-05, 0.312114]}
-    }
+    },
+    "square_cylinder": {"flow": "cpu", "all": "cpu"}
   },
   "vandv": {
     "flatplate_sst1994m": {
@@ -344,6 +347,11 @@
       "all": {"test_vals": [-4.564441, -11.534926, 0.249997, 0.080938]}
     },
     "design_inv_naca0012": {"flow": "cpu"},
-    "sudo_bend_design_fado": {"flow": "cpu", "all": "cpu"}
+    "sudo_bend_design_fado": {"flow": "cpu", "all": "cpu"},
+    "von_karman_cylinder": {"flow": "cpu"},
+    "unsteady_naca0012": {
+      "flow": {"test_vals": [520.0, 0.0, -5.292186, 0.0, 0.304255, 0.792893, 0.001907, 0.010888], "tol": [1e-05, 1e-05, 0.04, 1e-05, 0.1, 0.2, 0.003, 0.013]},
+      "all": {"test_vals": [520.0, 0.0, -5.292186, 0.0, 0.304255, 0.792893, 0.001907, 0.010888], "tol": [1e-05, 1e-05, 0.04, 1e-05, 0.1, 0.2, 0.003, 0.013]}
+    }
   }
 }
