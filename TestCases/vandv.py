@@ -30,9 +30,12 @@
 
 import sys, shutil
 from TestCase import TestCase
+from TestCase import parse_args
 
 def main():
     '''This program runs a subset of the V&V cases.'''
+
+    parse_args('V&V Tests')
 
     test_list = []
 

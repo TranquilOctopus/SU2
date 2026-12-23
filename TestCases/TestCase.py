@@ -29,6 +29,33 @@ import time, os, subprocess, datetime, sys
 import difflib
 import platform
 import argparse
+import json
+import re
+
+# Regression tests on the GPU (--cuda): cuda_reference_values.json lists, per script and tag, the cases
+# accepted on the GPU for each mode, either "cpu" (the values and tolerance of the script),
+# {"test_vals": [...], "tol": ...} (tol is optional) or "host" (run without the GPU options, for example to
+# prepare a mesh). Except for "host", a case that runs the solver must report "CUDA_OFFLOAD: " in its log.
+# To add a reference, run the case on the GPU and compare it with the CPU using a converged linear
+# solver; only then add the values of the GPU run.
+CUDA_OFFLOAD_MODES = {'flow': '(GRADIENTS, LIMITERS, FLUXES)',
+                      'all':  '(GRADIENTS, LIMITERS, FLUXES, TURBULENCE)'}
+CUDA_REFERENCE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cuda_reference_values.json')
+CUDA_CFG_COMMENT = '% GPU options added by the regression script'
+
+# An "Error in ..." block of SU2 that names a GPU option and says that it cannot be used. Internal errors
+# of the GPU code, a missing device and builds without CUDA do not match.
+_IN_BLOCK = r'(?:(?!Error Exit).)*?'
+CUDA_REFUSAL = re.compile(
+    r'Error in "[^\n]*": *\r?\n-{10,}\r?\n'
+    r'(?P<reason>(?=' + _IN_BLOCK + r'(?:ENABLE_CUDA|CUDA_OFFLOAD|LINEAR_SOLVER_ILU_GPU))'
+    r'(?=' + _IN_BLOCK + r'(?:is not available|(?:is|are) (?:not )?supported|needs |has no GPU kernel|does not provide))'
+    + _IN_BLOCK + r')\r?\n-+ Error Exit -+', re.DOTALL)
+
+# Set by parse_args.
+cuda_mode = None
+cuda_references = {}
+_cuda_tags = {}
 
 
 def print_vals(vals, name="Values"):
@@ -47,7 +74,16 @@ def parse_args(description: str):
     parser.add_argument('--tsan', action='store_true', help='Run thread sanitizer tests. Requires a tsan-enabled SU2 build.')
     parser.add_argument('--asan', action='store_true', help='Run address sanitizer tests. Requires an asan-enabled SU2 build.')
     parser.add_argument('--tapetests', action='store_true', help='Run discrete adjoint tests in tape debug mode. Requires a SU2_CFD_AD build with Tag reverse type.')
-    return parser.parse_args()
+    parser.add_argument('--cuda', choices=sorted(CUDA_OFFLOAD_MODES), help='Run the tests on the GPU, offloading the flow solver (flow) or also the turbulence model (all).')
+    args = parser.parse_args()
+    if args.cuda:
+        if args.tsan or args.asan or args.tapetests:
+            parser.error('--cuda cannot be combined with --tsan, --asan or --tapetests.')
+        global cuda_mode, cuda_references
+        cuda_mode = args.cuda
+        with open(CUDA_REFERENCE_FILE) as f:
+            cuda_references = json.load(f).get(os.path.splitext(os.path.basename(sys.argv[0]))[0], {})
+    return args
 
 class TestCase:
 
@@ -167,6 +203,7 @@ class TestCase:
         else:
             logfilename = '%s_check.log' % os.path.splitext(self.cfg_file)[0]
 
+        self.add_cuda_options()
         # Check for polar calls
         if self.polar:
             shell_command = "%s > %s" % (self.command.assemble(), logfilename)
@@ -174,6 +211,8 @@ class TestCase:
             shell_command = "%s %s > %s 2>&1" % (self.command.assemble(), self.cfg_file, logfilename)
 
         self.adjust_test_data()
+        if not self.use_cuda_reference():
+            return False
 
         # Run SU2
         workdir = os.getcwd()
@@ -204,6 +243,10 @@ class TestCase:
                     pass
                 timed_out = True
                 passed    = False
+
+        if self.cuda_not_supported(logfilename, process.returncode, timed_out):
+            os.chdir(workdir)
+            return True
 
         delta_vals = []
         sim_vals = []
@@ -295,6 +338,7 @@ class TestCase:
         process.communicate()
         if process.returncode != 0:
             passed = False
+        passed = self.apply_cuda_error(passed)
         if passed:
             print("%s: PASSED"%self.tag)
         else:
@@ -350,12 +394,15 @@ class TestCase:
         self.adjust_iter(with_tsan, with_asan)
 
         self.adjust_test_data()
+        if not self.use_cuda_reference():
+            return False
 
         # if root, add flag to mpirun
         self.command.allow_mpi_as_root()
 
         # Assemble the shell command to run
         logfilename = '%s.log' % os.path.splitext(self.cfg_file)[0]
+        self.add_cuda_options()
         shell_command = "%s %s > %s 2>&1" % (self.command.assemble(), self.cfg_file, logfilename)
 
         # Run SU2
@@ -379,12 +426,21 @@ class TestCase:
                 timed_out = True
                 passed    = False
 
+        if self.cuda_not_supported(logfilename, process.returncode, timed_out):
+            os.chdir(workdir)
+            return True
+
         # Check for error output from that process
         if process.poll() != 0:
             passed = False
             print("ERROR")
             print("Output from the failed case:")
             subprocess.call(["cat", logfilename])
+
+        passed = self.apply_cuda_error(passed)
+
+        if cuda_mode: # printed below also if the files are not compared
+            compare_counter = ignore_counter = max_delta = 0
 
         if not with_tsan and not with_asan: # sanitizer tests only check the return code, no need to compare outputs
             diff_time_start = datetime.datetime.now()
@@ -528,7 +584,7 @@ class TestCase:
                 print('Ignored entries:     ' + str(ignore_counter))
                 print('Maximum difference:  ' + str(max_delta) + '%')
 
-            if not passed:
+            if not passed and (cuda_mode is None or os.path.isfile(self.test_file)):
                 print(open(self.test_file).readlines())
 
         print('==================== End Test: %s ====================\n'%self.tag)
@@ -553,9 +609,12 @@ class TestCase:
         self.adjust_opt_iter()
 
         self.adjust_test_data()
+        if not self.use_cuda_reference():
+            return False
 
         # Assemble the shell command to run SU2
         logfilename = '%s.log' % os.path.splitext(self.cfg_file)[0]
+        self.add_cuda_options()
         shell_command = "%s %s > %s 2>&1" % (self.command.assemble(), self.cfg_file, logfilename)
 
         # Run SU2
@@ -578,6 +637,10 @@ class TestCase:
                     pass
                 timed_out = True
                 passed    = False
+
+        if self.cuda_not_supported(logfilename, process.returncode, timed_out):
+            os.chdir(workdir)
+            return True
 
         # Examine the output
         f = open(logfilename,'r')
@@ -609,7 +672,7 @@ class TestCase:
                         for j in range(len(data)):
                             sim_vals.append( float(data[j]) )
                             delta_vals.append( abs(float(data[j])-self.test_vals[j]) )
-                            if delta_vals[j] > self.tol:
+                            if delta_vals[j] > self.tolerance(j):
                                 exceed_tol = True
                                 passed     = False
                         break
@@ -626,6 +689,7 @@ class TestCase:
         #for j in output:
         #  print(j)
 
+        passed = self.apply_cuda_error(passed)
         if passed:
             print("%s: PASSED"%self.tag)
         else:
@@ -680,12 +744,15 @@ class TestCase:
         found_chord  = False
 
         self.adjust_test_data()
+        if not self.use_cuda_reference():
+            return False
 
         # if root, add flag to mpirun
         self.command.allow_mpi_as_root()
 
         # Assemble the shell command to run SU2
         logfilename = '%s.log' % os.path.splitext(self.cfg_file)[0]
+        self.add_cuda_options()
         shell_command = "%s %s > %s 2>&1" % (self.command.assemble(), self.cfg_file, logfilename)
 
         # Run SU2
@@ -713,6 +780,10 @@ class TestCase:
         process.communicate()
         if process.returncode != 0:
             passed = False
+
+        if self.cuda_not_supported(logfilename, process.returncode, timed_out):
+            os.chdir(workdir)
+            return True
 
         delta_vals = []
         sim_vals = []
@@ -751,7 +822,7 @@ class TestCase:
                     for j in range(len(data)):
                         sim_vals.append( float(data[j]) )
                         delta_vals.append( abs(float(data[j])-self.test_vals[j]) )
-                        if delta_vals[j] > self.tol:
+                        if delta_vals[j] > self.tolerance(j):
                             exceed_tol = True
                             passed = False
                 else:
@@ -767,6 +838,7 @@ class TestCase:
         #for j in output:
         #  print(j)
 
+        passed = self.apply_cuda_error(passed)
         if passed:
             print("%s: PASSED"%self.tag)
         else:
@@ -815,12 +887,15 @@ class TestCase:
         start_solver = True
 
         self.adjust_test_data()
+        if not self.use_cuda_reference():
+            return False
 
         # if root, add flag to mpirun
         self.command.allow_mpi_as_root()
 
         # Assemble the shell command to run SU2
         logfilename = '%s.log' % os.path.splitext(self.cfg_file)[0]
+        self.add_cuda_options()
         shell_command = "%s %s > %s 2>&1" % (self.command.assemble(), self.cfg_file, logfilename)
 
         # Run SU2
@@ -848,6 +923,10 @@ class TestCase:
         process.communicate()
         if process.returncode != 0:
             passed = False
+
+        if self.cuda_not_supported(logfilename, process.returncode, timed_out):
+            os.chdir(workdir)
+            return True
 
         delta_vals = []
         sim_vals = []
@@ -881,7 +960,7 @@ class TestCase:
                             for j in range(len(data)):
                                 sim_vals.append( float(data[j]) )
                                 delta_vals.append( abs(float(data[j])-self.test_vals[j]) )
-                                if delta_vals[j] > self.tol:
+                                if delta_vals[j] > self.tolerance(j):
                                     exceed_tol = True
                                     passed = False
                             break
@@ -898,6 +977,7 @@ class TestCase:
         #for j in output:
         #  print(j)
 
+        passed = self.apply_cuda_error(passed)
         if passed:
             print("%s: PASSED"%self.tag)
         else:
@@ -934,6 +1014,117 @@ class TestCase:
         sys.stdout.flush()
         os.chdir(workdir)
         return passed
+
+    def tolerance(self, j):
+        """ Tolerance of the j-th test value, tol may be a list. """
+        return self.tol[j] if isinstance(self.tol, list) else self.tol
+
+    def cuda_entry(self):
+        """ The reference of this case for the mode of --cuda, None if it is not listed. """
+        cases = _cuda_tags.setdefault(self.tag, [])
+        if self not in cases:
+            cases.append(self)
+        # Different cases with the same tag are listed as tag, tag#2, ...
+        number = cases.index(self)
+        key = self.tag if number == 0 else '%s#%d' % (self.tag, number + 1)
+        return cuda_references.get(key, {}).get(cuda_mode)
+
+    def use_cuda_reference(self):
+        """ Replaces test_vals and tol with the GPU ones, False if the entry is not usable. """
+        if cuda_mode is None:
+            return True
+        entry = self.cuda_entry()
+        if entry is None or entry in ('cpu', 'host'):
+            return True
+
+        error = None
+        if not isinstance(entry, dict) or not isinstance(entry.get('test_vals'), list):
+            error = 'the entry must be "cpu", "host" or contain "test_vals"'
+        else:
+            tol = entry.get('tol', self.tol)
+            if len(entry['test_vals']) != len(self.test_vals):
+                error = '%d test_vals, the script has %d' % (len(entry['test_vals']), len(self.test_vals))
+            elif isinstance(tol, list) and len(tol) != len(self.test_vals):
+                error = '%d tolerances for %d test_vals' % (len(tol), len(self.test_vals))
+        if error:
+            print('ERROR: GPU reference of %s (--cuda %s): %s.' % (self.tag, cuda_mode, error))
+            print('%s: FAILED' % self.tag)
+            return False
+
+        self.test_vals = entry['test_vals']
+        self.tol = tol
+        return True
+
+    def add_cuda_options(self):
+        """ Sets the GPU options in a copy of the config file (files that do not set SOLVER are left alone). """
+        if cuda_mode is None or self.cuda_entry() == 'host':
+            return
+        path = os.path.join(self.cfg_dir, self.cfg_file)
+        if not os.path.isfile(path):
+            return
+        with open(path, 'r', newline='', errors='surrogateescape') as f:
+            text = f.read()
+        if not re.search(r'(?m)^[ \t]*SOLVER[ \t]*=', text):
+            return
+
+        eol = '\r\n' if '\r\n' in text else '\n'
+        lines = [line for line in text.splitlines()
+                 if line != CUDA_CFG_COMMENT and not re.match(r'\s*(ENABLE_CUDA|CUDA_OFFLOAD)\s*=', line)]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ['', CUDA_CFG_COMMENT, 'ENABLE_CUDA= YES', 'CUDA_OFFLOAD= ' + CUDA_OFFLOAD_MODES[cuda_mode]]
+
+        if not self.cfg_file.endswith('.autotest'):
+            self.cfg_file = '%s.autotest' % self.cfg_file
+            path = os.path.join(self.cfg_dir, self.cfg_file)
+        with open(path, 'w', newline='', errors='surrogateescape') as f:
+            f.write(eol.join(lines) + eol)
+
+    def cuda_not_supported(self, logfilename, returncode, timed_out):
+        """ With --cuda, True if the case is not listed and SU2 refused the GPU options. Otherwise,
+        self.cuda_error says why the case fails regardless of its values (or is None). """
+        self.cuda_error = None
+        if cuda_mode is None:
+            return False
+        entry = self.cuda_entry()
+        listed = entry is not None
+
+        refusal = None
+        output = ''
+        if not timed_out and os.path.isfile(logfilename):
+            with open(logfilename, 'r', errors='replace') as f:
+                output = f.read()
+            if 'GPUassert' not in output:
+                refusal = CUDA_REFUSAL.search(output)
+        reason = ' '.join(refusal.group('reason').split()) if refusal else ''
+
+        if refusal and not listed:
+            print('%s: NOT SUPPORTED ON THE GPU (%s)' % (self.tag, reason))
+            print('==================== End Test: %s ====================\n' % self.tag)
+            sys.stdout.flush()
+            return True
+
+        if refusal:
+            self.cuda_error = 'ERROR: %s is listed for --cuda %s but SU2 refused the GPU options: %s' % (self.tag, cuda_mode, reason)
+        elif not listed:
+            self.cuda_error = 'ERROR: %s has no GPU reference for --cuda %s.' % (self.tag, cuda_mode)
+            if not timed_out and returncode == 0:
+                self.cuda_error += ' It ran, add it to %s after checking it.' % os.path.basename(CUDA_REFERENCE_FILE)
+        else:
+            used_gpu = re.search('(?m)^CUDA_OFFLOAD: ', output)
+            # A dry run prints "Begin Solver" without running it.
+            ran_solver = 'Begin Solver' in output and 'DRY_RUN option enabled' not in output
+            if entry == 'host' and used_gpu:
+                self.cuda_error = 'ERROR: %s is listed as "host" for --cuda %s but it used the GPU, the entry is out of date.' % (self.tag, cuda_mode)
+            elif entry != 'host' and ran_solver and not used_gpu:
+                self.cuda_error = 'ERROR: %s ran the solver without the GPU, the GPU options of --cuda %s had no effect.' % (self.tag, cuda_mode)
+        return False
+
+    def apply_cuda_error(self, passed):
+        if cuda_mode is None or self.cuda_error is None:
+            return passed
+        print(self.cuda_error)
+        return False
 
     def adjust_iter(self, with_tsan=False, with_asan=False):
 

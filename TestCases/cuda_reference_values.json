@@ -1,0 +1,349 @@
+{
+  "serial_regression": {
+    "channel_2D_su2bin_convert": {"flow": "host", "all": "host"},
+    "dry run Euler": {"flow": "cpu"},
+    "channel": {"flow": "cpu"},
+    "naca0012": {
+      "flow": {"test_vals": [-4.031292, -3.524373, 0.27307, 0.009702]}
+    },
+    "oneram6": {"flow": "cpu"},
+    "polar_naca0012": {"flow": "host", "all": "host"},
+    "dry run NS": {"flow": "cpu"},
+    "flatplate": {"flow": "cpu"},
+    "cylinder": {"flow": "cpu"},
+    "poiseuille_profile": {
+      "flow": {"test_vals": [-12.003108, -7.625965, -0.0, 2.089953], "tol": [0.0002, 0.006, 1e-05, 1e-05]}
+    },
+    "dry run RANS": {"flow": "cpu", "all": "cpu"},
+    "rae2822_sa": {
+      "flow": {"test_vals": [-3.058501, -5.137747, 0.790798, 0.019633, 1000.0]},
+      "all": {"test_vals": [-3.058501, -5.137747, 0.790798, 0.019633, 1000.0]}
+    },
+    "rae2822_sst": {
+      "flow": {"test_vals": [-1.916478, -1.4619, 5.894616, 0.611752, 0.016867, 100.0], "tol": [0.002, 0.0002, 0.0002, 0.0007, 0.0002, 1e-05]},
+      "all": {"test_vals": [-1.916483, -1.461899, 5.894616, 0.61175, 0.016866, 100.0], "tol": [0.002, 0.0002, 0.0002, 0.0007, 0.0002, 1e-05]}
+    },
+    "rae2822_sst_sust": {"flow": "cpu", "all": "cpu"},
+    "turb_flatplate": {"flow": "cpu", "all": "cpu"},
+    "turb_sst_flatplate_roughBCWilcox2006": {
+      "flow": {"test_vals": [-5.466799, -2.794269, -3.181512, 0.028707, -3.232114, 1.242198, -0.188821, 0.004029]}
+    },
+    "turb_oneram6": {"flow": "cpu", "all": "cpu"},
+    "turb_naca0012_sa": {
+      "flow": {"test_vals": [-12.036199, -16.380901, 1.080346, 0.018385, 20.0, -3.32968, 20.0, -4.662216, 0.0], "tol": [0.0005, 1e-05, 1e-05, 1e-05, 1e-05, 0.002, 1e-05, 0.0002, 1e-05]},
+      "all": {"test_vals": [-12.036205, -16.380901, 1.080346, 0.018385, 20.0, -3.329736, 20.0, -4.662215, 0.0], "tol": [0.0004, 1e-05, 1e-05, 1e-05, 1e-05, 0.002, 1e-05, 0.0003, 1e-05]}
+    },
+    "turb_naca0012_sst": {
+      "flow": {"test_vals": [-12.095956, -15.251082, -5.906367, 1.070413, 0.015775, -3.194776, 0.0], "tol": [0.002, 1e-05, 1e-05, 1e-05, 1e-05, 0.007, 1e-05]},
+      "all": {"test_vals": [-12.095969, -15.251082, -5.906367, 1.070413, 0.015775, -3.194597, 0.0], "tol": [0.0009, 1e-05, 1e-05, 1e-05, 1e-05, 0.0009, 1e-05]}
+    },
+    "turb_naca0012_sst_2003m": {
+      "flow": {"test_vals": [-7.123885, -10.411824, -3.699107, 1.061646, 0.019047, -2.448468, 0.0]},
+      "all": {"test_vals": [-7.123885, -10.411824, -3.699107, 1.061646, 0.019047, -2.448468, 0.0]}
+    },
+    "turb_naca0012_sst_sust": {
+      "flow": {"test_vals": [-12.082375, -14.83717, -5.733472, 1.000893, 0.019109, -2.634073], "tol": [0.002, 1e-05, 1e-05, 1e-05, 1e-05, 0.003]},
+      "all": {"test_vals": [-12.082464, -14.83717, -5.733472, 1.000893, 0.019109, -2.633865], "tol": [0.002, 1e-05, 1e-05, 1e-05, 1e-05, 0.004]}
+    },
+    "turb_naca0012_sst_fixedvalues": {
+      "flow": {"test_vals": [-5.203461, -10.440022, 0.774067, 1.022342, 0.040538, -3.472877]}
+    },
+    "turb_naca0012_sst_restart_mg": {"flow": "cpu", "all": "cpu"},
+    "dry run Inc Euler": {"flow": "cpu"},
+    "inc_euler_naca0012": {
+      "flow": {"test_vals": [-6.814177, -6.001282, 0.53176, 0.008476]}
+    },
+    "inc_nozzle": {
+      "flow": {"test_vals": [-6.343131, -5.59908, -0.020148, 0.126349]}
+    },
+    "dry run Inc. NS": {"flow": "cpu"},
+    "inc_lam_cylinder": {
+      "flow": {"test_vals": [-4.810561, -5.027242, 0.000854, 3.117457]}
+    },
+    "inc_buoyancy": {"flow": "cpu"},
+    "inc_poly_cylinder": {
+      "flow": {"test_vals": [-8.10605, -2.399652, 0.007546, 1.899161, -173.02]}
+    },
+    "inc_lam_bend": {
+      "flow": {"test_vals": [-3.637676, -3.215047, -0.015963, 1.091261]}
+    },
+    "dry run Inc. RANS": {"flow": "cpu", "all": "cpu"},
+    "inc_turb_naca0012": {"flow": "cpu", "all": "cpu"},
+    "inc_turb_naca0012_sst_sust": {"flow": "cpu", "all": "cpu"},
+    "Schubauer_Klebanoff": {"flow": "cpu"},
+    "cgns_output": {"flow": "cpu", "all": "cpu"},
+    "cgns_mesh_readback": {"flow": "cpu", "all": "cpu"},
+    "cgns_output_bend": {
+      "flow": {"test_vals": [-2.420543, -2.224697, -2.551126, -3.066753, 2.666715]}
+    },
+    "cgns_mesh_readback_bend": {
+      "flow": {"test_vals": [-3.253919, -2.756414, -3.006612, -3.572336, 4.308782]}
+    },
+    "naca0012_geo": {"flow": "cpu"},
+    "intersectionprevention": {"flow": "cpu"},
+    "naca0012_def": {"flow": "cpu"},
+    "naca0012_def_file": {"flow": "cpu"},
+    "rae2822_def": {"flow": "cpu", "all": "cpu"},
+    "naca4412_def": {"flow": "cpu", "all": "cpu"},
+    "brick_tets_def": {"flow": "cpu"},
+    "brick_hex_def": {"flow": "cpu"},
+    "brick_pyra_def": {"flow": "cpu"},
+    "brick_prism_def": {"flow": "cpu"},
+    "brick_prism_rans_def": {"flow": "cpu"},
+    "brick_hex_rans_def": {"flow": "cpu"},
+    "cylinder_ffd_def": {"flow": "cpu"},
+    "sphere_ffd_def": {"flow": "cpu"},
+    "sphere_ffd_def_bspline": {"flow": "cpu"}
+  },
+  "parallel_regression": {
+    "naca0012_su2bin_convert": {"flow": "host", "all": "host"},
+    "channel_2D_su2bin_convert": {"flow": "host", "all": "host"},
+    "naca0012": {
+      "flow": {"test_vals": [-4.024875, -3.520461, 0.275072, 0.009892]}
+    },
+    "channel": {"flow": "cpu"},
+    "oneram6": {"flow": "cpu"},
+    "polar_naca0012": {"flow": "host", "all": "host"},
+    "flatplate": {"flow": "cpu"},
+    "cylinder": {"flow": "cpu"},
+    "poiseuille_profile": {"flow": "cpu"},
+    "rae2822_sa": {
+      "flow": {"test_vals": [-3.032743, -5.137159, 0.79403, 0.01968, 1000.0]},
+      "all": {"test_vals": [-3.032743, -5.137159, 0.79403, 0.01968, 1000.0]}
+    },
+    "rae2822_sst": {"flow": "cpu", "all": "cpu"},
+    "rae2822_sst_sust": {"flow": "cpu", "all": "cpu"},
+    "turb_flatplate": {"flow": "cpu", "all": "cpu"},
+    "turb_sst_flatplate_roughBCKnopp": {
+      "flow": {"test_vals": [-5.058507, -2.460698, -2.846996, 0.447336, -2.595022, 1.49716, -0.188079, 0.004571]}
+    },
+    "turb_sst_flatplate_roughBCAupoix": {
+      "flow": {"test_vals": [-5.278389, -2.302907, -2.89039, 0.227941, -1.393784, 3.192601, -0.188728, 0.007182]}
+    },
+    "turb_oneram6": {"flow": "cpu", "all": "cpu"},
+    "turb_naca0012_sa": {
+      "flow": {"test_vals": [-12.037789, -16.388095, 1.080346, 0.018385, 20.0, -1.562461, 20.0, -4.149191, 0.0], "tol": [0.002, 1e-05, 1e-05, 1e-05, 1e-05, 0.002, 1e-05, 0.0002, 1e-05]},
+      "all": {"test_vals": [-12.037779, -16.388095, 1.080346, 0.018385, 20.0, -1.562465, 20.0, -4.149187, 0.0], "tol": [0.001, 1e-05, 1e-05, 1e-05, 1e-05, 0.002, 1e-05, 0.0002, 1e-05]}
+    },
+    "turb_naca0012_sst": {
+      "flow": {"test_vals": [-12.09488, -15.251082, -5.906365, 1.070413, 0.015775, -2.379277, 0.0], "tol": [0.003, 1e-05, 1e-05, 1e-05, 1e-05, 0.004, 1e-05]},
+      "all": {"test_vals": [-12.094745, -15.251083, -5.906365, 1.070413, 0.015775, -2.379508, 0.0], "tol": [0.002, 1e-05, 1e-05, 1e-05, 1e-05, 0.001, 1e-05]}
+    },
+    "turb_naca0012_sst_sust": {
+      "flow": {"test_vals": [-12.081863, -14.837174, -5.733431, 1.000893, 0.019109, -2.239875], "tol": [0.002, 1e-05, 1e-05, 1e-05, 1e-05, 0.002]},
+      "all": {"test_vals": [-12.081801, -14.837174, -5.733431, 1.000893, 0.019109, -2.240007], "tol": [0.0009, 1e-05, 1e-05, 1e-05, 1e-05, 0.003]}
+    },
+    "turb_naca0012_sst_2003_Vm": {
+      "flow": {"test_vals": [-10.170246, -3.669468, 1.060522, 0.019148, -2.289015]}
+    },
+    "turb_naca0012_sst_1994_KLm": {
+      "flow": {"test_vals": [-10.393994, -3.702889, 1.062124, 0.019077, -2.431801]}
+    },
+    "turb_naca0012_sst_fixedvalues": {
+      "flow": {"test_vals": [-10.439258, 0.774198, 1.022586, 0.04055, -3.725251]}
+    },
+    "turb_naca0012_sst_expliciteuler": {"flow": "cpu"},
+    "turb_naca0012_sst_restart_mg": {"flow": "cpu", "all": "cpu"},
+    "inc_euler_naca0012": {
+      "flow": {"test_vals": [-6.919054, -6.187548, 0.531864, 0.008472]}
+    },
+    "inc_nozzle": {
+      "flow": {"test_vals": [-6.054505, -5.362088, 0.007666, 0.127343]}
+    },
+    "inc_cylinder_split": {"flow": "cpu"},
+    "inc_lam_cylinder": {
+      "flow": {"test_vals": [-4.818915, -5.030983, -0.0001, 3.112089]}
+    },
+    "inc_buoyancy": {"flow": "cpu"},
+    "inc_poly_cylinder": {
+      "flow": {"test_vals": [-2.361649, 0.008124, 1.924593, -172.37]}
+    },
+    "inc_lam_bend": {
+      "flow": {"test_vals": [-3.585744, -3.096247, -0.02212, 1.063761]}
+    },
+    "inc_heatTransfer_BC": {
+      "flow": {"test_vals": [-8.545021, -7.488662, -7.974193, -0.914682, -1675.5]}
+    },
+    "inc_turb_naca0012": {"flow": "cpu", "all": "cpu"},
+    "inc_turb_naca0012_sst_sust": {"flow": "cpu", "all": "cpu"},
+    "turbmod_sa_bsl_rae2822": {
+      "flow": {"test_vals": [-3.121436, -0.454991, -0.866777, -5.120546, 0.780108, 0.017772]},
+      "all": {"test_vals": [-3.121436, -0.454991, -0.866777, -5.120546, 0.780108, 0.017772]}
+    },
+    "turbmod_sa_neg_rae2822": {
+      "flow": {"test_vals": [1.272465, 0.92506, 4.423347, 1.320517, 0.478513, 0.0], "tol": [0.06, 0.4, 20.0, 0.3, 0.1, 1e-05]},
+      "all": {"test_vals": [1.283543, 0.927754, 4.446723, 1.226634, 0.425928, 0.0], "tol": [2.0, 0.6, 0.2, 0.7, 0.4, 1e-05]}
+    },
+    "turbmod_sa_comp_rae2822": {
+      "flow": {"test_vals": [-3.12229, -0.453594, -0.866879, -5.149533, 0.780583, 0.017745]}
+    },
+    "turbmod_sa_edw_rae2822": {
+      "flow": {"test_vals": [-3.162635, -0.419127, -0.871508, -4.848219, 0.800777, 0.017488]}
+    },
+    "turbmod_sa_comp_edw_rae2822": {
+      "flow": {"test_vals": [-3.10403, -0.379596, -0.841953, -5.284062, 0.799103, 0.019422]}
+    },
+    "turbmod_sa_qcr_rae2822": {
+      "flow": {"test_vals": [-2.98775, -0.398362, -0.770462, -5.059393, 0.772137, 0.017054]},
+      "all": {"test_vals": [-2.98775, -0.398362, -0.770462, -5.059393, 0.772137, 0.017054]}
+    },
+    "Schubauer_Klebanoff": {"flow": "cpu"},
+    "aeroacoustics_square_cylinder": {"flow": "host", "all": "host"},
+    "cgns_writer": {"flow": "cpu", "all": "cpu"},
+    "cgns_output": {"flow": "cpu", "all": "cpu"},
+    "cgns_mesh_readback": {"flow": "cpu", "all": "cpu"},
+    "cgns_output_bend": {
+      "flow": {"test_vals": [-2.412832, -2.209848, -2.545358, -3.057702, 2.47221]}
+    },
+    "cgns_mesh_readback_bend": {
+      "flow": {"test_vals": [-3.256719, -2.770045, -3.00796, -3.567079, 4.317942]}
+    },
+    "stl_writer_test": {"flow": "cpu", "all": "cpu"},
+    "ascii_restart_writer": {"flow": "cpu", "all": "cpu"},
+    "ascii_paraview_writer": {"flow": "cpu", "all": "cpu"},
+    "ascii_tecplot_writer": {"flow": "cpu", "all": "cpu"},
+    "ascii_surface_paraview_writer": {"flow": "cpu", "all": "cpu"},
+    "ascii_surface_tecplot_writer": {"flow": "cpu", "all": "cpu"},
+    "ascii_mesh_writer": {"flow": "cpu", "all": "cpu"},
+    "naca0012_def": {"flow": "cpu"},
+    "naca0012_def_camber": {"flow": "cpu"},
+    "naca0012_def_file": {"flow": "cpu"},
+    "rae2822_def": {
+      "flow": {"test_vals": [1.09916e-08], "tol": 1e-09},
+      "all": {"test_vals": [1.09916e-08], "tol": 1e-09}
+    },
+    "naca4412_def": {
+      "flow": {"test_vals": [1.97286e-10], "tol": 2e-11},
+      "all": {"test_vals": [1.97286e-10], "tol": 2e-11}
+    },
+    "brick_tets_def": {"flow": "cpu"},
+    "brick_hex_def": {"flow": "cpu"},
+    "brick_pyra_def": {"flow": "cpu"},
+    "brick_prism_def": {"flow": "cpu"},
+    "brick_prism_rans_def": {"flow": "cpu"},
+    "brick_hex_rans_def": {"flow": "cpu"},
+    "cylinder_ffd_def": {
+      "flow": {"test_vals": [0.000905124], "tol": 1e-05}
+    },
+    "sphere_ffd_def": {"flow": "cpu"},
+    "sphere_ffd_def_bspline": {"flow": "cpu"},
+    "naca0012_cst": {"flow": "cpu", "all": "cpu"}
+  },
+  "hybrid_regression": {
+    "channel_2D_su2bin_convert": {"flow": "host", "all": "host"},
+    "channel": {"flow": "cpu"},
+    "naca0012": {
+      "flow": {"test_vals": [-4.031292, -3.524373, 0.27307, 0.009702]}
+    },
+    "oneram6": {
+      "flow": {"test_vals": [0.277086, 0.006619]}
+    },
+    "flatplate": {
+      "flow": {"test_vals": [-8.715606, -3.24197, 0.001084, 0.03628, 2.3615, -2.3253, 0.0, 0.0]}
+    },
+    "cylinder": {
+      "flow": {"test_vals": [-8.725171, -3.234867, -0.028017, 1.605526, 0.0]}
+    },
+    "poiseuille_profile": {
+      "flow": {"test_vals": [-12.003108, -7.625965, -0.0, 2.089953], "tol": [0.0002, 0.006, 0.0001, 0.0001]}
+    },
+    "rae2822_sa": {
+      "flow": {"test_vals": [-3.058501, -5.137747, 0.790798, 0.019633, 1000.0]},
+      "all": {"test_vals": [-3.058501, -5.137747, 0.790798, 0.019633, 1000.0]}
+    },
+    "rae2822_sst": {
+      "flow": {"test_vals": [-1.4619, 5.894616, 0.611752, 0.016866, 100.0], "tol": [0.0002, 0.0002, 0.0007, 0.0002, 0.0001]},
+      "all": {"test_vals": [-1.461899, 5.894616, 0.61175, 0.016866, 100.0], "tol": [0.0002, 0.0002, 0.0007, 0.0002, 0.0001]}
+    },
+    "rae2822_sst_sust": {
+      "flow": {"test_vals": [-2.464309, 5.852571, 0.490309, 0.042519]},
+      "all": {"test_vals": [-2.464309, 5.852571, 0.490309, 0.042519]}
+    },
+    "turb_flatplate": {
+      "flow": {"test_vals": [-0.187358, 0.003712, 10.0, -2.181754]},
+      "all": {"test_vals": [-0.187358, 0.003712, 10.0, -2.181754]}
+    },
+    "turb_oneram6": {"flow": "cpu", "all": "cpu"},
+    "turb_naca0012_sa": {
+      "flow": {"test_vals": [-12.036203, -16.380901, 1.080346, 0.018385, 20.0, -3.329697, 20.0, -4.66222, 0.0], "tol": [0.0004, 0.0001, 0.0001, 0.0001, 0.0001, 0.002, 0.0001, 0.0002, 0.0001]},
+      "all": {"test_vals": [-12.036205, -16.380901, 1.080346, 0.018385, 20.0, -3.329736, 20.0, -4.662215, 0.0], "tol": [0.0004, 0.0001, 0.0001, 0.0001, 0.0001, 0.002, 0.0001, 0.0003, 0.0001]}
+    },
+    "turb_naca0012_sst": {
+      "flow": {"test_vals": [-12.095994, -15.251082, -5.906367, 1.070413, 0.015775, -3.19478, 0.0], "tol": [0.0008, 0.0001, 0.0001, 0.0001, 0.0001, 0.004, 0.0001]},
+      "all": {"test_vals": [-12.095969, -15.251082, -5.906367, 1.070413, 0.015775, -3.194597, 0.0], "tol": [0.0009, 0.0001, 0.0001, 0.0001, 0.0001, 0.0009, 0.0001]}
+    },
+    "turb_naca0012_sst_sust": {
+      "flow": {"test_vals": [-12.08233, -14.83717, -5.733472, 1.000893, 0.019109, -2.634143], "tol": [0.002, 0.0001, 0.0001, 0.0001, 0.0001, 0.003]},
+      "all": {"test_vals": [-12.082464, -14.83717, -5.733472, 1.000893, 0.019109, -2.633865], "tol": [0.002, 0.0001, 0.0001, 0.0001, 0.0001, 0.004]}
+    },
+    "turb_naca0012_sst_fixedvalues": {
+      "flow": {"test_vals": [-5.203461, -10.440022, 0.774067, 1.022342, 0.040538, -3.472877]}
+    },
+    "turb_naca0012_sst_expliciteuler": {"flow": "cpu"},
+    "turb_naca0012_sst_restart_mg": {
+      "flow": {"test_vals": [-6.548202, -5.05715, 0.83024, -0.008813, 0.078176]},
+      "all": {"test_vals": [-6.548202, -5.05715, 0.83024, -0.008813, 0.078176]}
+    },
+    "inc_euler_naca0012": {
+      "flow": {"test_vals": [-6.814177, -6.001282, 0.53176, 0.008476]}
+    },
+    "inc_nozzle": {
+      "flow": {"test_vals": [-6.296328, -5.566691, 0.008823, 0.126187]}
+    },
+    "inc_lam_cylinder": {
+      "flow": {"test_vals": [-4.810561, -5.027242, 0.000854, 3.117457]}
+    },
+    "inc_buoyancy": {"flow": "cpu"},
+    "inc_poly_cylinder": {
+      "flow": {"test_vals": [-8.10605, -2.399652, 0.007546, 1.899161, -173.02]}
+    },
+    "inc_lam_bend": {
+      "flow": {"test_vals": [-3.637676, -3.215047, -0.015963, 1.091261]}
+    },
+    "inc_turb_naca0012": {
+      "flow": {"test_vals": [-4.758064, -10.974498, -3e-06, -0.028654, 3.0, -4.499423, 2.0, -4.951202]},
+      "all": {"test_vals": [-4.758064, -10.974498, -3e-06, -0.028654, 3.0, -4.499423, 2.0, -4.951202]}
+    },
+    "inc_turb_naca0012_sst_sust": {
+      "flow": {"test_vals": [-7.169704, 0.332779, 2.1e-05, 0.312114]},
+      "all": {"test_vals": [-7.169704, 0.332779, 2.1e-05, 0.312114]}
+    }
+  },
+  "vandv": {
+    "flatplate_sst1994m": {
+      "flow": {"test_vals": [-13.040001, -10.136532, -10.939212, -7.974328, -10.323883, -4.732753, 0.002801], "tol": [0.03, 0.006, 0.02, 0.3, 8e-05, 0.002, 1e-05]},
+      "all": {"test_vals": [-13.04007, -10.136514, -10.939267, -7.975244, -10.323881, -4.732744, 0.002801], "tol": [0.03, 0.007, 0.04, 0.3, 0.0002, 0.004, 1e-05]}
+    },
+    "bump_sst1994m": {
+      "flow": {"test_vals": [-11.92905, -10.096179, -9.512948, -6.446404, -11.780237, -6.986147, 0.004931], "tol": [0.003, 0.002, 7e-05, 0.003, 0.02, 0.007, 1e-05]},
+      "all": {"test_vals": [-11.92905, -10.096172, -9.512948, -6.446404, -11.780284, -6.988891, 0.004931], "tol": [0.003, 0.002, 7e-05, 0.003, 0.02, 0.003, 1e-05]}
+    }
+  },
+  "tutorials": {
+    "sudo_bend_design_primal": {
+      "flow": {"test_vals": [-12.284003, -10.880361, -11.358047, -10.870217, -11.009351, -7.754365, 64.578]},
+      "all": {"test_vals": [-12.284003, -10.880361, -11.358047, -10.870217, -11.009351, -7.754365, 64.578]}
+    },
+    "inviscid_bump_tutorial": {
+      "flow": {"test_vals": [-1.437425, 4.075857, 0.085689, 0.123809]}
+    },
+    "inviscid_onera_tutorial": {"flow": "cpu"},
+    "laminar_cylinder_tutorial": {
+      "flow": {"test_vals": [-6.162141, -0.699617, -0.080597, 42.990519]}
+    },
+    "laminar_flatplate_tutorial": {"flow": "cpu"},
+    "turbulent_flatplate_tutorial": {
+      "flow": {"test_vals": [-2.258584, -4.901015, -0.429321, 0.201034]},
+      "all": {"test_vals": [-2.258584, -4.901015, -0.429321, 0.201034]}
+    },
+    "transitional_flatplate_tutorial": {
+      "flow": {"test_vals": [-22.015304, -15.330766, 0.0, 0.023944], "tol": [0.03, 1e-05, 1e-05, 1e-05]}
+    },
+    "turbulent_oneram6_tutorial": {
+      "flow": {"test_vals": [-4.564441, -11.534926, 0.249997, 0.080938]},
+      "all": {"test_vals": [-4.564441, -11.534926, 0.249997, 0.080938]}
+    },
+    "design_inv_naca0012": {"flow": "cpu"},
+    "sudo_bend_design_fado": {"flow": "cpu", "all": "cpu"}
+  }
+}
