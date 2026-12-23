@@ -65,19 +65,10 @@ namespace MemoryAllocation {
  *       anonymous pages are zero already and are only backed when they are first touched, so a zero filled
  *       array that is never read on the host (the device keeps the data) costs nothing, and one that is used is
  *       faulted in 2 MiB pages (advice MADV_HUGEPAGE), several times faster. Values are not affected.
- *       SU2_GPU_HUGEPAGES=0 gives the plain allocation back.
  */
 namespace detail {
 inline constexpr size_t hugePage = size_t(2) << 20;
 inline constexpr size_t hugeThreshold = size_t(4) << 20;
-
-inline bool HugePagesEnabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("SU2_GPU_HUGEPAGES");
-    return env == nullptr || env[0] != '0';
-  }();
-  return enabled;
-}
 
 struct MappedRegions {
   std::mutex mutex;
@@ -150,7 +141,7 @@ inline T* aligned_alloc(size_t alignment, size_t size) noexcept {
 #ifdef SU2_LARGE_HOST_ARRAYS_MMAP
   /*--- Large zero filled arrays are mapped, not filled. Other large arrays are aligned to the huge page size and
    * advised below. ---*/
-  const bool huge = detail::HugePagesEnabled() && size >= detail::hugeThreshold;
+  const bool huge = size >= detail::hugeThreshold;
   if (huge && ZeroInit && alignment <= detail::hugePage) {
     if (void* mapped = detail::MapZeroed(round_up(detail::hugePage, size))) return static_cast<T*>(mapped);
   }

@@ -45,7 +45,7 @@ struct IluTriSolveResult {
   unsigned nChunks = 0;
   unsigned nRuns = 0;     /*!< \brief Sync-free runs done. */
   unsigned nMismatch = 0; /*!< \brief Runs whose output differs in any bit from the level-scheduled one. */
-  double msLevels = 0;    /*!< \brief Time of one level-scheduled apply, only with SU2_GPU_ILU_TEST_TIMING=1. */
+  double msLevels = 0;    /*!< \brief Time of one level-scheduled apply, only with timing. */
   double msSyncFree = 0;  /*!< \brief Time of one sync-free apply, idem. */
 };
 
@@ -54,12 +54,18 @@ struct IluTriSolveResult {
  *        values, valD holds the factor of each diagonal block), once level scheduled and \p reps times sync-free
  *        (in a replayed CUDA graph, the output is poisoned before every run).
  * \param[in] warps - number of persistent warps of the sync-free launch (0: fill the GPU).
+ * \param[in] timing - also measure both solves (msLevels, msSyncFree).
  * \note Returns an empty result (nRuns == 0) if nVar > 5 or the device does not support the sync-free kernels.
  */
 template <class T>
 IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPattern& pattern,
                                  const std::vector<T>& valL, const std::vector<T>& valU, const std::vector<T>& valD,
-                                 const std::vector<T>& rhs, unsigned reps, unsigned warps);
+                                 const std::vector<T>& rhs, unsigned reps, unsigned warps,
+                                 bool timing = false);
+
+/*! \brief The ILU of nVar <= 5 uses the one-block-per-row kernels, the reference of the packed ones. Affects the
+ *         factorizations and the solve graphs that are made while it is on. */
+void SetIluLegacyKernels(bool on);
 
 struct IluJacobiResult {
   std::vector<double> exact;  /*!< \brief Output of the exact (level-scheduled) solve. */

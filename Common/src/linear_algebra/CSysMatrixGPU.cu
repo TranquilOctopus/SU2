@@ -29,7 +29,6 @@
 #include "../../include/basic_types/codi_host_only.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
@@ -494,7 +493,7 @@ __global__ void IluBackwardKernel(const su2uint* __restrict__ level_idx, unsigne
  * memory and __syncthreads go through __shfl_sync restricted to the lanes of the row's group, in
  * the same order as the old reductions, so no result changes. Each lane only ever reads and writes
  * its own entry of a block in global memory. nVar > 5 (more than 32 lanes per row) keeps the
- * old kernels. The old kernels also stay for SU2_GPU_ILU_LEGACY=1 and as the reference of the
+ * old kernels. The old kernels also stay as the reference of the
  * unit tests. ---*/
 
 /*! \brief Product that the compiler may not fuse with a following add, to keep an intermediate
@@ -1231,11 +1230,8 @@ __global__ void QuantizedBlockLDU_SpMV_kernel(
   y[iRow * nVar + iVar] = sum;
 }
 
-/*! \brief SU2_GPU_ILU_LEGACY=1 selects the one-block-per-row ILU kernels (reference for the unit tests). */
-inline bool IluLegacyKernels() {
-  const char* e = std::getenv("SU2_GPU_ILU_LEGACY");
-  return e != nullptr && e[0] == '1';
-}
+/*! \brief Set by SU2_GPU_TEST::SetIluLegacyKernels, the one-block-per-row ILU kernels also serve nVar <= 5. */
+bool iluLegacyKernels = false;
 
 /*!
  * \brief Warps per block of a packed ILU launch over \p rows rows. About two warps per SM or more
@@ -1294,13 +1290,6 @@ inline void AllocatePointerSlots(T**& d_slots, T**& h_slots, int n) {
   if (h_slots == nullptr) gpuErrChk(cudaMallocHost(reinterpret_cast<void**>(&h_slots), n * sizeof(T*)));
 }
 
-/*! \brief SU2_GPU_ILU_LEVELS=1 selects the level-scheduled triangular solves (one launch per level) instead of
- *         the sync-free ones. */
-inline bool IluLevelsOnly() {
-  const char* e = std::getenv("SU2_GPU_ILU_LEVELS");
-  return e != nullptr && e[0] == '1';
-}
-
 /*! \brief Threads per block of the sync-free kernels. */
 constexpr unsigned kSyncFreeThreads = 128;
 
@@ -1333,10 +1322,10 @@ inline std::vector<uint2> BuildSyncFreeChunks(const std::vector<su2uint>& level_
  * \brief Blocks of a persistent sync-free launch. A warp that has claimed a chunk but waits for its neighbours
  *        occupies the GPU and polls memory, and polling hurts the warps that can work, so the launch has about
  *        kWarpsPerLevelChunk warps per chunk of an average level (the parallelism the dependencies offer), at least
- *        kMinWarps and at most what fits the GPU. SU2_GPU_ILU_SF_WARPS=n overrides the number of warps (tuning).
+ *        kMinWarps and at most what fits the GPU. A non zero \p requestedWarps replaces that number (unit tests).
  */
 template <int N, class K>
-inline unsigned SyncFreeBlocks(K kernel, unsigned long nChunks, unsigned long nLevels) {
+inline unsigned SyncFreeBlocks(K kernel, unsigned long nChunks, unsigned long nLevels, unsigned long requestedWarps) {
   /*--- Measured: the best is about 16 for nVar = 1 (32 rows per chunk) and 4 to 8 for the others. ---*/
   constexpr unsigned long kWarpsPerLevelChunk = N == 1 ? 16 : 6, kMinWarps = 32;
   int dev = 0, nSM = 1, perSM = 1;
@@ -1346,10 +1335,7 @@ inline unsigned SyncFreeBlocks(K kernel, unsigned long nChunks, unsigned long nL
   const unsigned long maxBlocks = static_cast<unsigned long>(std::max(nSM, 1)) * std::max(perSM, 1);
   const unsigned wpb = kSyncFreeThreads / 32;
   const unsigned long perLevel = (nChunks + std::max(nLevels, 1ul) - 1) / std::max(nLevels, 1ul);
-  unsigned long factor = kWarpsPerLevelChunk;
-  if (const char* e = std::getenv("SU2_GPU_ILU_SF_FACTOR")) factor = std::max(1l, std::atol(e));
-  unsigned long warps = std::max(kMinWarps, factor * perLevel);
-  if (const char* e = std::getenv("SU2_GPU_ILU_SF_WARPS")) warps = std::max(1l, std::atol(e));
+  unsigned long warps = requestedWarps > 0 ? requestedWarps : std::max(kMinWarps, kWarpsPerLevelChunk * perLevel);
   warps = std::min<unsigned long>(warps, nChunks);
   return static_cast<unsigned>(std::min<unsigned long>(maxBlocks, std::max<unsigned long>(1, (warps + wpb - 1) / wpb)));
 }
@@ -1393,7 +1379,7 @@ void LaunchIluLevelsPacked(cudaStream_t stream, const std::vector<su2uint>& leve
 template <class ScalarType, int N>
 void LaunchIluSyncFree(cudaStream_t stream, const uint4* rec_l, const uint4* rec_u, const uint2* chunks,
                        unsigned nChunks, unsigned nLevels, DeviceLDU<ScalarType> M, ScalarType* const* slots,
-                       unsigned long nRows, ScalarType* tmp, unsigned* tickets) {
+                       unsigned long nRows, ScalarType* tmp, unsigned* tickets, unsigned long requestedWarps = 0) {
   int dev = 0, nSM = 1;
   gpuErrChk(cudaGetDevice(&dev));
   gpuErrChk(cudaDeviceGetAttribute(&nSM, cudaDevAttrMultiProcessorCount, dev));
@@ -1404,9 +1390,9 @@ void LaunchIluSyncFree(cudaStream_t stream, const uint4* rec_l, const uint4* rec
   IluSyncFreeFillKernel<ScalarType><<<fillBlocks, 256, 0, stream>>>(nullptr, 0, tmp, n, tickets);
   const auto fwd = IluForwardSyncFreeKernel<ScalarType, N>;
   const auto bwd = IluBackwardSyncFreeKernel<ScalarType, N>;
-  fwd<<<SyncFreeBlocks<N>(fwd, nChunks, nLevels), kSyncFreeThreads, 0, stream>>>(rec_l, chunks, nChunks, M, slots, tmp, tickets);
+  fwd<<<SyncFreeBlocks<N>(fwd, nChunks, nLevels, requestedWarps), kSyncFreeThreads, 0, stream>>>(rec_l, chunks, nChunks, M, slots, tmp, tickets);
   IluSyncFreeFillKernel<ScalarType><<<fillBlocks, 256, 0, stream>>>(slots, 1, nullptr, n, nullptr);
-  bwd<<<SyncFreeBlocks<N>(bwd, nChunks, nLevels), kSyncFreeThreads, 0, stream>>>(rec_u, chunks, nChunks, nRows, M, slots, tmp,
+  bwd<<<SyncFreeBlocks<N>(bwd, nChunks, nLevels, requestedWarps), kSyncFreeThreads, 0, stream>>>(rec_u, chunks, nChunks, nRows, M, slots, tmp,
                                                                      tickets);
 }
 
@@ -1531,9 +1517,9 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
   if (aux_stream == nullptr) gpuErrChk(cudaStreamCreate(&aux_stream));
 
   /*--- Launch the factorization of rows[begin, begin+size) of an index table: the packed kernel (a
-   * group of nVar*nVar lanes per row, several rows per block) where nVar allows it, otherwise or with
-   * SU2_GPU_ILU_LEGACY=1 the old one-block-per-row kernel. Both do the same arithmetic. ---*/
-  const bool legacy = IluLegacyKernels();
+   * group of nVar*nVar lanes per row, several rows per block) where nVar allows it, otherwise the
+   * one-block-per-row kernel. Both do the same arithmetic. ---*/
+  const bool legacy = iluLegacyKernels;
   const IluPermMaps maps{d_ilu_map_l, d_ilu_map_u, d_ilu_perm};
   auto launchFactor = [&](const su2uint* idx, unsigned long begin, unsigned long size) {
     if (!legacy && DispatchPackedNVar(nVar, [&](auto nv) {
@@ -1683,12 +1669,11 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
   if (precond_fwd_graph_exec == nullptr) {
     SU2_ZONE_SCOPED_N("ILU graph capture")
 
-    const bool legacy = IluLegacyKernels();
+    const bool legacy = iluLegacyKernels;
     const bool jacobi = config->GetIluOptions().GPUTrisolve == ILU_GPU_TRISOLVE::JACOBI;
     const unsigned jacobiSweeps = config->GetIluOptions().GPUTrisolveSweeps;
     if (jacobi && (legacy || nVar > 5)) {
-      SU2_MPI::Error("LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI needs the packed ILU kernels (at most 5 variables per point,\n"
-                     "SU2_GPU_ILU_LEGACY unset).", CURRENT_FUNCTION);
+      SU2_MPI::Error("LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI needs the packed ILU kernels (at most 5 variables per point).", CURRENT_FUNCTION);
     }
     if (!legacy && !jacobi && d_precond_rec_l == nullptr) {
       const size_t n = precond_level_ptr.back();
@@ -1704,7 +1689,7 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
       gpuErrChk(cudaStreamSynchronize(aux_stream));
     }
     /*--- Device buffers of the sync-free solve, allocated outside of the capture. ---*/
-    const bool syncFree = !legacy && !jacobi && !IluLevelsOnly() && nVar <= 5 && DeviceSupportsSyncFree();
+    const bool syncFree = !legacy && !jacobi && nVar <= 5 && DeviceSupportsSyncFree();
     /*--- The Jacobi sweeps need the two work vectors, in one buffer (d_ilu_tmp is not used otherwise in this mode). ---*/
     if (jacobi && d_ilu_tmp == nullptr) {
       d_ilu_tmp = GPUMemoryAllocation::gpu_alloc<ScalarType>(2 * nPointDomain * nVar * sizeof(ScalarType));
@@ -1727,10 +1712,10 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
     }
 
     /*--- Triangular solves, (L+I).prod = vec then U.prod = prod. The packed kernels do the same
-     * arithmetic as the old ones (IluForwardKernel / IluBackwardKernel), which are used for nVar > 5 and
-     * with SU2_GPU_ILU_LEGACY=1. Of the packed ones the default is the sync-free pair (one launch per
-     * direction, see IluForwardSyncFreeKernel), SU2_GPU_ILU_LEVELS=1 selects the level-scheduled pair (one
-     * exact pass over the levels in each direction, see IluForwardPackedKernel). ---*/
+     * arithmetic as the one-block-per-row ones (IluForwardKernel / IluBackwardKernel), which are used for
+     * nVar > 5. Of the packed ones the sync-free pair is used (one launch per direction, see
+     * IluForwardSyncFreeKernel), and the level-scheduled pair (one exact pass over the levels in each
+     * direction, see IluForwardPackedKernel) on devices without the sync-free kernels. ---*/
     const bool packed = !legacy && DispatchPackedNVar(nVar, [&](auto nv) {
       constexpr int N = decltype(nv)::value;
       if (jacobi) {
@@ -2389,10 +2374,12 @@ void CSysMatrix<ScalarType>::JoinBoundaryWithDevice() {
 
 namespace SU2_GPU_TEST {
 
+void SetIluLegacyKernels(bool on) { iluLegacyKernels = on; }
+
 template <class T>
 IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPattern& pattern,
                                  const std::vector<T>& valL, const std::vector<T>& valU, const std::vector<T>& valD,
-                                 const std::vector<T>& rhs, unsigned reps, unsigned warps) {
+                                 const std::vector<T>& rhs, unsigned reps, unsigned warps, bool timing) {
   IluTriSolveResult res;
   if (nVar < 1 || nVar > 5 || nRows == 0 || !DeviceSupportsSyncFree()) return res;
 
@@ -2476,18 +2463,16 @@ IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPa
 
   /*--- Sync-free solve in a graph, replayed. The output is filled with NaN bytes before every replay, so a row
    * that reads a neighbour before it is done produces NaN. ---*/
-  if (warps > 0) setenv("SU2_GPU_ILU_SF_WARPS", std::to_string(warps).c_str(), 1);
   cudaGraph_t graph;
   cudaGraphExec_t exec;
   gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
   DispatchPackedNVar(nVar, [&](auto nv) {
     constexpr int N = decltype(nv)::value;
-    LaunchIluSyncFree<T, N>(stream, dRecL, dRecU, dChunks, res.nChunks, res.nLevels, M, dSlots, nRows, dTmp, dTickets);
+    LaunchIluSyncFree<T, N>(stream, dRecL, dRecU, dChunks, res.nChunks, res.nLevels, M, dSlots, nRows, dTmp, dTickets, warps);
   });
   gpuErrChk(cudaStreamEndCapture(stream, &graph));
   gpuErrChk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
   gpuErrChk(cudaGraphDestroy(graph));
-  if (warps > 0) unsetenv("SU2_GPU_ILU_SF_WARPS");
 
   for (unsigned r = 0; r < reps; ++r) {
     gpuErrChk(cudaMemsetAsync(dProd, 0xff, nRows * nVar * sizeof(T), stream));
@@ -2499,8 +2484,8 @@ IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPa
     if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(T)) != 0) ++res.nMismatch;
   }
 
-  /*--- Optional timing of the two solves, per apply, as replayed graphs (SU2_GPU_ILU_TEST_TIMING=1). ---*/
-  if (const char* e = std::getenv("SU2_GPU_ILU_TEST_TIMING"); e != nullptr && e[0] == '1') {
+  /*--- Optional timing of the two solves, per apply, as replayed graphs. ---*/
+  if (timing) {
     cudaGraph_t graphL;
     cudaGraphExec_t execL;
     gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -2547,13 +2532,13 @@ template IluTriSolveResult RunIluTriSolve<su2mixedfloat>(unsigned, unsigned long
                                                          const std::vector<su2mixedfloat>&,
                                                          const std::vector<su2mixedfloat>&,
                                                          const std::vector<su2mixedfloat>&,
-                                                         const std::vector<su2mixedfloat>&, unsigned, unsigned);
+                                                         const std::vector<su2mixedfloat>&, unsigned, unsigned, bool);
 #if defined(USE_MIXED_PRECISION) && !defined(USE_SINGLE_PRECISION)
 template IluTriSolveResult RunIluTriSolve<passivedouble>(unsigned, unsigned long, const IluPattern&,
                                                          const std::vector<passivedouble>&,
                                                          const std::vector<passivedouble>&,
                                                          const std::vector<passivedouble>&,
-                                                         const std::vector<passivedouble>&, unsigned, unsigned);
+                                                         const std::vector<passivedouble>&, unsigned, unsigned, bool);
 #endif
 
 template <class T>

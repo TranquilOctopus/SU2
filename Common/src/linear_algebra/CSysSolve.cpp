@@ -663,7 +663,7 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
       auto& state = *deviceState;
       FgmresGPU::Begin(state, beta);
       const int speculate = FgmresGPU::Speculate();
-      size_t launched = 0, speculative = 0;
+      size_t launched = 0;
       ScalarType betaPrev = beta;
 
       auto launch = [&](size_t j) {
@@ -690,7 +690,6 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
           const ScalarType estimate = beta * (beta / betaPrev);
           if (speculate == 2 || !(estimate < 4 * tol * norm0)) {
             launch(i + 1);
-            ++speculative;
           }
         }
 
@@ -716,7 +715,6 @@ unsigned long CSysSolve<ScalarType>::FGMRES_LinSolver(const CSysVector<ScalarTyp
           END_SU2_OMP_MASTER
         }
       }
-      FgmresGPU::NoteSolveEnd(speculative, launched > i ? launched - i : 0);
     }
   }
 #endif

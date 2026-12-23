@@ -58,13 +58,13 @@ struct Status {
   bool ok;     /*!< \brief False if the norm of the orthogonalized vector was 0 or NaN (the host's orthog_ok). */
 };
 
-/*! \brief Whether the device control is switched on (SU2_GPU_FGMRES_DEVICE=0 selects the host control). */
+/*! \brief Whether the device control is switched on (on by default, off selects the host control). */
 bool Enabled();
 void SetEnabled(bool on);
 
 /*!
  * \brief Whether the next iteration is launched before the result of the current one is known
- *        (SU2_GPU_FGMRES_SPECULATE): 0 never, 1 unless the residual is expected to be close to the tolerance (default),
+ *        0 never, 1 unless the residual is expected to be close to the tolerance (default),
  *        2 always (the iteration launched ahead of a converging solve is discarded, used by the tests).
  */
 int Speculate();
@@ -92,10 +92,6 @@ Status Wait(FgmresGPUState& s, size_t i);
  *        device, asynchronous.
  */
 void Finish(FgmresGPUState& s, size_t n, const std::vector<CSysVector<double>>& basis, CSysVector<double>& x);
-
-/*! \brief Statistics (printed at exit if SU2_GPU_FGMRES_STATS=1): launches of iterations that were speculative and
- *         of those that were discarded (the solve converged before them). */
-void NoteSolveEnd(size_t speculativeLaunches, size_t discarded);
 
 /*! \brief Entry points of the unit test: the control arithmetic alone, on given inputs. */
 namespace Testing {

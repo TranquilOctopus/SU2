@@ -607,10 +607,10 @@ TEST_CASE("FGMRES solve on the device matches the CPU", "[LinearAlgebra][CUDA]")
 
 /*! @brief Builds the GPU ILU of a random diagonally dominant matrix twice (the second build refines the first
  * with a different matrix, as in the solver) and applies it to a random vector after each build. Returns both
- * outputs. With legacy = true the old one-block-per-row kernels are used (SU2_GPU_ILU_LEGACY=1 while the
+ * outputs. With legacy = true the old one-block-per-row kernels are used (SetIluLegacyKernels while the
  * graphs are captured), otherwise the packed ones. */
 static std::vector<double> RunGpuIlu(bool legacy, unsigned short nVar, unsigned long sweeps) {
-  if (legacy) setenv("SU2_GPU_ILU_LEGACY", "1", 1);
+  SU2_GPU_TEST::SetIluLegacyKernels(legacy);
   std::vector<double> out;
   {
     Mesh mesh;
@@ -642,7 +642,7 @@ static std::vector<double> RunGpuIlu(bool legacy, unsigned short nVar, unsigned 
       for (unsigned long i = 0; i < nPointDomain * nVar; ++i) out.push_back(SU2_TYPE::GetValue(y[i]));
     }
   }
-  if (legacy) unsetenv("SU2_GPU_ILU_LEGACY");
+  SU2_GPU_TEST::SetIluLegacyKernels(false);
   return out;
 }
 
@@ -965,7 +965,7 @@ TEST_CASE("Config error: Jacobi sweeps with the exact triangular solves", "[.con
 }
 
 /*! @brief Timing of the sync-free against the level-scheduled solve on structured grids (hidden test, run it with
- * the name "[.bench]" and SU2_GPU_ILU_TEST_TIMING=1). Natural ordering, so the levels are the wavefronts. */
+ * the name "[.bench]"). Natural ordering, so the levels are the wavefronts. */
 TEST_CASE("Sync-free ILU triangular solve timing", "[.bench]") {
   struct Grid {
     unsigned nx, ny, nz;
@@ -984,7 +984,7 @@ TEST_CASE("Sync-free ILU triangular solve timing", "[.bench]") {
     for (const unsigned nVar : {1u, 4u, 5u}) {
       const auto p = MakeTriSolveProblem(nVar, lower, 900 + nVar);
       const auto res =
-          SU2_GPU_TEST::RunIluTriSolve<TestScalar>(nVar, p.nRows, p.pattern, p.valL, p.valU, p.valD, p.rhs, 5, 0);
+          SU2_GPU_TEST::RunIluTriSolve<TestScalar>(nVar, p.nRows, p.pattern, p.valL, p.valU, p.valD, p.rhs, 5, 0, true);
       std::cout << "grid " << g.nx << "x" << g.ny << "x" << g.nz << " nVar " << nVar << ": levels " << res.nLevels
                 << ", chunks " << res.nChunks << ", levels " << res.msLevels << " ms, sync-free " << res.msSyncFree
                 << " ms, mismatches " << res.nMismatch << std::endl;

@@ -724,28 +724,8 @@ namespace FgmresGPU {
 
 namespace {
 
-bool EnvFlag(const char* name, bool defaultValue) {
-  const char* e = std::getenv(name);
-  return (e == nullptr || e[0] == '\0') ? defaultValue : (e[0] != '0');
-}
-
-bool enabled = EnvFlag("SU2_GPU_FGMRES_DEVICE", true);
-bool useGraph = EnvFlag("SU2_GPU_FGMRES_GRAPH", true);
-int speculate = [] {
-  const char* e = std::getenv("SU2_GPU_FGMRES_SPECULATE");
-  return (e == nullptr || e[0] < '0' || e[0] > '2') ? 1 : e[0] - '0';
-}();
-
-struct StatsCounters {
-  unsigned long solves = 0, iterations = 0, speculative = 0, wasted = 0;
-  ~StatsCounters() {
-    if (EnvFlag("SU2_GPU_FGMRES_STATS", false)) {
-      std::cerr << "FGMRES device control: " << solves << " solves, " << iterations << " iterations, " << speculative
-                << " speculative launches, " << wasted << " discarded." << std::endl;
-    }
-  }
-};
-StatsCounters stats;
+bool enabled = true;
+int speculate = 1;
 
 /*! \brief The launch sequence of iteration i on a stream, w = the basis (pointers set in base.ptr[0..i+1)). */
 void EnqueueIteration(FgmresGPUState& s, size_t i, FusedLinCombArgs<double> a, double* v, unsigned long nElm,
@@ -772,7 +752,7 @@ void EnqueueIteration(FgmresGPUState& s, size_t i, FusedLinCombArgs<double> a, d
     gpuErrChk(cudaMemcpyAsync(&s.h_status[i], &s.d_status[i], sizeof(FgmresStatus), cudaMemcpyDeviceToHost, st));
   }
   /*--- In a capture the record must be an external node, or the host could not wait for the event. ---*/
-  gpuErrChk(cudaEventRecordWithFlags(s.events[i], st, (st == nullptr) ? cudaEventRecordDefault : cudaEventRecordExternal));
+  gpuErrChk(cudaEventRecordWithFlags(s.events[i], st, cudaEventRecordExternal));
 }
 
 }  // namespace
@@ -792,7 +772,6 @@ FgmresGPUState& GetState(const void* key) {
 void Begin(FgmresGPUState& s, double beta) {
   FgmresInitKernel<<<1, 64>>>(s.d_g, beta, FG_LDH);
   gpuErrChk(cudaPeekAtLastError());
-  ++stats.solves;
 }
 
 void Iteration(FgmresGPUState& s, size_t i, std::vector<CSysVector<double>>& w) {
@@ -803,13 +782,6 @@ void Iteration(FgmresGPUState& s, size_t i, std::vector<CSysVector<double>>& w) 
   auto& vec = w[i + 1];
   double* v = vec.GetDevicePointer();
   const unsigned long nElm = vec.GetNBlk() * vec.GetNVar(), nDomain = vec.GetNElmDomain();
-  ++stats.iterations;
-
-  if (!useGraph) {
-    EnqueueIteration(s, i, base, v, nElm, nDomain, nullptr);
-    gpuErrChk(cudaPeekAtLastError());
-    return;
-  }
 
   auto& g = s.graphs[i];
   bool valid = g.exec != nullptr && g.nElm == nElm && g.nDomain == nDomain && g.key.size() == i + 2;
@@ -861,11 +833,6 @@ void Finish(FgmresGPUState& s, size_t n, const std::vector<CSysVector<double>>& 
   gpuErrChk(cudaPeekAtLastError());
 }
 
-void NoteSolveEnd(size_t speculativeLaunches, size_t discarded) {
-  stats.speculative += speculativeLaunches;
-  stats.wasted += discarded;
-}
-
 namespace Testing {
 
 void RunControl(FgmresGPUState& s, size_t i, const double* h, const double* dh, double norm2, ControlResult& out) {
@@ -906,7 +873,6 @@ namespace {
  * \note The context takes 0.25 s to create (WSL2, RTX 3080 Ti) and nothing needs it before the solvers are built.
  *       The first CUDA call of the main thread waits for it if it is not ready (the driver serializes the
  *       creation of the primary context), so this changes when the work is done, not what is done.
- *       SU2_GPU_CONTEXT_THREAD=0 creates it in the calling thread, as before.
  */
 struct CudaContextThread {
   std::thread thread;
@@ -980,10 +946,7 @@ void SelectCudaDeviceForRank(bool allowCollectives) {
   }
 #endif
 
-  const char* contextThreadEnv = std::getenv("SU2_GPU_CONTEXT_THREAD");
-  const bool contextThread = allowCollectives && localRank % deviceCount == 0 &&
-                             (contextThreadEnv == nullptr || contextThreadEnv[0] != '0');
-  if (contextThread) {
+  if (allowCollectives && localRank % deviceCount == 0) {
     /*--- Device 0 is also what a thread that never selected a device uses. ---*/
     GetCudaContextThread().Start();
   } else {
