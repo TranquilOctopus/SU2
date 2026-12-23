@@ -47,7 +47,7 @@
 #include "../../SU2_CFD/include/gradients/greenGaussPoint.hpp"
 #include "device_checks/sstDeviceCheck.hpp"
 #include "../../SU2_CFD/include/numerics/turbulent/turb_sources.hpp"
-#include "../../SU2_CFD/include/numerics_simd/flow/edge_view_host.hpp"
+#include "../../SU2_CFD/include/numerics_simd/device/edge_view_host.hpp"
 #include "../../SU2_CFD/include/numerics/turbulent/turb_sst_edge_flux.hpp"
 #include "../../SU2_CFD/include/variables/CIncNSVariable.hpp"
 #include "../../SU2_CFD/include/variables/CNSVariable.hpp"

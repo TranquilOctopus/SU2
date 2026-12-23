@@ -34,14 +34,14 @@
 
 #include "../../../Common/include/basic_types/codi_host_only.hpp"
 
-#include "../../include/numerics_simd/flow/computeEdgeFluxesGPU.hpp"
+#include "../../include/numerics_simd/device/computeEdgeFluxesGPU.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include <stdexcept>
 
 #include "../../include/limiters/CLimiterDetails.hpp"
-#include "../../include/numerics_simd/flow/convection/common.hpp"
+#include "../../include/numerics_simd/device/convection/common.hpp"
 #include "computeEdgeFluxesGPUImpl.cuh"
 
 namespace ef_device {

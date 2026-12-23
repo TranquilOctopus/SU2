@@ -39,6 +39,7 @@
 #include "../../../../../Common/include/geometry/CGeometry.hpp"
 #include "../../../gradients/AdPreacc.hpp"
 
+namespace ef {
 
 /*!
  * \class CUpwindBase
@@ -201,3 +202,5 @@ public:
    */
   static void completeView(const ef::FlowParams&, ef::FlowView&, const CEulerVariable&) {}
 };
+
+}  // namespace ef

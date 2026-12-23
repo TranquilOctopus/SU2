@@ -54,7 +54,7 @@
 #include "../../SU2_CFD/include/limiters/computeLimitersGPU.hpp"
 #include "../../SU2_CFD/include/numerics/flow/vorticity_strain.hpp"
 #include "../../SU2_CFD/include/numerics/turbulent/turb_sst_functions.hpp"
-#include "../../SU2_CFD/include/numerics_simd/flow/edge_view_host.hpp"
+#include "../../SU2_CFD/include/numerics_simd/device/edge_view_host.hpp"
 #include "../../SU2_CFD/include/solvers/CTurbSSTDevice.hpp"
 #include "../../SU2_CFD/include/variables/CNSVariable.hpp"
 #include "../../SU2_CFD/include/variables/CIncNSVariable.hpp"

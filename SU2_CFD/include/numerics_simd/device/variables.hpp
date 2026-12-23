@@ -31,6 +31,8 @@
 #include "../util.hpp"
 #include "edge_data.hpp"
 
+namespace ef {
+
 /*!
  * \brief Type to store compressible primitive variables and access them by name.
  * \tparam Real_ - Type of the values: a SIMD array (pack of edges, default) or a scalar (one edge).
@@ -146,3 +148,5 @@ SU2_HOST_DEVICE FORCEINLINE CRoeVariables<nDim,Real> roeAveragedVariables(const 
   roeAvg.projVel = dot(roeAvg.velocity, normal);
   return roeAvg;
 }
+
+}  // namespace ef

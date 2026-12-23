@@ -127,7 +127,7 @@ struct ScalarFluxOptions {
 
 /*!
  * \brief Thin wrapper giving a Vector the all(iVar) accessor the MUSCL reconstruction helpers
- *        expect (see CCompressiblePrimitives in numerics_simd/flow/variables.hpp).
+ *        expect (see CCompressiblePrimitives in numerics_simd/device/variables.hpp).
  */
 template <class Double, size_t Size>
 struct CScalarValues {

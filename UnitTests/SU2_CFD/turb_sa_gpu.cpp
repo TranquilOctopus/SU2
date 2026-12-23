@@ -57,7 +57,7 @@
 #include "../../SU2_CFD/include/numerics/flow/vorticity_strain.hpp"
 #include "../../SU2_CFD/include/numerics/turbulent/turb_sa_eddy_viscosity.hpp"
 #include "../../SU2_CFD/include/numerics/turbulent/turb_sources.hpp"
-#include "../../SU2_CFD/include/numerics_simd/flow/edge_view_host.hpp"
+#include "../../SU2_CFD/include/numerics_simd/device/edge_view_host.hpp"
 #include "../../SU2_CFD/include/solvers/CTurbSADevice.hpp"
 #include "../../SU2_CFD/include/variables/CNSVariable.hpp"
 #include "../../SU2_CFD/include/variables/CIncNSVariable.hpp"

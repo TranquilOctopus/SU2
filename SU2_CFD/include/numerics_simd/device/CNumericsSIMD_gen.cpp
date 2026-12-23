@@ -27,21 +27,23 @@
  * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "CNumericsSIMD.hpp"
-#include "flow/convection/upwind.hpp"
-#include "flow/convection/centered.hpp"
-#include "flow/diffusion/viscous_fluxes.hpp"
+#include "../CNumericsSIMD.hpp"
+#include "convection/upwind.hpp"
+#include "convection/centered.hpp"
+#include "diffusion/viscous_fluxes.hpp"
 
 /*--- This implementation is in its own translation unit so that the compiler rounds the upstream one (the one the
  * CPU runs, CNumericsSIMD.cpp) as it does in upstream SU2. ---*/
 
-namespace gen_simd {
-#include "CNumericsSIMD_factory.inc"
-}  // namespace gen_simd
+namespace ef {
+namespace {
+#include "../CNumericsSIMD_factory.inc"
+}  // namespace
+}  // namespace ef
 
 CNumericsSIMD* CNumericsSIMD::CreateGenericNumerics(const CConfig& config, int nDim, int iMesh,
                                                     const CVariable* turbVars) {
-  if (nDim == 2) return gen_simd::createNumerics<2>(config, iMesh, turbVars);
-  if (nDim == 3) return gen_simd::createNumerics<3>(config, iMesh, turbVars);
+  if (nDim == 2) return ef::createNumerics<2>(config, iMesh, turbVars);
+  if (nDim == 3) return ef::createNumerics<3>(config, iMesh, turbVars);
   return nullptr;
 }

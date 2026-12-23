@@ -32,6 +32,8 @@
 #include "../variables.hpp"
 #include "../../../numerics/CNumerics.hpp"
 
+namespace ef {
+
 /*!
  * \brief Add perturbed stress tensor.
  * \note Not inlined because it is not easy to vectorize properly, due to tred2 and tql2.
@@ -60,3 +62,5 @@ NEVERINLINE void addPerturbedRSM(const PrimitiveType& V,
         tau(iDim,jDim)[k] -= V.density()[k] * rsm[iDim][jDim];
   }
 }
+
+}  // namespace ef

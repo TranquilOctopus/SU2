@@ -33,7 +33,7 @@
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include "../../../Common/include/containers/CDeviceMirror.hpp"
-#include "../numerics_simd/flow/edge_view_host.hpp"
+#include "../numerics_simd/device/edge_view_host.hpp"
 #include "../variables/CFlowVariable.hpp"
 #include "CFlowDeviceData.hpp"
 #include "CScalarTurbDevice.hpp"

@@ -29,7 +29,7 @@
 
 #include "../../../../Common/include/code_config.hpp"
 #include "../../../../Common/include/option_structure.hpp"
-#include "../../numerics_simd/flow/edge_data.hpp"
+#include "../../numerics_simd/device/edge_data.hpp"
 
 /*!
  * \note The scalar edge flux of numerics/scalar/scalar_edge_flux.hpp reads the solution through "sides" (EdgeSide)

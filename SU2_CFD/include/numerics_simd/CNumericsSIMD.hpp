@@ -29,7 +29,7 @@
 
 #include "../../../Common/include/parallelization/vectorization.hpp"
 #include "../numerics/util.hpp"
-#include "flow/edge_data.hpp"
+#include "device/edge_data.hpp"
 
 /*!
  * \brief Define Double and Int SIMD types.

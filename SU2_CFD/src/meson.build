@@ -157,7 +157,7 @@ su2_cfd_src += files(['numerics/CNumerics.cpp',
                       'numerics/CGradSmoothing.cpp'])
 
 su2_cfd_src += files(['../include/numerics_simd/CNumericsSIMD.cpp',
-                      '../include/numerics_simd/CNumericsSIMD_gen.cpp'])
+                      '../include/numerics_simd/device/CNumericsSIMD_gen.cpp'])
 
 su2_cfd_src += files(['interfaces/CInterface.cpp',
                       'interfaces/cfd/CConservativeVarsInterface.cpp',

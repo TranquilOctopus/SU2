@@ -38,6 +38,8 @@
 #include "../../../variables/CEulerVariable.hpp"
 #include "../../../variables/CNSVariable.hpp"
 
+namespace ef {
+
 /*!
  * \class CFlowEdgeNumerics
  * \ingroup ConvDiscr
@@ -183,3 +185,5 @@ public:
     view.secondary = ef::makeMatrixView(solution.GetSecondary());
   }
 };
+
+}  // namespace ef

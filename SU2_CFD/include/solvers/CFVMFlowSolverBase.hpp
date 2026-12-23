@@ -33,7 +33,7 @@
 #include "../gradients/computeGradientsGreenGaussGPU.hpp"
 #include "../gradients/computeGradientsLeastSquaresGPU.hpp"
 #include "../limiters/computeLimitersGPU.hpp"
-#include "../numerics_simd/flow/computeEdgeFluxesGPU.hpp"
+#include "../numerics_simd/device/computeEdgeFluxesGPU.hpp"
 #include "CFlowDeviceData.hpp"
 #include "CFlowStateDevice.hpp"
 #include "CSolver.hpp"

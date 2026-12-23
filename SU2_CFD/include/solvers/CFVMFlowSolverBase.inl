@@ -35,7 +35,7 @@
 #include "../limiters/computeLimiters.hpp"
 #include "../numerics/flow/vorticity_strain.hpp"
 #include "../numerics_simd/CNumericsSIMD.hpp"
-#include "../numerics_simd/flow/edge_view_host.hpp"
+#include "../numerics_simd/device/edge_view_host.hpp"
 #include "../variables/CNSVariable.hpp"
 #include "CFVMFlowSolverBase.hpp"
 

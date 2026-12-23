@@ -32,6 +32,8 @@
 #include "../variables.hpp"
 #include "../edge_data.hpp"
 
+namespace ef {
+
 /*!
  * \note As in convection/common.hpp, these are templates on the type of the values, Real, a SIMD array
  * or a scalar, that can be called from the host and the device.
@@ -203,3 +205,5 @@ SU2_HOST_DEVICE FORCEINLINE Vector<Real,nVar> viscousFlux(const PrimitiveType& V
   }
   return flux;
 }
+
+}  // namespace ef

@@ -42,7 +42,7 @@
 #include "../../include/gradients/computeGradientsLeastSquaresGPU.hpp"
 #include "../../include/limiters/computeLimitersGPU.hpp"
 #include "../../include/solvers/CTurbDeviceCommon.hpp"
-#include "../../include/numerics_simd/flow/edge_view_host.hpp"
+#include "../../include/numerics_simd/device/edge_view_host.hpp"
 #include "../../include/variables/CEulerVariable.hpp"
 #include "../../include/variables/CFlowVariable.hpp"
 #include "../../include/variables/CIncEulerVariable.hpp"

@@ -32,7 +32,7 @@
 
 #include "../../../Common/include/basic_types/codi_host_only.hpp"
 
-#include "../../include/numerics_simd/flow/computeEdgeFluxesGPU.hpp"
+#include "../../include/numerics_simd/device/computeEdgeFluxesGPU.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
@@ -43,11 +43,11 @@
 
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 #include "../../include/gradients/greenGaussPoint.hpp"
-#include "../../include/numerics_simd/flow/convection/upwind_flux.hpp"
-#include "../../include/numerics_simd/flow/convection/centered_flux.hpp"
-#include "../../include/numerics_simd/flow/convection/scalar_upwind_flux.hpp"
-#include "../../include/numerics_simd/flow/convection/slau_flux.hpp"
-#include "../../include/numerics_simd/flow/diffusion/viscous_terms.hpp"
+#include "../../include/numerics_simd/device/convection/upwind_flux.hpp"
+#include "../../include/numerics_simd/device/convection/centered_flux.hpp"
+#include "../../include/numerics_simd/device/convection/scalar_upwind_flux.hpp"
+#include "../../include/numerics_simd/device/convection/slau_flux.hpp"
+#include "../../include/numerics_simd/device/diffusion/viscous_terms.hpp"
 #include "computeEdgeFluxesGPUImpl.cuh"
 
 namespace ef_device {

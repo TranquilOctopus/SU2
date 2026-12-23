@@ -37,7 +37,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "../../../SU2_CFD/include/numerics_simd/flow/edge_data.hpp"
+#include "../../../SU2_CFD/include/numerics_simd/device/edge_data.hpp"
 
 namespace ef_device {
 

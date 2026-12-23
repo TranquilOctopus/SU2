@@ -1,7 +1,7 @@
 /*!
  * \file edgeFluxDeviceCheck.cu
  * \brief Kernels that compute the compressible flow edge fluxes and Jacobians, one thread per edge.
- * \note This is the proof that the code of the SIMD numerics (numerics_simd/flow) compiles for the device,
+ * \note This is the proof that the code of the SIMD numerics (numerics_simd/device) compiles for the device,
  * for the scalar type double, and the means of testing it (UnitTests/SU2_CFD/numerics_simd_gpu.cpp), it does not
  * take part in the solver yet. The kernels call the same functions as the numerics classes of the host,
  * ef::upwindEdgeFlux and ef::centeredEdgeFlux, whose arguments are only data (ef::FlowParams and ef::FlowView).
@@ -37,9 +37,9 @@
 
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 #include "../../../SU2_CFD/include/gradients/greenGaussPoint.hpp"
-#include "../../../SU2_CFD/include/numerics_simd/flow/convection/upwind_flux.hpp"
-#include "../../../SU2_CFD/include/numerics_simd/flow/convection/centered_flux.hpp"
-#include "../../../SU2_CFD/include/numerics_simd/flow/diffusion/viscous_terms.hpp"
+#include "../../../SU2_CFD/include/numerics_simd/device/convection/upwind_flux.hpp"
+#include "../../../SU2_CFD/include/numerics_simd/device/convection/centered_flux.hpp"
+#include "../../../SU2_CFD/include/numerics_simd/device/diffusion/viscous_terms.hpp"
 
 namespace ef_device {
 namespace {

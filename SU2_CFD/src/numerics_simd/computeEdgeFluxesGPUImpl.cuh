@@ -29,7 +29,7 @@
 #include <array>
 #include <vector>
 
-#include "../../include/numerics_simd/flow/computeEdgeFluxesGPU.hpp"
+#include "../../include/numerics_simd/device/computeEdgeFluxesGPU.hpp"
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
 namespace ef_device {
