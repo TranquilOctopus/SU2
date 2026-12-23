@@ -2138,12 +2138,6 @@ __global__ void ScatterBlocksKernel(T* __restrict__ dst, const unsigned long* __
   dst[idx[i / blkSz] * blkSz + i % blkSz] = pack[i];
 }
 
-template <class T>
-__global__ void AddArrayKernel(T* __restrict__ dst, const T* __restrict__ src, unsigned long n) {
-  const unsigned long i = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] += src[i];
-}
-
 /*--- dst[idx[b] * blkSz + k] += pack[b * blkSz + k]. The indices are unique. ---*/
 template <class T>
 __global__ void AddBlocksKernel(T* __restrict__ dst, const unsigned long* __restrict__ idx, unsigned long nBlocks,
@@ -2185,11 +2179,6 @@ struct CSysMatrix<ScalarType>::DeviceJoin {
   unsigned long *dPoints = nullptr, *dL = nullptr, *dU = nullptr;
   ScalarType* dPack = nullptr;  /*!< \brief Device pack of the rows. */
   ScalarType* hPack = nullptr;  /*!< \brief Host (page-locked) pack of the rows. */
-  ScalarType* dHostD = nullptr; /*!< \brief Device copy of the host diagonal blocks. */
-  size_t hostDElems = 0;
-  unsigned long* dExtra = nullptr;
-  ScalarType* dExtraPack = nullptr;
-  size_t extraCapacity = 0;  /*!< \brief Blocks that the extra buffers can hold. */
 
   /*--- Boundary join (SetBoundaryJoin): the points whose host diagonal block is added, the delete-only points
    *    and the rows deleted there. ---*/
@@ -2213,9 +2202,6 @@ struct CSysMatrix<ScalarType>::DeviceJoin {
     cudaFree(dL);
     cudaFree(dU);
     cudaFree(dPack);
-    cudaFree(dHostD);
-    cudaFree(dExtra);
-    cudaFree(dExtraPack);
     cudaFree(dAddPoints);
     cudaFree(dAddPack);
     cudaFree(dRowPtrL);
@@ -2291,69 +2277,6 @@ void CSysMatrix<ScalarType>::DownloadRewrittenRows() {
   for (size_t i = 0; i < nL; ++i) std::memcpy(&mat.l[j.lIdx[i] * blk], pack + i * blk, blk * sizeof(ScalarType));
   pack += nL * blk;
   for (size_t i = 0; i < nU; ++i) std::memcpy(&mat.u[j.uIdx[i] * blk], pack + i * blk, blk * sizeof(ScalarType));
-}
-
-template <class ScalarType>
-void CSysMatrix<ScalarType>::JoinHostWithDevice(const std::vector<unsigned long>& overwriteDiagonal) {
-  SU2_ZONE_SCOPED
-  if (join == nullptr) SetRewrittenRows({});
-  auto& j = *join;
-  const size_t blk = nVar * nEqn;
-  const size_t nElem = nPointDomain * blk;
-
-  /*--- The host diagonal blocks (what the host added besides the edges) are added to the device ones. ---*/
-  if (j.hostDElems < nElem) {
-    cudaFree(j.dHostD);
-    gpuErrChk(cudaMalloc(&j.dHostD, nElem * sizeof(ScalarType)));
-    j.hostDElems = nElem;
-  }
-  gpuErrChk(cudaMemcpy(j.dHostD, mat.d, nElem * sizeof(ScalarType), cudaMemcpyHostToDevice));
-  transfer_stats.joinDiagonal += nElem * sizeof(ScalarType);
-  AddArrayKernel<<<JoinBlocks(nElem), kJoinThreads>>>(gpu.d, j.dHostD, nElem);
-
-  /*--- The rows that the host rewrote replace the ones of the device. ---*/
-  const auto nD = j.points.size(), nL = j.lIdx.size(), nU = j.uIdx.size();
-  if (j.PackBlocks() > 0) {
-    ScalarType* pack = j.hPack;
-    for (size_t i = 0; i < nD; ++i) std::memcpy(pack + i * blk, &mat.d[j.points[i] * blk], blk * sizeof(ScalarType));
-    pack += nD * blk;
-    for (size_t i = 0; i < nL; ++i) std::memcpy(pack + i * blk, &mat.l[j.lIdx[i] * blk], blk * sizeof(ScalarType));
-    pack += nL * blk;
-    for (size_t i = 0; i < nU; ++i) std::memcpy(pack + i * blk, &mat.u[j.uIdx[i] * blk], blk * sizeof(ScalarType));
-
-    const size_t bytes = j.PackBlocks() * blk * sizeof(ScalarType);
-    gpuErrChk(cudaMemcpy(j.dPack, j.hPack, bytes, cudaMemcpyHostToDevice));
-    transfer_stats.joinRows += bytes;
-    if (nD) ScatterBlocksKernel<<<JoinBlocks(nD * blk), kJoinThreads>>>(gpu.d, j.dPoints, nD, blk, j.dPack);
-    if (nL) ScatterBlocksKernel<<<JoinBlocks(nL * blk), kJoinThreads>>>(gpu.l, j.dL, nL, blk, j.dPack + nD * blk);
-    if (nU) {
-      ScatterBlocksKernel<<<JoinBlocks(nU * blk), kJoinThreads>>>(gpu.u, j.dU, nU, blk, j.dPack + (nD + nL) * blk);
-    }
-  }
-
-  /*--- Diagonal blocks that the host set (not added to). ---*/
-  if (!overwriteDiagonal.empty()) {
-    const size_t n = overwriteDiagonal.size();
-    if (j.extraCapacity < n) {
-      cudaFree(j.dExtra);
-      cudaFree(j.dExtraPack);
-      gpuErrChk(cudaMalloc(&j.dExtra, n * sizeof(unsigned long)));
-      gpuErrChk(cudaMalloc(&j.dExtraPack, n * blk * sizeof(ScalarType)));
-      j.extraCapacity = n;
-    }
-    std::vector<ScalarType> hostPack(n * blk);
-    for (size_t i = 0; i < n; ++i) {
-      std::memcpy(&hostPack[i * blk], &mat.d[overwriteDiagonal[i] * blk], blk * sizeof(ScalarType));
-    }
-    gpuErrChk(cudaMemcpy(j.dExtra, overwriteDiagonal.data(), n * sizeof(unsigned long), cudaMemcpyHostToDevice));
-    gpuErrChk(cudaMemcpy(j.dExtraPack, hostPack.data(), n * blk * sizeof(ScalarType), cudaMemcpyHostToDevice));
-    transfer_stats.joinRows += n * (blk * sizeof(ScalarType) + sizeof(unsigned long));
-    ScatterBlocksKernel<<<JoinBlocks(n * blk), kJoinThreads>>>(gpu.d, j.dExtra, n, blk, j.dExtraPack);
-  }
-
-  gpuErrChk(cudaGetLastError());
-  gpuErrChk(cudaDeviceSynchronize());
-  device_assembled = true;
 }
 
 template <class ScalarType>
@@ -2764,7 +2687,6 @@ template void CSysMatrix<TYPE>::RecordRowDelete(unsigned long, unsigned long);  
 template void CSysMatrix<TYPE>::JoinBoundaryWithDevice();                                   \
 template void CSysMatrix<TYPE>::SetRewrittenRows(const std::vector<unsigned long>&);        \
 template void CSysMatrix<TYPE>::DownloadRewrittenRows();                                    \
-template void CSysMatrix<TYPE>::JoinHostWithDevice(const std::vector<unsigned long>&);      \
 template void CSysMatrix<TYPE>::ReleaseDeviceJoin();                                        \
 template void CSysMatrix<TYPE>::HtDTransfer(bool trigger) const;                            \
 template void CSysMatrix<TYPE>::MatrixVectorProductGPU(const CSysVector<TYPE>& vec,         \

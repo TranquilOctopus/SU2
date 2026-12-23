@@ -992,7 +992,7 @@ TEST_CASE("Sync-free ILU triangular solve timing", "[.bench]") {
   }
 }
 
-TEST_CASE("A matrix assembled on the device is completed with the host contributions", "[LinearAlgebra][CUDA]") {
+TEST_CASE("A matrix assembled on the device is completed with the boundary contributions", "[LinearAlgebra][CUDA]") {
   constexpr unsigned short nVar = 5;
   constexpr size_t blk = nVar * nVar;
   Mesh mesh;
@@ -1000,6 +1000,7 @@ TEST_CASE("A matrix assembled on the device is completed with the host contribut
   auto config = MakeConfig({"ENABLE_CUDA= YES", "LINEAR_SOLVER_PREC= JACOBI"});
   auto mat = MakeMatrix(geo, config.get(), nVar);
   const size_t nPoint = geo->GetnPoint(), nPointDomain = geo->GetnPointDomain();
+  REQUIRE(nPointDomain > 80);
 
   /*--- The device matrix as an assembly kernel leaves it (here a random one, uploaded), and a copy of it. ---*/
   FillDiagonallyDominant(*mat, geo, nVar, 11);
@@ -1015,74 +1016,103 @@ TEST_CASE("A matrix assembled on the device is completed with the host contribut
   const auto edgeL = fromDevice(dev.l, dev.nnzL * blk);
   const auto edgeU = fromDevice(dev.u, dev.nnzU * blk);
 
-  /*--- The host starts its iteration from zero, and gets the rows of the rewritten points from the device. ---*/
-  const std::vector<unsigned long> rewritten = {0, 3, 17, 40, 41, nPointDomain - 1, 3};
-  const std::vector<unsigned long> identity = {5, 9};
-  mat->SetRewrittenRows(rewritten);
-  mat->SetValZero();
-  mat->DownloadRewrittenRows();
+  /*--- The points of the boundary conditions by what the host does there, with repeated points and points in two
+   * lists: 17 is projected and deleted, 3 is projected and added, 9 is added and deleted. ---*/
+  const std::vector<unsigned long> projected = {0, 3, 17, 40, 41, nPointDomain - 1, 3};
+  const std::vector<unsigned long> deleted = {5, 9, 17, 23, 23, 60};
+  const std::vector<unsigned long> added = {3, 9, 30, 70, 30};
+  mat->SetBoundaryJoin(projected, deleted, added);
+
+  std::vector<char> isProjected(nPointDomain, 0), isDeleted(nPointDomain, 0), isAdded(nPointDomain, 0);
+  for (const auto p : projected) isProjected[p] = 1;
+  for (const auto p : deleted) isDeleted[p] = !isProjected[p];
+  for (const auto p : added) isAdded[p] = !isProjected[p];
 
   const auto& pattern = geo->GetSparsePattern(ConnectivityType::FiniteVolume, 0);
-  std::vector<char> isRewritten(nPointDomain, 0), rowL(dev.nnzL, 0), rowU(dev.nnzU, 0);
-  size_t nRowBlocks = 0;
-  for (const auto p : rewritten) {
-    isRewritten[p] = 1;
-  }
+  std::vector<char> rowL(dev.nnzL, 0), rowU(dev.nnzU, 0);
+  size_t nProjected = 0, nAdded = 0, nRowBlocks = 0;
   for (size_t p = 0; p < nPointDomain; ++p) {
-    if (!isRewritten[p]) continue;
+    nAdded += isAdded[p];
+    if (!isProjected[p]) continue;
+    ++nProjected;
     for (auto k = pattern.l.outerPtr()[p]; k < pattern.l.outerPtr()[p + 1]; ++k) rowL[k] = 1, ++nRowBlocks;
     for (auto k = pattern.u.outerPtr()[p]; k < pattern.u.outerPtr()[p + 1]; ++k) rowU[k] = 1, ++nRowBlocks;
   }
-  size_t nRewritten = 0;
-  for (const auto flag : isRewritten) nRewritten += flag;
+  REQUIRE(nAdded == 3);
   REQUIRE(nRowBlocks > 0);
 
-  /*--- The rows are on the host, the rest of the host matrix is not. ---*/
+  /*--- The host iteration starts from zero, and gets the rows of the projected points (only) from the device. ---*/
+  mat->SetValZero();
+  mat->DownloadRewrittenRows();
   size_t wrong = 0;
-  for (size_t k = 0; k < nPoint * blk; ++k) wrong += (host.d[k] != (isRewritten[k / blk] ? edgeD[k] : 0.0));
+  for (size_t k = 0; k < nPoint * blk; ++k) wrong += (host.d[k] != (isProjected[k / blk] ? edgeD[k] : 0.0));
   for (size_t k = 0; k < dev.nnzL * blk; ++k) wrong += (host.l[k] != (rowL[k / blk] ? edgeL[k] : 0.0));
   for (size_t k = 0; k < dev.nnzU * blk; ++k) wrong += (host.u[k] != (rowU[k / blk] ? edgeU[k] : 0.0));
   CHECK(wrong == 0);
 
-  /*--- What the host adds: a contribution to every diagonal block (BCs, Vol/dt), the strong no-slip rows of the
-   * rewritten points, the identity where there is no time step. ---*/
+  /*--- The boundary conditions: contributions to the diagonal blocks (here of every point, only those of the
+   * projected and added points may reach the device), then strong rows. A row deleted while the deletes are not
+   * recorded (point 60) and one of a point that is not declared (80) are host matters. ---*/
   const auto contribution = RandomHost(nPointDomain * blk, 77);
   for (size_t k = 0; k < nPointDomain * blk; ++k) host.d[k] += contribution[k];
-  for (size_t p = 0; p < nPointDomain; ++p) {
-    if (isRewritten[p]) mat->DeleteValsRowi(p, 1);
+  mat->DeleteValsRowi(60, 4);
+  mat->RecordRowDeletes(true);
+  for (const auto p : projected) mat->DeleteValsRowi(p, 1);
+  size_t nRecorded = 0;
+  for (const auto p : deleted) {
+    /*--- The no-slip walls delete the rows of the momentum. ---*/
+    mat->DeleteValsRowi(p, 1);
+    mat->DeleteValsRowi(p, 2);
+    nRecorded += isDeleted[p] ? 2 : 0;
   }
-  for (const auto p : identity) {
-    for (size_t k = 0; k < blk; ++k) host.d[p * blk + k] = (k % (nVar + 1) == 0) ? 1.0 : 0.0;
-  }
+  mat->DeleteValsRowi(80, 3);
+  mat->RecordRowDeletes(false);
   const auto bytesBefore = mat->GetTransferStats();
 
-  mat->JoinHostWithDevice(identity);
+  mat->JoinBoundaryWithDevice();
   CHECK(mat->DeviceAssembled());
 
-  /*--- Device: edges + host diagonal, except the rewritten rows and the identity blocks, that are the host ones. ---*/
-  std::vector<char> isIdentity(nPointDomain, 0);
-  for (const auto p : identity) isIdentity[p] = 1;
+  /*--- Device: the edges; the host rows of the projected points; the host diagonal added at the added points; and the
+   * identity rows (zero in L and U) where the delete-only points were deleted. ---*/
+  auto expectedD = edgeD;
+  auto expectedL = edgeL, expectedU = edgeU;
+  for (size_t p = 0; p < nPointDomain; ++p) {
+    for (size_t k = p * blk; k < (p + 1) * blk; ++k) {
+      if (isProjected[p]) expectedD[k] = host.d[k];
+      if (isAdded[p]) expectedD[k] += host.d[k];
+    }
+    for (const size_t row : {1, 2}) {
+      if (!isDeleted[p]) continue;
+      for (size_t c = 0; c < nVar; ++c) expectedD[p * blk + row * nVar + c] = (c == row) ? 1.0 : 0.0;
+      for (auto k = pattern.l.outerPtr()[p]; k < pattern.l.outerPtr()[p + 1]; ++k)
+        std::fill_n(&expectedL[k * blk + row * nVar], nVar, 0.0);
+      for (auto k = pattern.u.outerPtr()[p]; k < pattern.u.outerPtr()[p + 1]; ++k)
+        std::fill_n(&expectedU[k * blk + row * nVar], nVar, 0.0);
+    }
+  }
+  for (size_t k = 0; k < dev.nnzL * blk; ++k)
+    if (rowL[k / blk]) expectedL[k] = host.l[k];
+  for (size_t k = 0; k < dev.nnzU * blk; ++k)
+    if (rowU[k / blk]) expectedU[k] = host.u[k];
+
   const auto joinedD = fromDevice(dev.d, nPoint * blk);
   const auto joinedL = fromDevice(dev.l, dev.nnzL * blk);
   const auto joinedU = fromDevice(dev.u, dev.nnzU * blk);
   size_t wrongD = 0, wrongL = 0, wrongU = 0;
-  for (size_t k = 0; k < nPointDomain * blk; ++k) {
-    const size_t p = k / blk;
-    const double expected = (isRewritten[p] || isIdentity[p]) ? host.d[k] : edgeD[k] + host.d[k];
-    wrongD += (joinedD[k] != expected);
-  }
-  for (size_t k = 0; k < dev.nnzL * blk; ++k) wrongL += (joinedL[k] != (rowL[k / blk] ? host.l[k] : edgeL[k]));
-  for (size_t k = 0; k < dev.nnzU * blk; ++k) wrongU += (joinedU[k] != (rowU[k / blk] ? host.u[k] : edgeU[k]));
+  for (size_t k = 0; k < nPoint * blk; ++k) wrongD += (joinedD[k] != expectedD[k]);
+  for (size_t k = 0; k < dev.nnzL * blk; ++k) wrongL += (joinedL[k] != expectedL[k]);
+  for (size_t k = 0; k < dev.nnzU * blk; ++k) wrongU += (joinedU[k] != expectedU[k]);
   CHECK(wrongD == 0);
   CHECK(wrongL == 0);
   CHECK(wrongU == 0);
 
-  /*--- Bytes moved by the join: the diagonal of the host, and the rows (and the identity blocks). ---*/
+  /*--- Bytes moved by the join: the diagonal blocks of the added points, the rows of the projected points, and one
+   * pair of indices per recorded row. ---*/
   const auto bytes = mat->GetTransferStats();
-  CHECK(bytes.joinDiagonal - bytesBefore.joinDiagonal == nPointDomain * blk * sizeof(double));
-  CHECK(bytes.joinRows - bytesBefore.joinRows ==
-        (nRewritten + nRowBlocks) * blk * sizeof(double) + identity.size() * (blk + 1) * sizeof(double));
-  CHECK(bytes.downRows == (nRewritten + nRowBlocks) * blk * sizeof(double));
+  const size_t rowBytes = (nProjected + nRowBlocks) * blk * sizeof(double);
+  CHECK(bytes.joinDiagonal - bytesBefore.joinDiagonal == nAdded * blk * sizeof(double));
+  CHECK(bytes.joinRows - bytesBefore.joinRows == rowBytes + nRecorded * 2 * sizeof(unsigned long));
+  CHECK(bytes.downRows == rowBytes);
 
   /*--- While the device matrix is complete the host one is not transferred, it is afterwards. ---*/
   mat->SetValZero();
@@ -1095,6 +1125,20 @@ TEST_CASE("A matrix assembled on the device is completed with the host contribut
   CHECK(mat->GetTransferStats().upOffDiagonal > bytesBefore.upOffDiagonal);
   const auto zeroL = fromDevice(dev.l, dev.nnzL * blk);
   CHECK(*std::max_element(zeroL.begin(), zeroL.end()) == 0.0);
+
+  /*--- The next iteration, with nothing from the boundary conditions, leaves the edge matrix: the recorded rows are
+   * those of one iteration. ---*/
+  FillDiagonallyDominant(*mat, geo, nVar, 11);
+  mat->HtDTransfer();
+  mat->SetValZero();
+  mat->DownloadRewrittenRows();
+  const auto bytesSecond = mat->GetTransferStats();
+  mat->JoinBoundaryWithDevice();
+  CHECK(mat->GetTransferStats().joinRows - bytesSecond.joinRows == rowBytes);
+  CHECK(fromDevice(dev.d, nPoint * blk) == edgeD);
+  CHECK(fromDevice(dev.l, dev.nnzL * blk) == edgeL);
+  CHECK(fromDevice(dev.u, dev.nnzU * blk) == edgeU);
+  mat->SetDeviceAssembled(false);
 }
 
 namespace {

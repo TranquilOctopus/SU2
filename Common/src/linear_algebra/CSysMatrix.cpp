@@ -446,7 +446,7 @@ void CSysMatrix<ScalarType>::Initialize(unsigned long npoint, unsigned long npoi
   }
 
   /*--- Page-lock the host diagonal blocks, they are uploaded every linear solve (see HtDTransfer and
-   * JoinHostWithDevice). The off-diagonal blocks are page-locked when they are first uploaded, see
+   * JoinBoundaryWithDevice). The off-diagonal blocks are page-locked when they are first uploaded, see
    * PinOffDiagonalHost. With the quantized storage mat.l/.u do not exist and the pinned q_* arrays are used
    * instead. On failure the array simply stays pageable. ---*/
   if (useCuda && !quantized_mode) {

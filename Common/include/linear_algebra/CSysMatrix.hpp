@@ -389,7 +389,7 @@ class CSysMatrix {
   void PinOffDiagonalHost() const;
 
   /*!< \brief Whether the device matrix is complete (assembled by a device kernel and joined with the host part, see
-   * JoinHostWithDevice): HtDTransfer then moves nothing, it would overwrite the device matrix with the host one. */
+   * JoinBoundaryWithDevice): HtDTransfer then moves nothing, it would overwrite the device matrix with the host one. */
   bool device_assembled = false;
 
   /*!< \brief Whether DeleteValsRowi records the rows it deletes (of the points that SetBoundaryJoin declares as
@@ -855,7 +855,7 @@ class CSysMatrix {
   void HtDTransfer(bool trigger = true) const;
 
   /*!
-   * \brief Declare that the device matrix is complete (assembled on the device, see JoinHostWithDevice, which sets
+   * \brief Declare that the device matrix is complete (assembled on the device, see JoinBoundaryWithDevice, which sets
    *        it), so that HtDTransfer does not overwrite it with the host matrix. Reset it when the solve is done.
    */
   void SetDeviceAssembled(bool assembled) { device_assembled = assembled; }
@@ -871,8 +871,8 @@ class CSysMatrix {
   struct TransferStats {
     size_t upDiagonal = 0;     /*!< \brief Diagonal blocks uploaded by HtDTransfer. */
     size_t upOffDiagonal = 0;  /*!< \brief L and U blocks uploaded by HtDTransfer. */
-    size_t joinDiagonal = 0;   /*!< \brief Host diagonal blocks uploaded by JoinHostWithDevice. */
-    size_t joinRows = 0;       /*!< \brief Rows (D, L, U blocks of the rewritten points) uploaded by JoinHostWithDevice. */
+    size_t joinDiagonal = 0;   /*!< \brief Host diagonal blocks uploaded by JoinBoundaryWithDevice. */
+    size_t joinRows = 0;       /*!< \brief Rows (D, L, U blocks) and deleted rows sent by JoinBoundaryWithDevice. */
     size_t downRows = 0;       /*!< \brief Rows downloaded by DownloadRewrittenRows. */
   };
   TransferStats GetTransferStats() const {
@@ -885,7 +885,7 @@ class CSysMatrix {
    *        the points of the boundary conditions that read or overwrite the off-diagonal blocks of their row
    *        (symmetry planes and no-slip walls: DeleteValsRowi, SetBlock...). Their rows (the diagonal block and the
    *        L and U blocks of the row) are downloaded by DownloadRewrittenRows, rewritten on the host, and replace the
-   *        device ones in JoinHostWithDevice. Host only: the rest of the host matrix is not touched by the join.
+   *        device ones in JoinBoundaryWithDevice. Host only: the rest of the host matrix is not touched by the join.
    * \param[in] points - Domain points (any order, duplicates allowed).
    */
   void SetRewrittenRows(const std::vector<unsigned long>& points);
@@ -894,18 +894,6 @@ class CSysMatrix {
    * \brief Copies the rows of the rewritten points (SetRewrittenRows) from the device matrix to the host one.
    */
   void DownloadRewrittenRows();
-
-  /*!
-   * \brief Completes the device matrix that a kernel assembled with the contributions that the host added to its
-   *        own diagonal blocks (boundary conditions, Vol/dt, ...): for every domain point the host diagonal block is
-   *        added to the device one, except for the rewritten points (SetRewrittenRows), whose whole row on the device
-   *        (D, L, U) is replaced by the host one, and for the extra points of the call, whose diagonal block is
-   *        replaced by the host one. Sets DeviceAssembled.
-   * \note The host L and U blocks are not used otherwise, the host and device copies of them are not synchronized.
-   * \param[in] overwriteDiagonal - Extra domain points whose host diagonal block replaces the device one (e.g. the
-   *            points where the diagonal block was set to the identity).
-   */
-  void JoinHostWithDevice(const std::vector<unsigned long>& overwriteDiagonal = {});
 
   /*!
    * \brief Frees the device state of the join (done by the destructor).
