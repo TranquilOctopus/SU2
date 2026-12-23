@@ -830,6 +830,54 @@ void CTurbSSTSolver::DeviceImplicitIteration(CGeometry* geometry, CSolver** solv
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
 
+void CTurbSSTSolver::SetResidual_DualTime(CGeometry* geometry, CSolver** solver_container, CConfig* config,
+                                        unsigned short iRKStep, unsigned short iMesh,
+                                        unsigned short RunTime_EqSystem) {
+  if (!deviceRun || !deviceSST) {
+    CTurbSolver::SetResidual_DualTime(geometry, solver_container, config, iRKStep, iMesh, RunTime_EqSystem);
+    return;
+  }
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    const bool secondOrder = (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_2ND);
+    if (!deviceSST->TimeLevelsCurrent()) {
+      deviceSST->UploadTimeLevels(nodes->GetSolution_time_n().data(),
+                                   secondOrder ? nodes->GetSolution_time_n1().data() : nullptr);
+    }
+
+    turb_gpu::DualTimeInputs inputs;
+    inputs.boundedScalar = BoundedScalar;
+    inputs.timeStep = SU2_TYPE::GetValue(config->GetDelta_UnstTimeND());
+    /*--- k and omega are conservative: the density of each time level. ---*/
+    CSolver::DeviceDensityTimeLevels levels;
+    if (!solver_container[FLOW_SOL]->GetDeviceDensityTimeLevels(config, levels)) {
+      SU2_MPI::Error("CUDA_OFFLOAD= (TURBULENCE): the flow solver has no density history on the device.",
+                     CURRENT_FUNCTION);
+    }
+    inputs.density = levels.current;
+    inputs.densityStride = levels.currentStride;
+    inputs.densityN = levels.n;
+    inputs.densityN1 = levels.n1;
+    inputs.historyStride = levels.stride;
+    deviceSST->AddDualTimeSource(inputs, DeviceTargets());
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
+void CTurbSSTSolver::TimeLevelsModifiedOnHost() {
+  if (!deviceRun || !deviceSST) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSST->TimeLevelsModifiedOnHost();)
+}
+
+void CTurbSSTSolver::LocalCFLModifiedOnHost() {
+  if (!deviceRun || !deviceSST) return;
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    /*--- The host numbers are the current ones, not those of an adaption on the device. ---*/
+    deviceSST->LocalCFLModifiedOnHost();
+    hostLocalCFLStale = false;
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
 void CTurbSSTSolver::Set_OldSolution() {
   if (deviceRun && deviceSST) {
     SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSST->SetOldSolution();)

@@ -179,6 +179,10 @@ public:
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the steps of the iteration that differ from the CPU solver. ---*/
   void Set_OldSolution() override;
+  void SetResidual_DualTime(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iRKStep,
+                            unsigned short iMesh, unsigned short RunTime_EqSystem) override;
+  void TimeLevelsModifiedOnHost() override;
+  void LocalCFLModifiedOnHost() override;
   void SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iMesh,
                     unsigned long Iteration) override;
   void ImplicitEuler_Iteration(CGeometry* geometry, CSolver** solver_container, CConfig* config) override;

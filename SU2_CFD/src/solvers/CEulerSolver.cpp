@@ -1775,7 +1775,7 @@ void CEulerSolver::SetTime_Step(CGeometry *geometry, CSolver **solver_container,
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   if (UseDeviceState(config)) {
-    DeviceSetTimeStep(config);
+    DeviceSetTimeStep(config, iMesh, Iteration);
     return;
   }
 #endif

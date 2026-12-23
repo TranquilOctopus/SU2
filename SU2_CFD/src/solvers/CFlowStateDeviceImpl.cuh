@@ -174,6 +174,9 @@ struct CFlowStateDevice::Impl {
   DevArray<double> turbRelaxation;  // of a turbulence model of the host (CFL adaption), allocated on first use
   bool localCFLAdapted = false;     // the device CFL numbers are newer than the host ones (CFL adaption)
   DevArray<double> lambda, sensor, laplacian;
+  /*--- Time levels of the dual time stepping, allocated by the first upload. ---*/
+  DevArray<double> solutionTimeN, solutionTimeN1, densityTimeN, densityTimeN1;
+  bool timeLevelsCurrent = false;
   DevArray<double> truncError;  // multigrid forcing term of the coarse grids, allocated on first use
   DevArray<double> muT, kineticEnergy;
   DevArray<unsigned int> nonPhysical;
@@ -259,6 +262,8 @@ void LaunchPrepareSystem(CFlowStateDevice::Impl& s, su2mixedfloat* diagonal, dou
 void LaunchExplicitUpdate(CFlowStateDevice::Impl& s, double* solution, const double* solutionOld,
                           const double* residual, double alpha, const double* truncError, const double* primitives);
 void LaunchUpdate(CFlowStateDevice::Impl& s, double* solution, const double* solutionOld, const double* increment);
+void LaunchDualTime(CFlowStateDevice::Impl& s, const double* solution, const double* primitives, double timeStep,
+                    double* residual, su2mixedfloat* diagonal);
 }  // namespace inc
 
 }  // namespace flow_gpu

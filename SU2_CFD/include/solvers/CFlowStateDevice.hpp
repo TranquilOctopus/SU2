@@ -290,6 +290,52 @@ class CFlowStateDevice {
   void AddSourceResidual(const double* solution, const double* primitives, double* residual);
 
   /*!
+   * \brief The host wrote the time levels of the dual time stepping (and reset the pseudo time step, see
+   *        CIntegration::SetDualTime_Solver): the device copies of the history are stale, the under-relaxation is 1.
+   */
+  void TimeLevelsModifiedOnHost();
+
+  /*! \brief The host recomputed the density history (variable density), the device copies are stale. */
+  void DensityTimeLevelsModifiedOnHost();
+
+  /*! \brief Whether the device copies of the time levels are the current ones. */
+  bool TimeLevelsCurrent() const;
+
+  /*!
+   * \brief Copy of the time levels of the host to the device (dual time stepping).
+   * \param[in] solutionN - Solution at time n, nPoint x nVar.
+   * \param[in] solutionN1 - Solution at time n-1, nullptr for the 1st order scheme.
+   * \param[in] densityN - Incompressible with variable density: density at time n (nPoint values), else nullptr.
+   * \param[in] densityN1 - As densityN at time n-1 (2nd order), else nullptr.
+   */
+  void UploadTimeLevels(const double* solutionN, const double* solutionN1, const double* densityN,
+                        const double* densityN1);
+
+  const double* SolutionTimeN() const;  /*!< \brief Device array, null before the first upload. */
+  const double* SolutionTimeN1() const; /*!< \brief Null if it was not uploaded. */
+  const double* DensityTimeN() const;   /*!< \brief Null if the density has no history array. */
+  const double* DensityTimeN1() const;  /*!< \brief Null if it was not uploaded. */
+
+  /*!
+   * \brief The physical time derivative of the dual time stepping on a static mesh, for the domain points, from the
+   *        uploaded time levels (CFVMFlowSolverBase::SetResidual_DualTime and CIncEulerSolver::SetResidual_DualTime).
+   *        The 2nd order scheme is used if the solution at time n-1 was uploaded.
+   * \param[in] solution - Device solution.
+   * \param[in] primitives - Incompressible only: the density of the current time level.
+   * \param[in] timeStep - Physical time step (CConfig::GetDelta_UnstTimeND).
+   * \param[in,out] residual - Device residual.
+   * \param[in,out] diagonal - Device diagonal blocks of the matrix, nullptr for the explicit schemes.
+   */
+  void AddDualTimeSource(const double* solution, const double* primitives, double timeStep, double* residual,
+                         su2mixedfloat* diagonal);
+
+  /*! \brief Sets the time step of all the domain points (TIME_MARCHING= TIME_STEPPING). */
+  void SetDomainDeltaTime(double deltaTime);
+
+  /*! \brief Limits the time step of the domain points (explicit pseudo time of the dual time stepping). */
+  void LimitDomainDeltaTime(double maxDeltaTime);
+
+  /*!
    * \brief Spectral radius of the JST scheme (SetMax_Eigenvalue_impl) of the domain points, and the halo exchange.
    */
   void ComputeSpectralRadius(const double* primitives);
@@ -315,7 +361,7 @@ class CFlowStateDevice {
   const double* Laplacian() const;  /*!< \brief Undivided Laplacian of the points (JST), nVar columns. */
 
   /*!
-   * \brief Local time step of the domain points (CFVMFlowSolverBase::SetTime_Step_impl, steady problems): inviscid
+   * \brief Local time step of the domain points (CFVMFlowSolverBase::SetTime_Step_impl): inviscid
    *        and viscous spectral radius from the edges and the boundary vertices, then the time step with the local
    *        CFL number. The local CFL numbers are copied to the device if the host changed them since the last call
    *        (after AdaptLocalCFL the device ones are the current ones).

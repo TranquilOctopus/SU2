@@ -1367,6 +1367,7 @@ void CFVMFlowSolverBase<V, R>::LoadRestart_impl(CGeometry **geometry, CSolver **
                          *geometry[iMesh], solver[iMesh][FLOW_SOL]->GetNodes()->GetSolution());
     solver[iMesh][FLOW_SOL]->InitiateComms(geometry[iMesh], config, MPI_QUANTITIES::SOLUTION);
     solver[iMesh][FLOW_SOL]->CompleteComms(geometry[iMesh], config, MPI_QUANTITIES::SOLUTION);
+    solver[iMesh][FLOW_SOL]->SolutionModifiedOnHost();
 
     if (config->GetKind_Turb_Model() == TURB_MODEL::NONE &&
         config->GetKind_Species_Model() == SPECIES_MODEL::NONE) {
@@ -1461,6 +1462,9 @@ void CFVMFlowSolverBase<V, R>::PushSolutionBackInTime(unsigned long TimeIter, bo
    for a 1st-order restart or when simply initializing to freestream. ---*/
 
   for (unsigned short iMesh = 0; iMesh <= config->GetnMGLevels(); iMesh++) {
+    solver_container[iMesh][FLOW_SOL]->SyncHostSolution();
+    if (rans) solver_container[iMesh][TURB_SOL]->SyncHostSolution();
+
     solver_container[iMesh][FLOW_SOL]->GetNodes()->Set_Solution_time_n();
     solver_container[iMesh][FLOW_SOL]->GetNodes()->Set_Solution_time_n1();
     if (rans) {
@@ -1492,12 +1496,20 @@ void CFVMFlowSolverBase<V, R>::PushSolutionBackInTime(unsigned long TimeIter, bo
     /*--- Push back this new solution to time level N. ---*/
 
     for (unsigned short iMesh = 0; iMesh <= config->GetnMGLevels(); iMesh++) {
+      solver_container[iMesh][FLOW_SOL]->SyncHostSolution();
+      if (rans) solver_container[iMesh][TURB_SOL]->SyncHostSolution();
+
       solver_container[iMesh][FLOW_SOL]->GetNodes()->Set_Solution_time_n();
       if (rans) solver_container[iMesh][TURB_SOL]->GetNodes()->Set_Solution_time_n();
 
       geometry[iMesh]->nodes->SetVolume_n();
       if (config->GetGrid_Movement()) geometry[iMesh]->nodes->SetCoord_n();
     }
+  }
+
+  for (unsigned short iMesh = 0; iMesh <= config->GetnMGLevels(); iMesh++) {
+    solver_container[iMesh][FLOW_SOL]->TimeLevelsModifiedOnHost();
+    if (rans) solver_container[iMesh][TURB_SOL]->TimeLevelsModifiedOnHost();
   }
 }
 
@@ -2504,7 +2516,7 @@ void CFVMFlowSolverBase<V, R>::DeviceCommonPreprocessing(CGeometry* geometry, CS
 }
 
 template <class V, ENUM_REGIME R>
-void CFVMFlowSolverBase<V, R>::DeviceSetTimeStep(CConfig* config) {
+void CFVMFlowSolverBase<V, R>::DeviceSetTimeStep(CConfig* config, unsigned short iMesh, unsigned long Iteration) {
   SU2_ZONE_SCOPED
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     auto& d = *deviceData;
@@ -2523,8 +2535,84 @@ void CFVMFlowSolverBase<V, R>::DeviceSetTimeStep(CConfig* config) {
       Max_Delta_Time = rbuf_time;
     }
     Global_Delta_Time = Min_Delta_Time;
+
+    const auto marching = config->GetTime_Marching();
+    const bool dualTime =
+        (marching == TIME_MARCHING::DT_STEPPING_1ST) || (marching == TIME_MARCHING::DT_STEPPING_2ND);
+
+    /*--- Time accurate: one time step for all the points, from the unsteady CFL (which the local one becomes). ---*/
+    if (marching == TIME_MARCHING::TIME_STEPPING) {
+      if (config->GetUnst_CFL() == 0.0) Global_Delta_Time = config->GetDelta_UnstTime();
+      Max_Delta_Time = Global_Delta_Time;
+      config->SetDelta_UnstTimeND(Global_Delta_Time);
+      for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+        nodes->SetLocalCFL(iPoint, config->GetUnst_CFL());
+      }
+      flowState->SetDomainDeltaTime(SU2_TYPE::GetValue(Global_Delta_Time));
+    }
+
+    /*--- Dual time with UNST_CFL_NUMBER: the physical time step from the pseudo one of the first time iteration. The
+     *    local CFL numbers are on the device if they were adapted there. ---*/
+    if (dualTime && (Iteration == config->GetRestart_Iter()) && (config->GetUnst_CFL() != 0.0) && (iMesh == MESH_0)) {
+      flowState->DownloadLocalCFL(nodes->GetLocalCFLData());
+      su2double glbDtND = 1e30;
+      for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+        glbDtND = min(glbDtND, config->GetUnst_CFL() * Global_Delta_Time / nodes->GetLocalCFL(iPoint));
+      }
+      SU2_MPI::Allreduce(&glbDtND, &Global_Delta_UnstTimeND, 1, MPI_DOUBLE, MPI_MIN, SU2_MPI::GetComm());
+      config->SetDelta_UnstTimeND(Global_Delta_UnstTimeND);
+    }
+
+    /*--- The pseudo local time (explicit integration) cannot be greater than the physical time. ---*/
+    if (dualTime && config->GetKind_TimeIntScheme() != EULER_IMPLICIT) {
+      flowState->LimitDomainDeltaTime(SU2_TYPE::GetValue((2.0 / 3.0) * config->GetDelta_UnstTimeND()));
+    }
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
+template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::UploadTimeLevels(const CConfig* config) {
+  if (flowState->TimeLevelsCurrent()) return;
+  const bool secondOrder = (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_2ND);
+
+  /*--- The density history of the incompressible solver (variable density) has its own arrays. ---*/
+  std::vector<double> densityN, densityN1;
+  if (R == ENUM_REGIME::INCOMPRESSIBLE && config->GetKind_DensityModel() != INC_DENSITYMODEL::CONSTANT) {
+    densityN.resize(nPoint);
+    if (secondOrder) densityN1.resize(nPoint);
+    for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
+      densityN[iPoint] = SU2_TYPE::GetValue(nodes->GetDensity_time_n(iPoint));
+      if (secondOrder) densityN1[iPoint] = SU2_TYPE::GetValue(nodes->GetDensity_time_n1(iPoint));
+    }
+  }
+  flowState->UploadTimeLevels(nodes->GetSolution_time_n().data(),
+                              secondOrder ? nodes->GetSolution_time_n1().data() : nullptr,
+                              densityN.empty() ? nullptr : densityN.data(),
+                              densityN1.empty() ? nullptr : densityN1.data());
+}
+
+template <class V, ENUM_REGIME R>
+bool CFVMFlowSolverBase<V, R>::GetDeviceDensityTimeLevels(const CConfig* config, DeviceDensityTimeLevels& levels) {
+  if (!flowState) return false;
+  UploadTimeLevels(config);
+  if (R != ENUM_REGIME::INCOMPRESSIBLE) {
+    /*--- The density is the first variable of the solution (newer than the one of the primitives). ---*/
+    deviceData->solution.ToDevice();
+    const size_t stride = nVar;
+    levels = {deviceData->solution.DeviceRead(), stride, flowState->SolutionTimeN(), flowState->SolutionTimeN1(), stride};
+  } else {
+    deviceData->primitives.ToDevice();
+    const double* density = deviceData->primitives.DeviceRead() + prim_idx.Density();
+    const size_t stride = nodes->GetPrimitive().cols();
+    if (flowState->DensityTimeN() != nullptr) {
+      levels = {density, stride, flowState->DensityTimeN(), flowState->DensityTimeN1(), 1};
+    } else {
+      /*--- Constant density: the current one, as CIncEulerVariable::GetDensity_time_n. ---*/
+      levels = {density, stride, density, density, stride};
+    }
+  }
+  return true;
 }
 
 template <class V, ENUM_REGIME R>
@@ -2612,6 +2700,16 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
      *    device, before the boundary conditions as on the CPU. ---*/
     if constexpr (R == ENUM_REGIME::INCOMPRESSIBLE) {
       flowState->AddSourceResidual(d.solution.DeviceRead(), d.primitives.DeviceRead(), LinSysRes.GetDevicePointer());
+    }
+
+    /*--- The physical time derivative of dual time stepping (SetResidual_DualTime), before the boundary conditions as
+     *    on the CPU: they overwrite or project rows of the residual and of the diagonal. ---*/
+    if (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_1ST ||
+        config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_2ND) {
+      UploadTimeLevels(config);
+      flowState->AddDualTimeSource(d.solution.DeviceRead(), d.primitives.DeviceRead(),
+                                   SU2_TYPE::GetValue(config->GetDelta_UnstTimeND()), LinSysRes.GetDevicePointer(),
+                                   implicit ? Jacobian.DeviceBlockArrays().d : nullptr);
     }
 
     /*--- What the host boundary conditions read: the state of their points, and the old solution of the points
@@ -2832,6 +2930,12 @@ void CFVMFlowSolverBase<V, R>::LocalCFLModifiedOnHost() {
 }
 
 template <class V, ENUM_REGIME R>
+void CFVMFlowSolverBase<V, R>::TimeLevelsModifiedOnHost() {
+  if (!flowState) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(flowState->TimeLevelsModifiedOnHost();)
+}
+
+template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::SolutionModifiedOnHost() {
   if (!flowState) return;
   SU2_OMP_SAFE_GLOBAL_ACCESS(deviceData->solution.HostModified();)
@@ -2926,6 +3030,11 @@ template <class V, ENUM_REGIME FlowRegime>
 void CFVMFlowSolverBase<V, FlowRegime>::SetResidual_DualTime(CGeometry *geometry, CSolver **solver_container,
                                                              CConfig *config, unsigned short iRKStep, unsigned short iMesh,
                                                              unsigned short RunTime_EqSystem) {
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (FLUXES): added on the device with the edge residual (EdgeFluxResidualOnDevice). ---*/
+  if (UseDeviceState(config)) return;
+#endif
+
   /*--- Local variables ---*/
 
   unsigned short iVar, iMarker, iDim, iNeigh;

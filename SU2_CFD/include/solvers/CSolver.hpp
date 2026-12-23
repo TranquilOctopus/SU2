@@ -677,6 +677,13 @@ public:
    */
   virtual void LocalCFLModifiedOnHost() {}
 
+  /*!
+   * \brief Declares that the host wrote the solution at the time levels of the dual time stepping (and reset the
+   *        under-relaxation), the device copies (CUDA_OFFLOAD= FLUXES, TURBULENCE) are stale. The host solution must
+   *        have been current when the levels were copied (SyncHostSolution).
+   */
+  virtual void TimeLevelsModifiedOnHost() {}
+
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*!
    * \brief The device mirrors of the primitives, gradients and limiters of a flow solver of the finest grid, null for
@@ -684,6 +691,22 @@ public:
    *        the device what the flow already has there.
    */
   virtual CFlowDeviceData* GetFlowDeviceData() { return nullptr; }
+
+  /*! \brief Device arrays of the density of the flow at the time levels of dual time stepping. */
+  struct DeviceDensityTimeLevels {
+    const double* current = nullptr; /*!< \brief Density as CFlowVariable::GetDensity reads it. */
+    size_t currentStride = 1;        /*!< \brief Distance between the values of two points. */
+    const double* n = nullptr;       /*!< \brief Density at time n. */
+    const double* n1 = nullptr;      /*!< \brief Density at time n-1 (2nd order scheme). */
+    size_t stride = 1;               /*!< \brief Distance between two points in n and n1. */
+  };
+
+  /*!
+   * \brief For a turbulence model that runs on the device: the densities of the flow on the device, the history
+   *        uploaded if it is not current. One thread.
+   * \return False for the solvers that have no flow state on the device.
+   */
+  virtual bool GetDeviceDensityTimeLevels(const CConfig* config, DeviceDensityTimeLevels& levels) { return false; }
 
   /*! \brief The device state of a flow solver with CUDA_OFFLOAD= (FLUXES), null for the others. */
   virtual flow_gpu::CFlowStateDevice* GetFlowStateDevice() { return nullptr; }

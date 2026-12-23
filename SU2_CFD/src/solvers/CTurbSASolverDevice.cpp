@@ -629,6 +629,44 @@ void CTurbSASolver::DeviceImplicitIteration(CGeometry* geometry, CSolver** solve
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 }
 
+void CTurbSASolver::SetResidual_DualTime(CGeometry* geometry, CSolver** solver_container, CConfig* config,
+                                        unsigned short iRKStep, unsigned short iMesh,
+                                        unsigned short RunTime_EqSystem) {
+  if (!deviceRun || !deviceSA) {
+    CTurbSolver::SetResidual_DualTime(geometry, solver_container, config, iRKStep, iMesh, RunTime_EqSystem);
+    return;
+  }
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    const bool secondOrder = (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_2ND);
+    if (!deviceSA->TimeLevelsCurrent()) {
+      deviceSA->UploadTimeLevels(nodes->GetSolution_time_n().data(),
+                                  secondOrder ? nodes->GetSolution_time_n1().data() : nullptr);
+    }
+
+    turb_gpu::DualTimeInputs inputs;
+    inputs.boundedScalar = BoundedScalar;
+    inputs.timeStep = SU2_TYPE::GetValue(config->GetDelta_UnstTimeND());
+    /*--- nu tilde is not conservative: no density. ---*/
+    deviceSA->AddDualTimeSource(inputs, DeviceTargets());
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
+void CTurbSASolver::TimeLevelsModifiedOnHost() {
+  if (!deviceRun || !deviceSA) return;
+  SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSA->TimeLevelsModifiedOnHost();)
+}
+
+void CTurbSASolver::LocalCFLModifiedOnHost() {
+  if (!deviceRun || !deviceSA) return;
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    /*--- The host numbers are the current ones, not those of an adaption on the device. ---*/
+    deviceSA->LocalCFLModifiedOnHost();
+    hostLocalCFLStale = false;
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
 void CTurbSASolver::Set_OldSolution() {
   if (deviceRun && deviceSA) {
     SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSA->SetOldSolution();)

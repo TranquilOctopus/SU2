@@ -586,6 +586,37 @@ __global__ void ScatterRowsKernel(double* dst, size_t nCol, const unsigned long*
   dst[idx[k / nCol] * nCol + k % nCol] = pack[k];
 }
 
+/*--- CFVMFlowSolverBase::SetResidual_DualTime on a static mesh. ---*/
+template <int nVar, bool kSecond>
+__global__ void DualTimeKernel(size_t nPointDomain, const double* volume, double timeStep, const double* solution,
+                               const double* solutionN, const double* solutionN1, double* residual,
+                               su2mixedfloat* diagonal) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nPointDomain) return;
+  const double vol = volume[i];
+  for (int v = 0; v < nVar; ++v) {
+    const size_t k = i * nVar + v;
+    if constexpr (kSecond) {
+      residual[k] += (3.0 * solution[k] - 4.0 * solutionN[k] + 1.0 * solutionN1[k]) * vol / (2.0 * timeStep);
+    } else {
+      residual[k] += (solution[k] - solutionN[k]) * vol / timeStep;
+    }
+  }
+  if (diagonal == nullptr) return;
+  const double delta = kSecond ? (vol * 3.0) / (2.0 * timeStep) : vol / timeStep;
+  for (int v = 0; v < nVar; ++v) diagonal[i * nVar * nVar + v * (nVar + 1)] += static_cast<su2mixedfloat>(delta);
+}
+
+__global__ void SetPointsKernel(size_t n, double value, double* field) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) field[i] = value;
+}
+
+__global__ void LimitPointsKernel(size_t n, double maximum, double* field) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) field[i] = (field[i] < maximum) ? field[i] : maximum;
+}
+
 __global__ void ZeroMomentumKernel(double* solutionOld, size_t nVar, size_t nDim, const unsigned long* points,
                                    size_t nPoints) {
   const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1024,6 +1055,71 @@ void CFlowStateDevice::LocalCFLModifiedOnHost() {
 }
 
 double* CFlowStateDevice::UnderRelaxation() { return impl->underRelaxation.get(); }
+
+void CFlowStateDevice::TimeLevelsModifiedOnHost() {
+  auto& s = *impl;
+  s.timeLevelsCurrent = false;
+  const std::vector<double> ones(s.nPoint, 1.0);
+  s.underRelaxation.Upload(ones.data(), s.nPoint);
+}
+
+void CFlowStateDevice::DensityTimeLevelsModifiedOnHost() { impl->timeLevelsCurrent = false; }
+
+bool CFlowStateDevice::TimeLevelsCurrent() const { return impl->timeLevelsCurrent; }
+
+void CFlowStateDevice::UploadTimeLevels(const double* solutionN, const double* solutionN1, const double* densityN,
+                                        const double* densityN1) {
+  auto& s = *impl;
+  /*--- The arrays that the problem does not have stay empty. ---*/
+  s.solutionTimeN.Upload(solutionN, s.nPoint * s.nVar);
+  if (solutionN1 != nullptr) s.solutionTimeN1.Upload(solutionN1, s.nPoint * s.nVar);
+  if (densityN != nullptr) s.densityTimeN.Upload(densityN, s.nPoint);
+  if (densityN1 != nullptr) s.densityTimeN1.Upload(densityN1, s.nPoint);
+  s.timeLevelsCurrent = true;
+}
+
+const double* CFlowStateDevice::SolutionTimeN() const { return impl->solutionTimeN.get(); }
+const double* CFlowStateDevice::SolutionTimeN1() const { return impl->solutionTimeN1.get(); }
+const double* CFlowStateDevice::DensityTimeN() const { return impl->densityTimeN.get(); }
+const double* CFlowStateDevice::DensityTimeN1() const { return impl->densityTimeN1.get(); }
+
+void CFlowStateDevice::AddDualTimeSource(const double* solution, const double* primitives, double timeStep,
+                                         double* residual, su2mixedfloat* diagonal) {
+  auto& s = *impl;
+  if (!s.timeLevelsCurrent) throw std::logic_error("CFlowStateDevice: the time levels were not uploaded.");
+  if (s.nPointDomain == 0) return;
+  if (s.setup.incompressible) {
+    inc::LaunchDualTime(s, solution, primitives, timeStep, residual, diagonal);
+    return;
+  }
+  const double* volume = s.Geom().volume;
+  const bool second = s.solutionTimeN1.size() != 0;
+#define SU2_DUAL_TIME_LAUNCH(NVAR, SECOND)                                                                  \
+  DualTimeKernel<NVAR, SECOND><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(                                     \
+      s.nPointDomain, volume, timeStep, solution, s.solutionTimeN.get(), s.solutionTimeN1.get(), residual, \
+      diagonal)
+  if (s.nDim == 2) {
+    if (second) SU2_DUAL_TIME_LAUNCH(4, true); else SU2_DUAL_TIME_LAUNCH(4, false);
+  } else {
+    if (second) SU2_DUAL_TIME_LAUNCH(5, true); else SU2_DUAL_TIME_LAUNCH(5, false);
+  }
+#undef SU2_DUAL_TIME_LAUNCH
+  gpuErrChk(cudaGetLastError());
+}
+
+void CFlowStateDevice::SetDomainDeltaTime(double deltaTime) {
+  auto& s = *impl;
+  if (s.nPointDomain == 0) return;
+  SetPointsKernel<<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, deltaTime, s.deltaTime.get());
+  gpuErrChk(cudaGetLastError());
+}
+
+void CFlowStateDevice::LimitDomainDeltaTime(double maxDeltaTime) {
+  auto& s = *impl;
+  if (s.nPointDomain == 0) return;
+  LimitPointsKernel<<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, maxDeltaTime, s.deltaTime.get());
+  gpuErrChk(cudaGetLastError());
+}
 
 void CFlowStateDevice::DownloadDeltaTime(double* host, size_t nPointDomain) {
   auto& s = *impl;

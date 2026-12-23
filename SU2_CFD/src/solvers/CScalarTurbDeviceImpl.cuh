@@ -125,6 +125,8 @@ struct CScalarTurbDevice<nVar>::Impl {
   detail::DevBuf<double> staging[static_cast<size_t>(Slot::NUM_SLOTS)];
 
   detail::DevBuf<double> solutionOld, underRelax;
+  detail::DevBuf<double> solutionTimeN, solutionTimeN1; /*!< \brief Dual time stepping, reserved on first upload. */
+  bool timeLevelsCurrent = false, secondOrder = false;
   detail::DevBuf<double> partialSum, partialMax;
   detail::DevBuf<unsigned long> partialIdx;
   std::vector<double> shadowCflTurb, shadowCflFlow;

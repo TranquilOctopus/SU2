@@ -588,6 +588,38 @@ void RequireIncompressible(const CFlowStateDevice::Impl& s) {
   if (!s.setup.incompressible) throw std::logic_error("CFlowStateDevice: only for incompressible flow.");
 }
 
+/*--- CIncEulerSolver::SetResidual_DualTime on a static mesh: the conservatives of every time level with its density,
+ *    without the energy equation its residual is not touched; the diagonal gets the term of the velocities and the
+ *    temperature (not of the pressure). A null density history (constant density) means the current density. ---*/
+template <int nDim, bool kSecond>
+__global__ void IncDualTimeKernel(size_t nPointDomain, size_t nPrim, bool energy, const double* volume, double timeStep,
+                                  const double* primitives, const double* solution, const double* solutionN,
+                                  const double* solutionN1, const double* densityN, const double* densityN1,
+                                  double* residual, su2mixedfloat* diagonal) {
+  constexpr int nVar = nDim + 2;
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nPointDomain) return;
+  const double vol = volume[i];
+  const double density = primitives[i * nPrim + nDim + 2];
+  const double rhoN = densityN != nullptr ? densityN[i] : density;
+  const double rhoN1 = densityN1 != nullptr ? densityN1[i] : density;
+
+  for (int v = 0; v < nVar - (energy ? 0 : 1); ++v) {
+    const size_t k = i * nVar + v;
+    const double u = (v == 0) ? density : density * solution[k];
+    const double uN = (v == 0) ? rhoN : rhoN * solutionN[k];
+    if constexpr (kSecond) {
+      const double uN1 = (v == 0) ? rhoN1 : rhoN1 * solutionN1[k];
+      residual[k] += (3.0 * u - 4.0 * uN + 1.0 * uN1) * vol / (2.0 * timeStep);
+    } else {
+      residual[k] += (u - uN) * vol / timeStep;
+    }
+  }
+  if (diagonal == nullptr) return;
+  const double delta = (kSecond ? 1.5 : 1.0) * vol * density / timeStep;
+  for (int v = 1; v < nVar; ++v) diagonal[i * nVar * nVar + v * (nVar + 1)] += static_cast<su2mixedfloat>(delta);
+}
+
 }  // namespace
 
 namespace inc {
@@ -761,6 +793,28 @@ PressureRange CFlowStateDevice::ComputePressureRange(const double* primitives) {
   MinMax(s, primitives, s.nPrim, 0, range.min, range.max);
   return range;
 }
+
+namespace inc {
+
+void LaunchDualTime(CFlowStateDevice::Impl& s, const double* solution, const double* primitives, double timeStep,
+                    double* residual, su2mixedfloat* diagonal) {
+  const double* volume = s.Geom().volume;
+  const bool second = s.solutionTimeN1.size() != 0;
+  const bool energy = s.setup.inc.energy;
+#define SU2_DUAL_TIME_LAUNCH(DIM, SECOND)                                                                  \
+  IncDualTimeKernel<DIM, SECOND><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(                                  \
+      s.nPointDomain, s.nPrim, energy, volume, timeStep, primitives, solution, s.solutionTimeN.get(),      \
+      s.solutionTimeN1.get(), s.densityTimeN.get(), s.densityTimeN1.get(), residual, diagonal)
+  if (s.nDim == 2) {
+    if (second) SU2_DUAL_TIME_LAUNCH(2, true); else SU2_DUAL_TIME_LAUNCH(2, false);
+  } else {
+    if (second) SU2_DUAL_TIME_LAUNCH(3, true); else SU2_DUAL_TIME_LAUNCH(3, false);
+  }
+#undef SU2_DUAL_TIME_LAUNCH
+  gpuErrChk(cudaGetLastError());
+}
+
+}  // namespace inc
 
 void CFlowStateDevice::AddSourceResidual(const double* solution, const double* primitives, double* residual) {
   auto& s = *impl;

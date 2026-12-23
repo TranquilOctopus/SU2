@@ -447,8 +447,23 @@ class CFVMFlowSolverBase : public CSolver {
    */
   void DeviceExplicitIteration(CGeometry* geometry, CConfig* config, unsigned short iRKStep, ENUM_TIME_INT scheme);
 
-  /*! \brief Local time step of the finest grid on the device, with the reductions over the ranks of the CPU. */
-  void DeviceSetTimeStep(CConfig* config);
+  /*!
+   * \brief The time step on the device, with the reductions over the ranks of the CPU, what SetTime_Step_impl does: the
+   *        local time step, and for the unsteady problems the global one of TIME_STEPPING, the physical time step of
+   *        dual time stepping with UNST_CFL_NUMBER, and the limit of the explicit pseudo time step.
+   * \param[in,out] config - Definition of the problem (the physical time step is set in it).
+   * \param[in] iMesh - Grid level.
+   * \param[in] Iteration - Time iteration.
+   */
+  void DeviceSetTimeStep(CConfig* config, unsigned short iMesh, unsigned long Iteration);
+
+  /*! \brief Copies the time levels of the host to the device if the device copies are stale. One thread. */
+  void UploadTimeLevels(const CConfig* config);
+
+  /*! \brief Declares that the host recomputed the density history (variable density, incompressible). */
+  void DensityTimeLevelsModified() {
+    SU2_OMP_SAFE_GLOBAL_ACCESS(if (flowState) flowState->DensityTimeLevelsModifiedOnHost();)
+  }
 
   /*!
    * \brief The implicit system on the device: the host results at the boundary points (residual rows, matrix) are
@@ -483,7 +498,9 @@ class CFVMFlowSolverBase : public CSolver {
   void SyncHostResidual() override;
   void SolutionModifiedOnHost() override;
   void LocalCFLModifiedOnHost() override;
+  void TimeLevelsModifiedOnHost() override;
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  bool GetDeviceDensityTimeLevels(const CConfig* config, DeviceDensityTimeLevels& levels) override;
   bool AdaptCFLOnDevice(const CGeometry* geometry, CConfig* config, CSolver* solverTurb,
                         const CFLAdaptRule<su2double>& rule) override;
   CFlowDeviceData* GetFlowDeviceData() override { return deviceData.get(); }

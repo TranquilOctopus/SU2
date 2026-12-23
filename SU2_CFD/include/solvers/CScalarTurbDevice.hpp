@@ -106,6 +106,18 @@ struct TransferCounters {
   size_t rowsDown = 0;         /*!< \brief Solution rows of the boundary points (host boundary conditions of the flow). */
 };
 
+/*! \brief The dual time stepping term of the scalar equations on a static mesh, see AddDualTimeSource. */
+struct DualTimeInputs {
+  bool boundedScalar = false;      /*!< \brief Removes the part of the term that the change of the density causes. */
+  double timeStep = 0.0;           /*!< \brief Physical time step. */
+  /*! \brief Density of the current time level (device array), null for the variables that are not conservative. */
+  const double* density = nullptr;
+  size_t densityStride = 1;        /*!< \brief Distance between the densities of two points. */
+  const double* densityN = nullptr;  /*!< \brief Density at time n. */
+  const double* densityN1 = nullptr; /*!< \brief Density at time n-1 (2nd order). */
+  size_t historyStride = 1;        /*!< \brief Distance between two points in densityN and densityN1. */
+};
+
 /*! \brief Staging buffers of host data that is not on the device, see CScalarTurbDevice::Stage. */
 enum class Slot { PRIMITIVES, GRAD_PRIM, GRAD_RECON, LIMITER, MASS_FLUX, DELTA_TIME, NUM_SLOTS };
 
@@ -332,6 +344,32 @@ class CScalarTurbDevice {
    *        step is zero the diagonal block is set to the identity and the residual to 0.
    */
   void AddVolumeOverTimeStep(su2mixedfloat* diagonal, double* residual);
+
+  /*!
+   * \brief The host wrote the time levels of the dual time stepping: the device copies are stale, the under-relaxation
+   *        is 1.
+   */
+  void TimeLevelsModifiedOnHost();
+
+  /*! \brief The host wrote all the local CFL numbers: the next SetLocalCFL copies them, whatever they are. */
+  void LocalCFLModifiedOnHost();
+
+  /*! \brief Whether the device copies of the time levels are the current ones. */
+  bool TimeLevelsCurrent() const;
+
+  /*!
+   * \brief Copy of the solution at the previous time levels (host, nPoint rows) to the device.
+   * \param[in] solutionN - Time n.
+   * \param[in] solutionN1 - Time n-1, nullptr for the 1st order scheme (the 2nd order one is used otherwise).
+   */
+  void UploadTimeLevels(const double* solutionN, const double* solutionN1);
+
+  /*!
+   * \brief The physical time derivative of the dual time stepping of the domain points
+   *        (CScalarSolver::SetResidual_DualTime on a static mesh): residual and, unless the diagonal of the targets is
+   *        null, the diagonal blocks.
+   */
+  void AddDualTimeSource(const DualTimeInputs& inputs, const ef_device::AssemblyTargets& targets);
 
  protected:
   /*! \brief The state, for the derived classes (they include CScalarTurbDeviceImpl.cuh). */

@@ -113,6 +113,40 @@ __global__ void VolumeOverDtKernel(size_t nPointDomain, const double* dt, const 
   }
 }
 
+/*--- CScalarSolver::SetResidual_DualTime on a static mesh. The densities are one for the variables that are not
+ *    conservative (null arrays). ---*/
+template <unsigned nVar>
+__global__ void DualTimeKernel(size_t nPointDomain, DualTimeInputs in, bool secondOrder, const double* volume,
+                               const double* solution, const double* solutionN, const double* solutionN1,
+                               double* residual, su2mixedfloat* diagonal) {
+  const size_t iPoint = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (iPoint >= nPointDomain) return;
+  double rhoN1 = 1.0, rhoN = 1.0, rho = 1.0;
+  if (in.density != nullptr) {
+    rho = in.density[iPoint * in.densityStride];
+    rhoN = in.densityN[iPoint * in.historyStride];
+    if (secondOrder) rhoN1 = in.densityN1[iPoint * in.historyStride];
+  }
+  const double vol = volume[iPoint], dt = in.timeStep;
+  for (unsigned v = 0; v < nVar; ++v) {
+    const size_t k = iPoint * nVar + v;
+    double term;
+    if (secondOrder) {
+      term = (3.0 * rho * solution[k] - 4.0 * rhoN * solutionN[k] + 1.0 * rhoN1 * solutionN1[k]) * vol / (2.0 * dt);
+      if (in.boundedScalar) term -= solution[k] * (3.0 * rho - 4.0 * rhoN + 1.0 * rhoN1) * vol / (2.0 * dt);
+    } else {
+      term = (rho * solution[k] - rhoN * solutionN[k]) * vol / dt;
+      if (in.boundedScalar) term -= solution[k] * (rho - rhoN) * vol / dt;
+    }
+    residual[k] += term;
+  }
+  if (diagonal == nullptr) return;
+  const double delta = secondOrder ? (vol * 3.0) / (2.0 * dt) : vol / dt;
+  for (unsigned v = 0; v < nVar; ++v) {
+    diagonal[iPoint * nVar * nVar + v * (nVar + 1)] += static_cast<su2mixedfloat>(delta);
+  }
+}
+
 /*============================================================================================================
  * Strong wall condition.
  *============================================================================================================*/
@@ -557,6 +591,47 @@ void CScalarTurbDevice<nVar>::AddVolumeOverTimeStep(su2mixedfloat* diagonal, dou
     gpuErrChk(cudaGetLastError());
     gpuErrChk(cudaDeviceSynchronize());
   });
+}
+
+template <unsigned nVar>
+void CScalarTurbDevice<nVar>::TimeLevelsModifiedOnHost() {
+  auto& s = *impl;
+  s.timeLevelsCurrent = false;
+  const std::vector<double> ones(s.nPoint, 1.0);
+  s.underRelax.Upload(ones.data(), s.nPoint);
+}
+
+template <unsigned nVar>
+void CScalarTurbDevice<nVar>::LocalCFLModifiedOnHost() {
+  impl->shadowCflTurb.clear();
+  impl->shadowCflFlow.clear();
+}
+
+template <unsigned nVar>
+bool CScalarTurbDevice<nVar>::TimeLevelsCurrent() const {
+  return impl->timeLevelsCurrent;
+}
+
+template <unsigned nVar>
+void CScalarTurbDevice<nVar>::UploadTimeLevels(const double* solutionN, const double* solutionN1) {
+  auto& s = *impl;
+  s.solutionTimeN.Upload(solutionN, s.nPoint * nVar);
+  s.secondOrder = (solutionN1 != nullptr);
+  if (s.secondOrder) s.solutionTimeN1.Upload(solutionN1, s.nPoint * nVar);
+  s.counters.solutionUp += (s.secondOrder ? 2 : 1) * s.nPoint * nVar * sizeof(double);
+  s.timeLevelsCurrent = true;
+}
+
+template <unsigned nVar>
+void CScalarTurbDevice<nVar>::AddDualTimeSource(const DualTimeInputs& inputs,
+                                                const ef_device::AssemblyTargets& targets) {
+  auto& s = *impl;
+  if (!s.timeLevelsCurrent) throw std::logic_error("CScalarTurbDevice: the time levels were not uploaded.");
+  if (s.nPointDomain == 0) return;
+  DualTimeKernel<nVar><<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(
+      s.nPointDomain, inputs, s.secondOrder, s.geometry.GetGeomView().volume, s.solution.Get(), s.solutionTimeN.Get(),
+      s.solutionTimeN1.Get(), targets.residual, targets.diagonal);
+  gpuErrChk(cudaGetLastError());
 }
 
 template <unsigned nVar>

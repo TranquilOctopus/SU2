@@ -1133,9 +1133,18 @@ void CIncEulerSolver::CommonPreprocessing(CGeometry *geometry, CSolver **solver_
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*--- CUDA_OFFLOAD= (FLUXES): primitives, beta and pressure range (and the data of the centered schemes) on the
-   *    device. The configuration refuses what else this routine would do (dual time, pressure-based solver). ---*/
+   *    device. The configuration refuses what else this routine would do (pressure-based solver). ---*/
   if (UseDeviceState(config)) {
     DeviceCommonPreprocessing(geometry, solver_container, config, Output);
+
+    /*--- The density history of dual time stepping, from the temperatures of the host, before the next residual
+     *    copies it to the device. ---*/
+    const bool dual_time = (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_1ST) ||
+                           (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_2ND);
+    if (dual_time && config->GetInnerIter() == 0) {
+      RecomputeDensity_time_n(solver_container, config);
+      DensityTimeLevelsModified();
+    }
 
     /*--- The mass flow outlets integrate the primitives of their points on the host. ---*/
     if (config->GetnMarker_Outlet() != 0) {
@@ -1341,7 +1350,7 @@ void CIncEulerSolver::SetTime_Step(CGeometry *geometry, CSolver **solver_contain
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   if (UseDeviceState(config)) {
-    DeviceSetTimeStep(config);
+    DeviceSetTimeStep(config, iMesh, Iteration);
     return;
   }
 #endif
@@ -3308,6 +3317,11 @@ void CIncEulerSolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container,
 void CIncEulerSolver::SetResidual_DualTime(CGeometry *geometry, CSolver **solver_container, CConfig *config,
                                         unsigned short iRKStep, unsigned short iMesh, unsigned short RunTime_EqSystem) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (FLUXES): added on the device with the edge residual (EdgeFluxResidualOnDevice). ---*/
+  if (UseDeviceState(config)) return;
+#endif
 
   /*--- Local variables ---*/
 

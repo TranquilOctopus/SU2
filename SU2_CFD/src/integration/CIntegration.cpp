@@ -252,6 +252,9 @@ void CIntegration::SetDualTime_Solver(const CGeometry *geometry, CSolver *solver
 
   SU2_OMP_PARALLEL
   {
+  /*--- A solution that is on the device (CUDA_OFFLOAD) has to be on the host, which owns the time levels. ---*/
+  solver->SyncHostSolution();
+
   /*--- Store old solution ---*/
   solver->GetNodes()->Set_Solution_time_n1();
   solver->GetNodes()->Set_Solution_time_n();
@@ -268,6 +271,9 @@ void CIntegration::SetDualTime_Solver(const CGeometry *geometry, CSolver *solver
     solver->GetNodes()->SetLocalCFL(iPoint, config->GetCFL(iMesh));
   }
   END_SU2_OMP_FOR
+
+  solver->TimeLevelsModifiedOnHost();
+  solver->LocalCFLModifiedOnHost();
 
   }
   END_SU2_OMP_PARALLEL

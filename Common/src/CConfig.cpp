@@ -6067,9 +6067,12 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                Kind_TimeIntScheme_Flow != RUNGE_KUTTA_EXPLICIT) {
       reason = "it needs TIME_DISCRE_FLOW= EULER_IMPLICIT, EULER_EXPLICIT or RUNGE-KUTTA_EXPLICIT (the classical RK4 "
                "scheme is not implemented on the GPU).";
-    } else if (TimeMarching != TIME_MARCHING::STEADY) {
-      reason = "it needs a steady problem (TIME_MARCHING= NO), the dual time stepping terms are not joined with the "
-               "device matrix yet.";
+    } else if (TimeMarching != TIME_MARCHING::STEADY && TimeMarching != TIME_MARCHING::TIME_STEPPING &&
+               TimeMarching != TIME_MARCHING::DT_STEPPING_1ST && TimeMarching != TIME_MARCHING::DT_STEPPING_2ND) {
+      reason = "only TIME_MARCHING= NO, TIME_STEPPING, DUAL_TIME_STEPPING-1ST_ORDER and DUAL_TIME_STEPPING-2ND_ORDER "
+               "are supported (not HARMONIC_BALANCE nor ROTATIONAL_FRAME).";
+    } else if (Multizone_Problem && TimeMarching != TIME_MARCHING::STEADY) {
+      reason = "unsteady multizone problems are not supported.";
     } else if (NewtonKrylov) {
       reason = "NEWTON_KRYLOV= YES is not supported (it evaluates the residual several times per iteration).";
     } else if (incompressible && Kind_FluidModel != CONSTANT_DENSITY && Kind_FluidModel != INC_IDEAL_GAS &&
