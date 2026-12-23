@@ -447,7 +447,7 @@ ef_device::AssemblyTargets CTurbSASolver::DeviceTargets() {
 }
 
 void CTurbSASolver::StartDeviceRun(CGeometry* geometry, CSolver** solver_container, CConfig* config) {
-  if (deviceSA) return;
+  if (deviceSA && deviceFlowSolver != nullptr) return;
 
   const auto targets = DeviceTargets();
   if (targets.residual == nullptr || targets.diagonal == nullptr || targets.lower == nullptr ||
@@ -720,7 +720,11 @@ void CTurbSASolver::Set_OldSolution() {
 void CTurbSASolver::SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config,
                                  unsigned short iMesh, unsigned long Iteration) {
   if (deviceRun && deviceSA) {
-    SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSA->ComputeTimeStep(deviceFlow);)
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      deviceSA->ComputeTimeStep(deviceFlow);
+      hostDeltaTimeStale = true;
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;
   }
   CTurbSolver::SetTime_Step(geometry, solver_container, config, iMesh, Iteration);
@@ -763,6 +767,10 @@ void CTurbSASolver::SyncHostFlowState(const CConfig* config) {
     if (hostLocalCFLStale) {
       deviceSA->DownloadLocalCFL(nodes->GetLocalCFLData());
       hostLocalCFLStale = false;
+    }
+    if (hostDeltaTimeStale) {
+      deviceSA->DownloadDeltaTime(nodes->GetDelta_TimeData());
+      hostDeltaTimeStale = false;
     }
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
@@ -826,6 +834,7 @@ void CTurbSASolver::ReportDeviceTransfers(const CConfig* config, unsigned long i
       {"vorticity, strain (output)", 0, t.vorticityDown},
       {"SA boundary ghost states", t.boundaryUp, 0},
       {"SA local CFL", t.cflUp, t.cflDown},
+      {"SA local time step (output)", 0, t.deltaTimeDown},
       {"SA flow data staged from the host", t.stagedUp, 0},
       {"SA residual norms", 0, t.scalarsDown},
       {"SA matrix D", matrix.upDiagonal, 0},

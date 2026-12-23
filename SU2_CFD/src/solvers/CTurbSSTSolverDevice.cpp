@@ -889,7 +889,11 @@ void CTurbSSTSolver::Set_OldSolution() {
 void CTurbSSTSolver::SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config,
                                   unsigned short iMesh, unsigned long Iteration) {
   if (deviceRun && deviceSST) {
-    SU2_OMP_SAFE_GLOBAL_ACCESS(deviceSST->ComputeTimeStep(deviceFlow);)
+    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+      deviceSST->ComputeTimeStep(deviceFlow);
+      hostDeltaTimeStale = true;
+    }
+    END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;
   }
   CTurbSolver::SetTime_Step(geometry, solver_container, config, iMesh, Iteration);
@@ -932,6 +936,10 @@ void CTurbSSTSolver::SyncHostFlowState(const CConfig* config) {
     if (hostLocalCFLStale) {
       deviceSST->DownloadLocalCFL(nodes->GetLocalCFLData());
       hostLocalCFLStale = false;
+    }
+    if (hostDeltaTimeStale) {
+      deviceSST->DownloadDeltaTime(nodes->GetDelta_TimeData());
+      hostDeltaTimeStale = false;
     }
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
@@ -981,6 +989,7 @@ void CTurbSSTSolver::ReportDeviceTransfers(const CConfig* config, unsigned long 
       {"SST boundary solution rows (flow BCs)", 0, t.rowsDown},
       {"SST boundary ghost states", t.boundaryUp, 0},
       {"SST local CFL", t.cflUp, t.cflDown},
+      {"SST local time step (output)", 0, t.deltaTimeDown},
       {"SST flow data staged from the host", t.stagedUp, 0},
       {"SST residual norms", 0, t.scalarsDown},
       {"SST matrix D", matrix.upDiagonal, 0},

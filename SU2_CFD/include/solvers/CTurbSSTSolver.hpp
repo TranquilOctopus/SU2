@@ -91,6 +91,7 @@ private:
   bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
   bool hostResidualStale = false;      /*!< \brief The device residual (right hand side of the last system) is newer. */
   bool hostLocalCFLStale = false;      /*!< \brief The device local CFL numbers are newer (CFL adaption). */
+  bool hostDeltaTimeStale = false;     /*!< \brief The device local time step is newer. */
   CSolver* deviceFlowSolver = nullptr; /*!< \brief The flow solver of the finest grid (for the output sync). */
   turb_gpu::FlowInputs deviceFlow;     /*!< \brief Flow data of the iteration that is running (device views). */
   turb_gpu::EdgeInputs deviceEdge;     /*!< \brief Constants of the interior edge flux of the iteration. */

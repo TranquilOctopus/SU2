@@ -518,6 +518,13 @@ void CScalarTurbDevice<nVar>::DownloadLocalCFL(double* host) {
 }
 
 template <unsigned nVar>
+void CScalarTurbDevice<nVar>::DownloadDeltaTime(double* host) {
+  DownloadArray(host, impl->dt.Get(), impl->nPointDomain * sizeof(double));
+  impl->counters.deltaTimeDown += impl->nPointDomain * sizeof(double);
+  impl->bytesDown += impl->nPointDomain * sizeof(double);
+}
+
+template <unsigned nVar>
 const double* CScalarTurbDevice<nVar>::Stage(Slot slot, const double* host, size_t n) {
   impl->counters.stagedUp += n * sizeof(double);
   return impl->staging[static_cast<size_t>(slot)].Upload(host, n);
