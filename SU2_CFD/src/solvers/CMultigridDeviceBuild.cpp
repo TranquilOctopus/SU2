@@ -135,8 +135,8 @@ CTransitionDevice& SharedTransition(CGeometry* fine, CGeometry* coarse, CConfig*
     auto transition = MakeTransition(*fine, *coarse, *config);
     if (!transition->HaloComplete()) {
       SU2_MPI::Error("The multigrid on the device needs the device halo exchange of the fine and coarse grids, which "
-                       "is not complete for this partition. Set the environment variable SU2_GPU_MG_HOST=1 to keep the "
-                       "coarse levels on the CPU.", CURRENT_FUNCTION);
+                     "is not complete for this partition. Set the environment variable SU2_GPU_MG_HOST=1 to keep the "
+                     "coarse levels on the CPU.", CURRENT_FUNCTION);
     }
     return transition;
   };
