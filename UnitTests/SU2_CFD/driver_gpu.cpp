@@ -432,7 +432,7 @@ TEST_CASE("The multizone outer residuals of a GPU run are those of the CPU", "[C
       INFO(fields[i]);
       /*--- Base 10 logarithms: the residuals are not the zeros of an unchanged solution. ---*/
       CHECK(cpu[i] > -10.0);
-      CHECK(gpu[i] == Approx(cpu[i]).margin(1e-6).epsilon(0));
+      CHECK(gpu[i] == Approx(cpu[i]).margin(kTol).epsilon(0));
     }
   }
 }
