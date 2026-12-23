@@ -30,6 +30,8 @@
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include <cstring>
+#include <memory>
+#include <new>
 #include <type_traits>
 #include <vector>
 
@@ -160,6 +162,42 @@ TEST_CASE("Device snapshot of the geometry", "[CUDA]") {
     }
     CHECK(nVertexTotal > 0);
   }
+}
+
+TEST_CASE("Device data attached to a geometry is made once and goes with it", "[CUDA]") {
+  struct Tracked {
+    int& alive;
+    explicit Tracked(int& count) : alive(count) { ++alive; }
+    ~Tracked() { --alive; }
+  };
+  struct Other {
+    int value = 7;
+  };
+  int alive = 0, made = 0;
+  auto make = [&] {
+    ++made;
+    return std::make_unique<Tracked>(alive);
+  };
+
+  auto geometry = std::make_unique<CGeometry>();
+  auto& first = geometry->GetDeviceAttachment<Tracked>(make);
+  CHECK(&geometry->GetDeviceAttachment<Tracked>(make) == &first);
+  CHECK(made == 1);
+  CHECK(geometry->GetDeviceAttachment<Other>([] { return std::make_unique<Other>(); }).value == 7);
+  CHECK(alive == 1);
+  geometry.reset();
+  CHECK(alive == 0);
+
+  /*--- A geometry at the address of a destroyed one starts without the data of that one. ---*/
+  alignas(CGeometry) unsigned char storage[sizeof(CGeometry)];
+  for (int i = 0; i < 2; ++i) {
+    auto* reused = new (storage) CGeometry();
+    reused->GetDeviceAttachment<Tracked>(make);
+    CHECK(alive == 1);
+    reused->~CGeometry();
+    CHECK(alive == 0);
+  }
+  CHECK(made == 3);
 }
 
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE

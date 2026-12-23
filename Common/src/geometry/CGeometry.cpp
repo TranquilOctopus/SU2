@@ -44,6 +44,10 @@ const CGeometryDevice& CGeometry::GetDevice(const CConfig* config) const {
 #endif
 
 CGeometry::~CGeometry() {
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  /*--- What other modules attached to this geometry may use it, it goes first. ---*/
+  deviceAttachments.clear();
+#endif
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*--- The device copy page-locks host arrays of this geometry, it has to go before they are freed. ---*/
   deviceGeometry.reset();

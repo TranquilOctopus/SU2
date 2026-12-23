@@ -110,8 +110,8 @@ class CTransitionDevice {
  public:
   /*!
    * \param[in] data - Agglomeration data, see MakeTransition.
-   * \param[in] fine - Device copy of the fine grid (it has to outlive this object).
-   * \param[in] coarse - Device copy of the coarse grid (it has to outlive this object).
+   * \param[in] fine - Device copy of the fine grid (it has to live while this object is used, not to destroy it).
+   * \param[in] coarse - Device copy of the coarse grid (the same).
    */
   CTransitionDevice(const TransitionHostData& data, const CGeometryDevice& fine, const CGeometryDevice& coarse);
   ~CTransitionDevice();
@@ -175,9 +175,9 @@ class CTransitionDevice {
 std::unique_ptr<CTransitionDevice> MakeTransition(const CGeometry& fine, const CGeometry& coarse, const CConfig& config);
 
 /*!
- * \brief The transition to the coarse grid, shared by the integrations of the multigrid (made once, kept, owned by
- *        this module). All the threads of a parallel region call it, one of them makes the transition. Ends the run
- *        if the device halo exchange of the two grids is not complete.
+ * \brief The transition to the coarse grid, shared by the integrations of the multigrid (made once, owned by the
+ *        coarse geometry). All the threads of a parallel region call it, one of them makes the transition. Ends the
+ *        run if the device halo exchange of the two grids is not complete.
  */
 CTransitionDevice& SharedTransition(CGeometry* fine, CGeometry* coarse, CConfig* config);
 

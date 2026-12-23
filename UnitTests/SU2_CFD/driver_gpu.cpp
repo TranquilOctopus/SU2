@@ -567,4 +567,33 @@ TEST_CASE("The turbulence limiter of a GPU run reaches the host", "[CUDA][Driver
   }
 }
 
+TEST_CASE("A second multigrid driver in the process", "[CUDA][Driver]") {
+  const std::string multigrid =
+      "INNER_ITER= 1\n"
+      "MGLEVEL= 1\n"
+      "MGCYCLE= V_CYCLE\n"
+      "MG_PRE_SMOOTH= (1, 1)\n"
+      "MG_POST_SMOOTH= (0, 0)\n"
+      "MG_CORRECTION_SMOOTH= (1, 1)\n"
+      "MG_MIN_MESHSIZE= 1\n";
+  auto solution = [&](bool gpu, const MeshSize size) {
+    CSingleRun run(Options(Model::EULER, gpu, multigrid), size);
+    REQUIRE(run.driver().Config()->GetnMGLevels() == 1);
+    run.Iterate(4);
+    /*--- Only the tables of the geometry and of the linear solver are tested here, not the accessors. ---*/
+    run.driver().Solver(FLOW_SOL)->SyncHostSolution();
+    Snapshot s;
+    s.emplace_back("flow Solution", Read(run.driver().Solution(FLOW_SOL)));
+    return s;
+  };
+  const MeshSize first = {17, 13}, second = {21, 11};
+  const auto cpuFirst = solution(false, first);
+  const auto cpuSecond = solution(false, second);
+  /*--- The geometry of one run often gets the address of that of the run before. ---*/
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    CheckClose(cpuFirst, solution(true, first));
+    CheckClose(cpuSecond, solution(true, second));
+  }
+}
+
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE

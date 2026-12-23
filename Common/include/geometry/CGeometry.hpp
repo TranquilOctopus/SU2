@@ -50,6 +50,7 @@ extern "C" {
 #include <cstdlib>
 #include <climits>
 #include <memory>
+#include <typeindex>
 #include <unordered_map>
 #include <cstdint>
 
@@ -254,6 +255,11 @@ class CGeometry {
   mutable std::unique_ptr<CGeometryDevice> deviceGeometry;
 #endif
 
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  /*! @brief Device data that other modules derive from this geometry, one object per type (GetDeviceAttachment). */
+  mutable std::unordered_map<std::type_index, std::shared_ptr<void>> deviceAttachments;
+#endif
+
  public:
   /*--- Main geometric elements of the grid. ---*/
 
@@ -391,6 +397,22 @@ class CGeometry {
    * @param[in] config - Configuration, used when the copy is built.
    */
   const CGeometryDevice& GetDevice(const CConfig* config) const;
+#endif
+
+#ifdef SU2_ENABLE_CUDA_KERNELS
+  /*!
+   * \brief The object of type T attached to this geometry, which "make" creates the first time it is requested. It is
+   *        destroyed with the geometry.
+   * \note Creating it is not thread safe: the callers do it in a single-thread region. Looking it up is.
+   * \param[in] make - Function that returns a std::unique_ptr<T> (not null).
+   */
+  template <class T, class Factory>
+  T& GetDeviceAttachment(const Factory& make) const {
+    const std::type_index type(typeid(T));
+    auto it = deviceAttachments.find(type);
+    if (it == deviceAttachments.end()) it = deviceAttachments.emplace(type, std::shared_ptr<T>(make())).first;
+    return *static_cast<T*>(it->second.get());
+  }
 #endif
 
   /*!

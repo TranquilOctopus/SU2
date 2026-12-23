@@ -42,7 +42,6 @@
 #include <limits>
 #include <memory>
 #include <type_traits>
-#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -2194,15 +2193,13 @@ namespace {
 
 /*!
  * \brief Device-side state for the halo exchange of one geometry (grid level): the index lists uploaded once and
- *        the pack/unpack buffers (and, with CUDA-aware MPI, the MPI requests) for scalar type T.
- *        Rebuilt if the geometry changes (compared by the host index arrays), buffers grow on demand.
+ *        the pack/unpack buffers (and, with CUDA-aware MPI, the MPI requests) for scalar type T. The geometry owns it
+ *        (its point-to-point lists are built once, before the first exchange), buffers grow on demand.
  */
 template <class T>
 struct DeviceHaloState {
   using Request = typename SelectMPIWrapper<T>::W::Request;
 
-  const unsigned long* hostSendIdx{nullptr};
-  const unsigned long* hostRecvIdx{nullptr};
   size_t nSend{0}, nRecv{0};
   unsigned long* sendIdx{nullptr};  /*!< \brief Device copy of Local_Point_P2PSend. */
   unsigned long* recvIdx{nullptr};  /*!< \brief Device copy of Local_Point_P2PRecv. */
@@ -2234,23 +2231,20 @@ struct DeviceHaloState {
 
   /*--- Make sure the state is valid for this geometry and nVar. ---*/
   void Prepare(const CGeometry* geometry, size_t nVar) {
-    const size_t newSend = geometry->nPoint_P2PSend[geometry->nP2PSend];
-    const size_t newRecv = geometry->nPoint_P2PRecv[geometry->nP2PRecv];
-
-    /*--- Upload the index lists once, and again if the geometry (or the address it lives at) changed. ---*/
-    if (!sendIdx || hostSendIdx != geometry->Local_Point_P2PSend || hostRecvIdx != geometry->Local_Point_P2PRecv ||
-        nSend != newSend || nRecv != newRecv) {
-      ReleaseIndices();
-      nSend = newSend;
-      nRecv = newRecv;
-      hostSendIdx = geometry->Local_Point_P2PSend;
-      hostRecvIdx = geometry->Local_Point_P2PRecv;
+    /*--- Upload the index lists once. ---*/
+    if (!sendIdx) {
+      nSend = geometry->nPoint_P2PSend[geometry->nP2PSend];
+      nRecv = geometry->nPoint_P2PRecv[geometry->nP2PRecv];
       sendIdx =
           static_cast<unsigned long*>(CSysMatrixCommsGPU::Malloc(std::max<size_t>(nSend, 1) * sizeof(unsigned long)));
       recvIdx =
           static_cast<unsigned long*>(CSysMatrixCommsGPU::Malloc(std::max<size_t>(nRecv, 1) * sizeof(unsigned long)));
-      if (nSend) CSysMatrixCommsGPU::CopyToDevice(sendIdx, hostSendIdx, nSend * sizeof(unsigned long));
-      if (nRecv) CSysMatrixCommsGPU::CopyToDevice(recvIdx, hostRecvIdx, nRecv * sizeof(unsigned long));
+      if (nSend) {
+        CSysMatrixCommsGPU::CopyToDevice(sendIdx, geometry->Local_Point_P2PSend, nSend * sizeof(unsigned long));
+      }
+      if (nRecv) {
+        CSysMatrixCommsGPU::CopyToDevice(recvIdx, geometry->Local_Point_P2PRecv, nRecv * sizeof(unsigned long));
+      }
     }
 
     /*--- Buffers are used for both directions, so size them for the largest. ---*/
@@ -2270,10 +2264,7 @@ struct DeviceHaloState {
 /*--- One state per geometry. Only the thread executing the (master-only) device region touches this. ---*/
 template <class T>
 DeviceHaloState<T>& GetDeviceHaloState(const CGeometry* geometry) {
-  static std::unordered_map<const CGeometry*, std::unique_ptr<DeviceHaloState<T>>> states;
-  auto& ptr = states[geometry];
-  if (!ptr) ptr = std::make_unique<DeviceHaloState<T>>();
-  return *ptr;
+  return geometry->GetDeviceAttachment<DeviceHaloState<T>>([] { return std::make_unique<DeviceHaloState<T>>(); });
 }
 
 }  // namespace
