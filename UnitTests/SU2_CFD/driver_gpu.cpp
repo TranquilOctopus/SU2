@@ -544,4 +544,27 @@ TEST_CASE("Surface averages on an internal marker in a GPU run", "[CUDA][Driver]
   }
 }
 
+TEST_CASE("The turbulence limiter of a GPU run reaches the host", "[CUDA][Driver]") {
+  for (const auto model : {Model::SA, Model::SST}) {
+    INFO("model " << static_cast<int>(model));
+    auto limiter = [&](bool gpu) {
+      CSingleRun run(Options(model, gpu, "INNER_ITER= 1\n"));
+      run.Iterate(3);
+      auto* solver = run.driver().Solver(TURB_SOL);
+      /*--- What the volume output does before it reads the host arrays. ---*/
+      solver->SyncHostFlowState(run.driver().Config());
+      const auto& lim = solver->GetNodes()->GetLimiter();
+      Table t;
+      t.cols = lim.cols();
+      for (size_t i = 0; i < lim.rows(); ++i)
+        for (size_t j = 0; j < lim.cols(); ++j) t.data.push_back(SU2_TYPE::GetValue(lim(i, j)));
+      return t;
+    };
+    const auto cpu = limiter(false), gpu = limiter(true);
+    CHECK(std::count(cpu.data.begin(), cpu.data.end(), 0.0) < static_cast<long>(cpu.data.size()));
+    CHECK(std::count(gpu.data.begin(), gpu.data.end(), 0.0) < static_cast<long>(gpu.data.size()));
+    CHECK(Difference(cpu, gpu) <= kTol);
+  }
+}
+
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE

@@ -638,6 +638,7 @@ void CTurbSSTSolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_c
   if (limiter && muscl) {
     lim_gpu::ComputeFieldLimiter(*geometry, geomDevice, *config, config->GetKind_SlopeLimit(), config->GetMUSCL_Kappa(),
                                  device.Solution(), 2, device.GradRecon(), 2 * nDim_, device.Limiter(), 2, 2);
+    hostLimiterStale = true;
   }
 
   /*--- The flow data, all on the device, and the CFLs. ---*/
@@ -966,6 +967,15 @@ void CTurbSSTSolver::SyncHostFlowState(const CConfig* config) {
     if (hostDeltaTimeStale) {
       deviceSST->DownloadDeltaTime(nodes->GetDelta_TimeData());
       hostDeltaTimeStale = false;
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+
+  /*--- The limiter of the volume output. ---*/
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    if (hostLimiterStale) {
+      turb_gpu::DownloadArray(nodes->GetLimiter().data(), deviceSST->Limiter(), nPoint * nVar * sizeof(double));
+      hostLimiterStale = false;
     }
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS

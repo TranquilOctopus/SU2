@@ -83,6 +83,7 @@ private:
   bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
   bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
   bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
+  bool hostLimiterStale = false;       /*!< \brief The device limiter of the solution is newer than the host one. */
   bool hostGradientStale = false;      /*!< \brief The device gradient of the solution is newer than the host one. */
   /*! \brief The host wrote the solution (Python interface), the device has not read it yet. Mutable: the getter of
    *        the turbulent kinetic energy copies it. */
