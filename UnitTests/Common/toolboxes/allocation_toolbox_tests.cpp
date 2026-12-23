@@ -89,3 +89,10 @@ TEST_CASE("Aligned allocation", "[Toolboxes]") {
     MemoryAllocation::aligned_free(v);
   }
 }
+
+/*--- Without a visible GPU (a post-processing tool of a CUDA build) every call of the CUDA runtime fails, so freeing
+ *    nothing must not make one. Run with CUDA_VISIBLE_DEVICES= to see it. ---*/
+TEST_CASE("Freeing a null device or pinned pointer", "[Toolboxes]") {
+  GPUMemoryAllocation::gpu_free(static_cast<double*>(nullptr));
+  GPUMemoryAllocation::pinned_free(static_cast<double*>(nullptr));
+}

@@ -3723,9 +3723,11 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
 
 #ifdef SU2_ENABLE_CUDA_KERNELS
   /*--- Every rank gets here together, so bind it to a GPU now, before any device allocation. No-op
-   * after the first call. Without ENABLE_CUDA, tools that never touch the device must not require one;
-   * CSysVector still binds (without collectives) when it first allocates device storage. ---*/
-  if (Enable_Cuda) SelectCudaDeviceForRank(true);
+   * after the first call. Only for the programs with linear systems (SU2_CFD, SU2_DEF, and SU2_DOT through its
+   * driver config, which is read as SU2_DEF): SU2_SOL and SU2_GEO also run on machines without a GPU. Without
+   * ENABLE_CUDA, CSysVector still binds (without collectives) when it first allocates device storage. ---*/
+  const bool linearSystems = (val_software == SU2_COMPONENT::SU2_CFD) || (val_software == SU2_COMPONENT::SU2_DEF);
+  if (Enable_Cuda && linearSystems) SelectCudaDeviceForRank(true);
   StartupProfile::Mark("CUDA device selected (config)");
 #endif
 

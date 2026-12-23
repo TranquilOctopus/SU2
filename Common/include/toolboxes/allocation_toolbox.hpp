@@ -228,6 +228,8 @@ inline T* gpu_alloc(size_t size) noexcept {
 template <class T>
 inline void gpu_free(T* ptr) noexcept {
 #ifdef HAVE_CUDA
+  /*--- Also destructors of programs that run without a GPU free null pointers, which must not call CUDA. ---*/
+  if (ptr == nullptr) return;
   StartupProfile::Call prof(StartupProfile::FREE, 0);
   gpuErrChk(cudaFree((void*)ptr));
 #endif
@@ -282,6 +284,7 @@ inline T* pinned_alloc(size_t size) noexcept {
 template <class T>
 inline void pinned_free(T* ptr) noexcept {
 #ifdef HAVE_CUDA
+  if (ptr == nullptr) return;
   gpuErrChk(cudaFreeHost((void*)ptr));
 #endif
 }
