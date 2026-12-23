@@ -30,8 +30,6 @@
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 #include "../../../Common/include/toolboxes/printing_toolbox.hpp"
 #include <algorithm>
-#include <map>
-#include <memory>
 
 
 namespace {

@@ -1282,12 +1282,11 @@ inline bool DispatchPackedNVar(unsigned long nVar, F&& f) {
 }
 
 /*!
- * \brief Make sure the device-side pointer slots (and their pinned host staging copy) exist.
+ * \brief Make sure the device-side pointer slots exist.
  */
 template <class T>
-inline void AllocatePointerSlots(T**& d_slots, T**& h_slots, int n) {
+inline void AllocatePointerSlots(T**& d_slots, int n) {
   if (d_slots == nullptr) gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d_slots), n * sizeof(T*)));
-  if (h_slots == nullptr) gpuErrChk(cudaMallocHost(reinterpret_cast<void**>(&h_slots), n * sizeof(T*)));
 }
 
 /*! \brief Threads per block of the sync-free kernels. */
@@ -1645,7 +1644,7 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
   const auto sharedBackward = (threads + nVar) * sizeof(ScalarType);
 
   if (aux_stream == nullptr) gpuErrChk(cudaStreamCreate(&aux_stream));
-  AllocatePointerSlots(d_precond_ptrs, h_precond_ptrs, 3);
+  AllocatePointerSlots(d_precond_ptrs, 3);
 
   /*--- With the reordered ILU the solves work on two vectors of their own (in the new order), behind a fixed slot. ---*/
   ScalarType** solveSlots = d_precond_ptrs;
@@ -1911,7 +1910,7 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSForwardGPU(const CSysVector<ScalarType
   const auto sharedForward = (threads + nVar) * sizeof(ScalarType);
 
   if (aux_stream == nullptr) gpuErrChk(cudaStreamCreate(&aux_stream));
-  AllocatePointerSlots(d_precond_ptrs, h_precond_ptrs, 3);
+  AllocatePointerSlots(d_precond_ptrs, 3);
 
   /*--- First part of the symmetric iteration: (D+L).x* = b. Captured once, the vectors are read
    * through the device-side slot d_precond_ptrs[0:2] = {vec, prod}, see ComputeILUPreconditionerGPU. ---*/
@@ -1982,7 +1981,7 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSBackwardGPU(CSysVector<ScalarType>& pr
   const auto sharedBackward = (threads + nVar) * sizeof(ScalarType);
 
   if (aux_stream == nullptr) gpuErrChk(cudaStreamCreate(&aux_stream));
-  AllocatePointerSlots(d_precond_ptrs, h_precond_ptrs, 3);
+  AllocatePointerSlots(d_precond_ptrs, 3);
 
   /*--- Second part of the symmetric iteration: (D+U).x_(1) = D.x*. Captured once, prod is read
    * through the device-side slot d_precond_ptrs[2], see ComputeILUPreconditionerGPU. ---*/

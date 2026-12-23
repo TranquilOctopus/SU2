@@ -449,7 +449,6 @@ const double* CTurbSADevice::LESMode() const { return sa->lesMode.Get(); }
 const double* CTurbSADevice::VortexTilting() const { return sa->vortexTilting.Get(); }
 
 const Setup& CTurbSADevice::GetSetup() const { return sa->setup; }
-const double* CTurbSADevice::SourceDistance() const { return sa->sourceDist.Get(); }
 size_t CTurbSADevice::BytesUploaded() const {
   return Base::BytesUploaded() + sa->sourceDist.Uploaded() + sa->roughness.Uploaded() + sa->maxLength.Uploaded() +
          sa->lengthScale.Uploaded();

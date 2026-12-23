@@ -174,7 +174,6 @@ class CScalarTurbDevice {
   CScalarTurbDevice(const CScalarTurbDevice&) = delete;
   CScalarTurbDevice& operator=(const CScalarTurbDevice&) = delete;
 
-  const BaseParams& GetBaseParams() const;
   size_t NumColors() const;
   bool ColoringRebuilt() const;
 

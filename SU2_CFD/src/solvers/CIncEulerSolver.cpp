@@ -1038,7 +1038,7 @@ void CIncEulerSolver::SetReferenceValues(const CConfig& config) {
 }
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-flow_gpu::Setup CIncEulerSolver::BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const {
+flow_gpu::Setup CIncEulerSolver::BuildDeviceFlowSetup(const CConfig* config) const {
   flow_gpu::Setup s;
   s.nDim = nDim;
   s.incompressible = true;

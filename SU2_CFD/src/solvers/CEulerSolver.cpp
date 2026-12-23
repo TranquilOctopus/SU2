@@ -9966,7 +9966,7 @@ void CEulerSolver::ComputeTurboBladePerformance(CGeometry* geometry, CConfig* co
 }
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-flow_gpu::Setup CEulerSolver::BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const {
+flow_gpu::Setup CEulerSolver::BuildDeviceFlowSetup(const CConfig* config) const {
   flow_gpu::Setup s;
   s.nDim = nDim;
   s.viscous = config->GetViscous();

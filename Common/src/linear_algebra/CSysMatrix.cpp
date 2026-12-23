@@ -317,7 +317,6 @@ CSysMatrix<ScalarType>::~CSysMatrix() {
     if (precond_bwd_graph_exec != nullptr) cudaGraphExecDestroy(precond_bwd_graph_exec);
     if (d_precond_ptrs != nullptr) cudaFree(d_precond_ptrs);
     if (d_ilu_pslots != nullptr) cudaFree(d_ilu_pslots);
-    if (h_precond_ptrs != nullptr) cudaFreeHost(h_precond_ptrs);
     if (aux_stream != nullptr) cudaStreamDestroy(aux_stream);
     if (htd_event != nullptr) cudaEventDestroy(htd_event);
 #endif

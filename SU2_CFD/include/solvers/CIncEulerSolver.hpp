@@ -64,7 +64,7 @@ protected:
    * \brief CUDA_OFFLOAD= (FLUXES): the fluid model, the sources and the constants of the problem, as data for the
    *        device kernels.
    */
-  flow_gpu::Setup BuildDeviceFlowSetup(const CConfig* config, CSolver* const* solvers) const override;
+  flow_gpu::Setup BuildDeviceFlowSetup(const CConfig* config) const override;
 #endif
 
   /*!

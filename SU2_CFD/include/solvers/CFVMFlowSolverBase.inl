@@ -2222,7 +2222,7 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
     }
   }
 
-  const auto setup = BuildDeviceFlowSetup(config, solvers);
+  const auto setup = BuildDeviceFlowSetup(config);
   deviceTurbulent = setup.turbulent;
   deviceKineticEnergy = setup.kineticEnergy;
 

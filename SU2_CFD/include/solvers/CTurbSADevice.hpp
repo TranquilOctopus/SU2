@@ -111,7 +111,6 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
 
   const Setup& GetSetup() const;
 
-  const double* SourceDistance() const; /*!< \brief Wall distance plus 0.03 times the roughness. */
 
   /*!
    * \brief Declares a boundary marker whose flux is evaluated against a ghost state (see GhostKind), once.

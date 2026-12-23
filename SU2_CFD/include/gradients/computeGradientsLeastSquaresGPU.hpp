@@ -95,8 +95,6 @@ inline void ComputeGradientsLeastSquares(CFlowDeviceData& data, const CGeometryD
   auto& grad = data.gradient[which];
   firstCall = false;
 
-  const bool firstOfAll = !prim.IsAttached() && !data.gradient[0].IsAttached() && !data.gradient[1].IsAttached();
-
   if (!prim.IsAttached() || prim.HostData() != hostPrimitives) {
     data.Attach(prim, const_cast<su2double*>(hostPrimitives), nPoint * nPrimVar, "primitives");
     firstCall = true;
@@ -104,13 +102,6 @@ inline void ComputeGradientsLeastSquares(CFlowDeviceData& data, const CGeometryD
   if (!grad.IsAttached() || grad.HostData() != hostGradient) {
     data.Attach(grad, hostGradient, nPoint * nVarStore * nDim, which ? "reconstruction gradient" : "gradient");
     firstCall = true;
-  }
-
-  /*--- Warm-up on the still uninitialized buffers, see gg_gpu::ComputeGradientsGreenGauss. ---*/
-  if (firstOfAll) {
-    ComputeLeastSquaresDomain(geometry, nDim, weighted, prim.DeviceData(), nPrimVar, grad.DeviceData(), nVarStore, 0,
-                              nVarGrad);
-    gg_gpu::CorrectGradientsSymmetry(geometry, nDim, grad.DeviceWrite(), nVarStore, 0, nVarGrad, idxVel);
   }
 
   prim.ToDevice();

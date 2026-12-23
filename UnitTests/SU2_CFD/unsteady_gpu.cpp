@@ -196,8 +196,8 @@ void RunDualTime(const FlowCase& c, unsigned seed) {
 
   /*--- Device. ---*/
   const auto setup = c.incompressible
-                         ? (static_cast<CIncEulerSolver*>(solver)->*IncSetupAccess::Member())(&config, testCase.solver)
-                         : static_cast<CNSSolver*>(solver)->BuildDeviceFlowSetup(&config, testCase.solver);
+                         ? (static_cast<CIncEulerSolver*>(solver)->*IncSetupAccess::Member())(&config)
+                         : static_cast<CNSSolver*>(solver)->BuildDeviceFlowSetup(&config);
   std::vector<uint8_t> physBoundary(nPoint, 0);
   flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
   CHECK(!state.TimeLevelsCurrent());
@@ -280,7 +280,7 @@ void RunTimeStep(unsigned nDim, bool timeStepping, unsigned seed) {
                                        nodes->GetPrimitive().data() + nPoint * nodes->GetPrimitive().cols());
   const std::vector<double> cfl(nodes->GetLocalCFLData(), nodes->GetLocalCFLData() + nPoint);
 
-  const auto setup = solver->BuildDeviceFlowSetup(&config, testCase.solver);
+  const auto setup = solver->BuildDeviceFlowSetup(&config);
   std::vector<uint8_t> physBoundary(nPoint, 0);
   flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
   Dev<double> dSol(solution), dPrim(primitives);

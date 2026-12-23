@@ -375,10 +375,6 @@ template <unsigned nVar>
 CScalarTurbDevice<nVar>::~CScalarTurbDevice() = default;
 
 template <unsigned nVar>
-const BaseParams& CScalarTurbDevice<nVar>::GetBaseParams() const {
-  return impl->params;
-}
-template <unsigned nVar>
 size_t CScalarTurbDevice<nVar>::NumColors() const {
   return impl->colorBegin.size() - 1;
 }

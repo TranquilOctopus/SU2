@@ -1,4 +1,4 @@
-﻿/*!
+/*!
  * \file CNumericsSIMD_factory.inc
  * \brief The factory of the SIMD numerics, included once inside the namespace of each implementation of the classes
  * (see CNumericsSIMD.cpp), the class names below resolve to the ones of that namespace.

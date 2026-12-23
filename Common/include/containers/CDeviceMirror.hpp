@@ -277,7 +277,6 @@ class CDeviceMirror {
   Valid State() const { return state; }
   size_t Size() const { return n; }
   bool IsAttached() const { return dev != nullptr; }
-  bool IsPinned() const { return pinned; }
   const std::string& Name() const { return name; }
 
   /*! \brief Number of host to device and device to host copies performed since the last Attach. */

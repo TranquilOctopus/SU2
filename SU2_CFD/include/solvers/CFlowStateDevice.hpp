@@ -515,7 +515,6 @@ class CFlowStateDevice {
 
   /*! \brief Number of points whose rows are exchanged by DownloadStateRows, DownloadResidualRows. */
   size_t NumStateRows() const;
-  size_t NumResidualRows() const;
 
  private:
   std::unique_ptr<Impl> impl;

@@ -724,7 +724,6 @@ const TransferCounters& CFlowStateDevice::Transfers() const { return impl->count
 size_t CFlowStateDevice::GetNVar() const { return impl->nVar; }
 size_t CFlowStateDevice::GetNPrim() const { return impl->nPrim; }
 size_t CFlowStateDevice::NumStateRows() const { return impl->stateRows.rows.size(); }
-size_t CFlowStateDevice::NumResidualRows() const { return impl->residualRows.rows.size(); }
 
 void CFlowStateDevice::SetTurbulenceInputs(const double* muT, const double* kineticEnergy) {
   auto& s = *impl;

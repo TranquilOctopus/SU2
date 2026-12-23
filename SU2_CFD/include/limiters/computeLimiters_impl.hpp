@@ -29,29 +29,7 @@
 
 #pragma once
 
-#include "../gradients/computeGradientsGreenGauss.hpp"
 #include "limiterPoint.hpp"
-
-namespace detail {
-
-/*!
- * \brief Raw view of the geometry for lim::limiterPoint (neighbors and coordinates), built from the host containers.
- */
-inline auto makeLimiterGeomView(const CGeometry& geometry) {
-  gg::GeomView<su2double, CCompressedSparsePatternUL::IndexType, CCompressedSparsePatternL::IndexType> view;
-  const auto* nodes = geometry.nodes;
-  const auto& points = nodes->GetPoints();
-  /*--- Dry runs (-d) have no connectivity: do not read it, there are no points to loop over (as upstream). ---*/
-  if (points.empty()) return view;
-  view.nbrOuter = points.outerPtr();
-  view.nbrIdx = points.innerIdx();
-  const auto& coord = nodes->GetCoord();
-  view.coord = coord.data();
-  view.coordLd = coord.cols();
-  return view;
-}
-
-}  // namespace detail
 
 /*!
  * \brief Generic limiter computation for methods based on one limiter

@@ -55,9 +55,7 @@
  *            downloaded, they only live on the host (see ComputeGradientsGreenGauss).
  *          - limiter: written by the limiter kernels (all the rows: the domain rows are computed and the halo rows
  *            received by the device halo exchange, like the gradients), downloaded once after the exchange. It is
- *            read only by the host. solutionMin, solutionMax, rMatrix: reserved, never attached (the limiter on the
- *            GPU does not store the min/max over the neighbors: on the CPU they are only read by the periodic
- *            communications, and periodic markers are not supported by the offload).
+ *            read only by the host.
  */
 struct CFlowDeviceData {
   CDeviceMirror<su2double> primitives;  /*!< @brief All points, nPrimVar columns. Written by the CPU. */
@@ -73,11 +71,6 @@ struct CFlowDeviceData {
   CDeviceMirror<su2double> solution;
   CDeviceMirror<su2double> solutionOld;
   CDeviceMirror<su2double> velocity2;
-
-  /*--- Reserved (min/max over the neighbors for the limiters, least-squares matrix), not used yet. ---*/
-  CDeviceMirror<su2double> solutionMin;
-  CDeviceMirror<su2double> solutionMax;
-  CDeviceMirror<su2double> rMatrix;
 
   std::vector<char> useMarker; /*!< @brief Scratch: markers that contribute to the Green-Gauss gradient. */
 
@@ -151,8 +144,7 @@ struct CFlowDeviceData {
 
   size_t SumOf(size_t (CDeviceMirror<su2double>::*what)() const) const {
     return (primitives.*what)() + (gradient[0].*what)() + (gradient[1].*what)() + (limiter.*what)() +
-           (solutionMin.*what)() + (solutionMax.*what)() + (rMatrix.*what)() + (solution.*what)() +
-           (solutionOld.*what)() + (velocity2.*what)();
+           (solution.*what)() + (solutionOld.*what)() + (velocity2.*what)();
   }
 };
 

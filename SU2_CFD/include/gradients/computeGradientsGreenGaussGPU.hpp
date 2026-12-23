@@ -42,7 +42,6 @@
 
 namespace gg_gpu {
 
-
 /*!
  * @brief Compute the volume and boundary marker contributions of the Green-Gauss gradient at all domain points
  *        on the device (the same as detail::computeGradientsGreenGaussDomain does on the CPU).
@@ -123,8 +122,6 @@ inline void ComputeGradientsGreenGauss(CFlowDeviceData& data, const CGeometryDev
   auto& grad = data.gradient[which];
   firstCall = false;
 
-  const bool firstOfAll = !prim.IsAttached() && !data.gradient[0].IsAttached() && !data.gradient[1].IsAttached();
-
   if (!prim.IsAttached() || prim.HostData() != hostPrimitives) {
     data.Attach(prim, const_cast<su2double*>(hostPrimitives), nPoint * nPrimVar, "GG primitives");
     firstCall = true;
@@ -138,15 +135,6 @@ inline void ComputeGradientsGreenGauss(CFlowDeviceData& data, const CGeometryDev
 
   data.useMarker.resize(markerSkipped.size());
   for (size_t i = 0; i < markerSkipped.size(); ++i) data.useMarker[i] = !markerSkipped[i];
-
-  /*--- Warm-up: the first launch of the kernels is slow (module loading, first touch of the device buffers), so
-   * it is done once here, on the still uninitialized device buffers (the results are garbage and are overwritten
-   * by the real call below, the mirror states are not changed), instead of in the first timed call. ---*/
-  if (firstOfAll) {
-    ComputeGreenGaussDomain(geometry, nDim, prim.DeviceData(), nPrimVar, grad.DeviceData(), nVarStore, 0, nVarGrad,
-                            data.useMarker);
-    CorrectGradientsSymmetry(geometry, nDim, grad.DeviceWrite(), nVarStore, 0, nVarGrad, idxVel);
-  }
 
   /*--- A no-op if the device copy is current (the usual case: the gradient of the same iteration was computed
    * before, or the solver uploaded it), see the description. ---*/

@@ -406,7 +406,7 @@ void RunRoe(unsigned nDim, const std::string& kind, unsigned seed) {
     hostSensor[i] = nodes->GetSensor(i);
   }
 
-  const auto setup = solver->BuildDeviceFlowSetup(&config, solvers);
+  const auto setup = solver->BuildDeviceFlowSetup(&config);
   std::vector<uint8_t> physBoundary(nPoint, 0);
   flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
   CHECK(state.RoeDissipation() == nullptr);

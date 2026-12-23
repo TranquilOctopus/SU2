@@ -146,7 +146,7 @@ void RunStateComparison(unsigned nDim, const char* viscosity, unsigned seed) {
   const std::vector<double> cfl(nodes->GetLocalCFLData(), nodes->GetLocalCFLData() + nPoint);
 
   /*--- Device. ---*/
-  const auto setup = solver->BuildDeviceFlowSetup(&config, testCase.solver);
+  const auto setup = solver->BuildDeviceFlowSetup(&config);
   REQUIRE(setup.viscous);
   std::vector<uint8_t> physBoundary(nPoint);
   for (size_t i = 0; i < nPoint; ++i) physBoundary[i] = geometry.nodes->GetPhysicalBoundary(i);
@@ -357,7 +357,7 @@ void RunDissipationData(unsigned nDim, const char* scheme, bool lambda, bool sen
   /*--- Host: primitives, spectral radius, sensor and Laplacian of the preprocessing of the scheme. ---*/
   solver->Preprocessing(&geometry, testCase.solver, &config, MESH_0, NO_RK_ITER, RUNTIME_FLOW_SYS, false);
 
-  const auto setup = solver->BuildDeviceFlowSetup(&config, testCase.solver);
+  const auto setup = solver->BuildDeviceFlowSetup(&config);
   std::vector<uint8_t> physBoundary(nPoint);
   for (size_t i = 0; i < nPoint; ++i) physBoundary[i] = geometry.nodes->GetPhysicalBoundary(i);
   flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
@@ -419,7 +419,7 @@ void RunCFLAdaption(unsigned seed) {
   auto* solver = static_cast<CNSSolver*>(testCase.solver[FLOW_SOL]);
 
   const size_t nPoint = geometry.GetnPoint(), nPointDomain = geometry.GetnPointDomain();
-  const auto setup = solver->BuildDeviceFlowSetup(&config, testCase.solver);
+  const auto setup = solver->BuildDeviceFlowSetup(&config);
   std::vector<uint8_t> physBoundary(nPoint, 0);
   flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
 
