@@ -1389,10 +1389,11 @@ void LaunchIluSyncFree(cudaStream_t stream, const uint4* rec_l, const uint4* rec
   IluSyncFreeFillKernel<ScalarType><<<fillBlocks, 256, 0, stream>>>(nullptr, 0, tmp, n, tickets);
   const auto fwd = IluForwardSyncFreeKernel<ScalarType, N>;
   const auto bwd = IluBackwardSyncFreeKernel<ScalarType, N>;
-  fwd<<<SyncFreeBlocks<N>(fwd, nChunks, nLevels, requestedWarps), kSyncFreeThreads, 0, stream>>>(rec_l, chunks, nChunks, M, slots, tmp, tickets);
+  const unsigned fwdBlocks = SyncFreeBlocks<N>(fwd, nChunks, nLevels, requestedWarps);
+  fwd<<<fwdBlocks, kSyncFreeThreads, 0, stream>>>(rec_l, chunks, nChunks, M, slots, tmp, tickets);
   IluSyncFreeFillKernel<ScalarType><<<fillBlocks, 256, 0, stream>>>(slots, 1, nullptr, n, nullptr);
-  bwd<<<SyncFreeBlocks<N>(bwd, nChunks, nLevels, requestedWarps), kSyncFreeThreads, 0, stream>>>(rec_u, chunks, nChunks, nRows, M, slots, tmp,
-                                                                     tickets);
+  const unsigned bwdBlocks = SyncFreeBlocks<N>(bwd, nChunks, nLevels, requestedWarps);
+  bwd<<<bwdBlocks, kSyncFreeThreads, 0, stream>>>(rec_u, chunks, nChunks, nRows, M, slots, tmp, tickets);
 }
 
 /*!
@@ -1672,7 +1673,8 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
     const bool jacobi = config->GetIluOptions().GPUTrisolve == ILU_GPU_TRISOLVE::JACOBI;
     const unsigned jacobiSweeps = config->GetIluOptions().GPUTrisolveSweeps;
     if (jacobi && (legacy || nVar > 5)) {
-      SU2_MPI::Error("LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI needs the packed ILU kernels (at most 5 variables per point).", CURRENT_FUNCTION);
+      SU2_MPI::Error("LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI needs the packed ILU kernels (at most 5 variables per point).",
+                     CURRENT_FUNCTION);
     }
     if (!legacy && !jacobi && d_precond_rec_l == nullptr) {
       const size_t n = precond_level_ptr.back();
@@ -2467,7 +2469,8 @@ IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPa
   gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
   DispatchPackedNVar(nVar, [&](auto nv) {
     constexpr int N = decltype(nv)::value;
-    LaunchIluSyncFree<T, N>(stream, dRecL, dRecU, dChunks, res.nChunks, res.nLevels, M, dSlots, nRows, dTmp, dTickets, warps);
+    LaunchIluSyncFree<T, N>(stream, dRecL, dRecU, dChunks, res.nChunks, res.nLevels, M, dSlots, nRows, dTmp, dTickets,
+                            warps);
   });
   gpuErrChk(cudaStreamEndCapture(stream, &graph));
   gpuErrChk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
