@@ -525,12 +525,6 @@ void CScalarTurbDevice<nVar>::DownloadDeltaTime(double* host) {
 }
 
 template <unsigned nVar>
-const double* CScalarTurbDevice<nVar>::Stage(Slot slot, const double* host, size_t n) {
-  impl->counters.stagedUp += n * sizeof(double);
-  return impl->staging[static_cast<size_t>(slot)].Upload(host, n);
-}
-
-template <unsigned nVar>
 const TransferCounters& CScalarTurbDevice<nVar>::Transfers() const {
   return impl->counters;
 }

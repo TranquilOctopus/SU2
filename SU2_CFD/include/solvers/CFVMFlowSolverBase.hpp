@@ -71,11 +71,6 @@ class CFVMFlowSolverBase : public CSolver {
    * EdgeFluxResidualDevice. */
   std::unique_ptr<ef_device::CEdgeFluxDevice> edgeFluxDevice;
 
-  /*!< \brief SU2_GPU_CHECK_FLUXES: counters of the non-physical reconstructions before the CPU edge loop, and the
-   * number of checks made. */
-  std::vector<int8_t> edgeFluxCounters0;
-  unsigned long edgeFluxChecks = 0;
-
   /*!< \brief CUDA_OFFLOAD= (FLUXES): whether the device matrix holds the edges of the last residual evaluation (set
    * by the device edge loop, consumed by the join with the host matrix before the linear solve). */
   bool edgeAssembledOnDevice = false;
@@ -371,20 +366,18 @@ class CFVMFlowSolverBase : public CSolver {
    *        that is not on the device (e.g. the primitives when no gradient is offloaded, the spectral radius and the
    *        JST sensor and Laplacian) is uploaded. The host copies of the residual and the matrix are not touched, and
    *        the device copies are the ones that are up to date afterwards.
-   * \note Called by EdgeFluxResidualOnDevice (CUDA_OFFLOAD= FLUXES) and by the SU2_GPU_CHECK_FLUXES check. One thread
-   *       only (call it inside a safe global access).
+   * \note Called by EdgeFluxResidualOnDevice (CUDA_OFFLOAD= FLUXES). One thread only (call it inside a safe global
+   *       access).
    * \param[in] geometry - Finest grid.
    * \param[in] config - Definition of the problem.
    * \param[in] clear - What to set to zero on the device before the edges are added.
-   * \param[in,out] counters - Optional, the counters of the non-physical reconstructions (nEdge values) to use
-   *                instead of the ones of the variables.
+   * \param[in,out] counters - The counters of the non-physical reconstructions (nEdge values) of the variables.
    * \param[out] timing - Optional, kernel timings.
    * \return False, without doing anything, if the numerics, the scheme or the state of the device are not supported
    *         (not the finest grid, no device matrix for the implicit scheme, quantized matrix, real gas, UQ).
    */
   bool EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config, ef_device::ClearMode clear,
-                              int8_t* counters = nullptr, ef_device::EdgeFluxTiming* timing = nullptr,
-                              bool massFluxToHost = false, bool resident = false);
+                              int8_t* counters, ef_device::EdgeFluxTiming* timing = nullptr);
 
   /*!
    * \brief CUDA_OFFLOAD= (FLUXES): the edge loop of EdgeFluxResidual on the device, in place of the one of the CPU.
@@ -403,11 +396,10 @@ class CFVMFlowSolverBase : public CSolver {
   /*!
    * \brief Whether the edge loop of this solver runs on the device (CUDA_OFFLOAD= FLUXES, the finest grid and the
    *        coarse multigrid levels, which keep their own device flow state; SU2_GPU_MG_HOST keeps the coarse levels
-   *        on the host). It does not with SU2_GPU_CHECK_FLUXES: the check needs the CPU loop, and the run continues
-   *        with its result.
+   *        on the host).
    */
   bool UseDeviceEdgeLoop(const CConfig* config) const {
-    return config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES) && !ef_device::CheckFluxesRequested() &&
+    return config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES) &&
            (MGLevel == MESH_0 || !ef_device::MultigridHostRequested());
   }
 
@@ -530,11 +522,6 @@ class CFVMFlowSolverBase : public CSolver {
   const double* MultigridDensity(size_t& stride) override;
 #endif
 
-  /*!
-   * \brief SU2_GPU_CHECK_FLUXES: runs the device edge loop after the CPU one, from the same state, and prints the
-   *        differences of the residual and of every block of the matrix. Nothing of the CPU result is changed.
-   */
-  void CheckEdgeFluxesDevice(const CGeometry* geometry, const CConfig* config);
 #endif
 
   /*!

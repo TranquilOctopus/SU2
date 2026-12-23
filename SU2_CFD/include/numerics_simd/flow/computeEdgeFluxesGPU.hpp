@@ -38,8 +38,6 @@
 /*--- Only exists in builds with CUDA that are not AD builds, the header is empty otherwise. ---*/
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -215,33 +213,14 @@ class CEdgeFluxDevice {
 void DeviceToHost(void* host, const void* device, size_t bytes);
 
 /*!
- * \brief Whether the comparison of the device edge loop with the CPU one is requested (environment variable
- *        SU2_GPU_CHECK_FLUXES set to something other than empty or 0, read once). With the check on, the edge loop of
- *        the CPU runs as usual, and then the device kernel assembles the same residual and matrix into the device
- *        arrays of the linear solver, which are downloaded and compared with the host ones. The run continues with
- *        the CPU result.
- */
-inline bool CheckFluxesRequested() {
-  static const bool requested = [] {
-    const char* env = std::getenv("SU2_GPU_CHECK_FLUXES");
-    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return requested;
-}
-
-/*!
  * \brief Whether the coarse multigrid levels keep running on the host (environment variable SU2_GPU_MG_HOST set to
  *        something other than empty or 0, read once): the behaviour before the coarse levels were put on the device,
- *        the finest grid exchanges its solution and residual with the host in every cycle. SU2_GPU_CHECK_MG (the check
- *        of the transfer kernels against the host functions) and SU2_GPU_CHECK_FLUXES imply it.
+ *        the finest grid exchanges its solution and residual with the host in every cycle.
  */
 inline bool MultigridHostRequested() {
   static const bool requested = [] {
-    auto set = [](const char* name) {
-      const char* env = std::getenv(name);
-      return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-    };
-    return set("SU2_GPU_MG_HOST") || set("SU2_GPU_CHECK_MG") || set("SU2_GPU_CHECK_FLUXES");
+    const char* env = std::getenv("SU2_GPU_MG_HOST");
+    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
   }();
   return requested;
 }
@@ -255,39 +234,6 @@ inline bool EdgeTimingRequested() {
     return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
   }();
   return requested;
-}
-
-/*!
- * \brief Difference between two arrays made of blocks (the rows of the residual, the blocks of the matrix).
- */
-struct BlockDiff {
-  double maxRelBlock = 0.0;   /*!< \brief Largest difference of a block relative to the largest entry of the block. */
-  double maxRelGlobal = 0.0;  /*!< \brief Largest difference relative to the largest entry of the whole array. */
-  double maxAbs = 0.0;        /*!< \brief Largest absolute difference. */
-  size_t nBitwise = 0;        /*!< \brief Number of entries that are identical bit by bit. */
-  size_t nTotal = 0;
-  size_t nNonFinite = 0;      /*!< \brief Entries that are not finite in either array. */
-};
-
-inline BlockDiff CompareBlocks(const double* a, const double* b, size_t nBlocks, size_t blockSize) {
-  BlockDiff d;
-  double globalMax = 0.0;
-  for (size_t k = 0; k < nBlocks * blockSize; ++k) globalMax = std::max(globalMax, std::max(std::abs(a[k]), std::abs(b[k])));
-  for (size_t iBlock = 0; iBlock < nBlocks; ++iBlock) {
-    double scale = 0.0, diff = 0.0;
-    for (size_t k = 0; k < blockSize; ++k) {
-      const double x = a[iBlock * blockSize + k], y = b[iBlock * blockSize + k];
-      if (!std::isfinite(x) || !std::isfinite(y)) ++d.nNonFinite;
-      scale = std::max(scale, std::max(std::abs(x), std::abs(y)));
-      diff = std::max(diff, std::abs(x - y));
-      d.nBitwise += (std::memcmp(&x, &y, sizeof(double)) == 0);
-      ++d.nTotal;
-    }
-    d.maxAbs = std::max(d.maxAbs, diff);
-    if (scale > 0.0) d.maxRelBlock = std::max(d.maxRelBlock, diff / scale);
-  }
-  if (globalMax > 0.0) d.maxRelGlobal = d.maxAbs / globalMax;
-  return d;
 }
 
 }  // namespace ef_device

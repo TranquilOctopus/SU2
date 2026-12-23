@@ -1,8 +1,7 @@
 /*!
  * \file CTurbSASolverDevice.cpp
- * \brief The SA turbulence model on the device: the evaluation of its residual and Jacobian (CTurbSADevice kernels, the
- *        gradient and limiter kernels of the flow on the solution of SA) and the SU2_GPU_CHECK_TURB comparison with the
- *        CPU solver.
+ * \brief The SA turbulence model on the device: its iteration with CUDA_OFFLOAD= (..., TURBULENCE) (CTurbSADevice
+ *        kernels, the gradient and limiter kernels of the flow on the solution of SA).
  * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
@@ -48,16 +47,6 @@
 #include "../../include/variables/CEulerVariable.hpp"
 #include "../../include/variables/CFlowVariable.hpp"
 #include "../../include/variables/CIncEulerVariable.hpp"
-
-namespace {
-using turb_gpu::check::Clock;
-using turb_gpu::check::CompareRows;
-using turb_gpu::check::Download;
-using turb_gpu::check::DownloadBlocks;
-using turb_gpu::check::HostBlocks;
-using turb_gpu::check::FieldDiff;
-using turb_gpu::check::Milliseconds;
-}  // namespace
 
 bool CTurbSASolver::DeviceSupported(const CGeometry* geometry, const CConfig* config, std::string& why) const {
   const auto sa = config->GetSAParsedOptions();
@@ -151,270 +140,8 @@ void CTurbSASolver::InitDeviceSA(const CGeometry* geometry, const CConfig* confi
 }
 
 sa_gpu::FlowInputs CTurbSASolver::MakeDeviceFlowInputs(CSolver* flowSolver, const CConfig* config,
-                                                       const sf::ScalarFluxParams& params, bool requireDevice) {
-  return turb_gpu::MakeFlowInputs(*deviceSA, flowSolver, config, params, requireDevice);
-}
-
-bool CTurbSASolver::ResidualOnDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config,
-                                     bool uploadSolution) {
-  std::string why;
-  if (!DeviceSupported(geometry, config, why)) {
-    if (!turbCheckReported && rank == MASTER_NODE) {
-      std::cout << "The SA model is not available on the device for this case: " << why << "." << std::endl;
-    }
-    turbCheckReported = true;
-    return false;
-  }
-
-  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
-
-  /*--- Where to assemble to: the device copies of the residual and the matrix of the linear system. ---*/
-  ef_device::AssemblyTargets targets;
-  targets.residual = LinSysRes.GetDevicePointer();
-  if (targets.residual == nullptr) {
-    if (!turbCheckReported && rank == MASTER_NODE) {
-      std::cout << "The SA model is not available on the device: the linear system has no device arrays "
-                   "(ENABLE_CUDA= YES is needed)." << std::endl;
-    }
-    turbCheckReported = true;
-    return false;
-  }
-  if (implicit) {
-    const auto blocks = Jacobian.DeviceBlockArrays();
-    if (blocks.d == nullptr || blocks.l == nullptr || blocks.u == nullptr) {
-      turbCheckReported = true;
-      return false;
-    }
-    targets.diagonal = blocks.d;
-    targets.lower = blocks.l;
-    targets.upper = blocks.u;
-    targets.nnzLower = blocks.nnzL;
-    targets.nnzUpper = blocks.nnzU;
-  }
-
-  InitDeviceSA(geometry, config);
-  auto& device = *deviceSA;
-  const auto& geomDevice = geometry->GetDevice(config);
-  const size_t nDim_ = geometry->GetnDim();
-
-  /*--- Hybrid RANS/LES: the check compares the source with the length scale of the host. ---*/
-  if (config->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES) {
-    std::vector<double> lengthScale(geometry->GetnPoint());
-    for (size_t iPoint = 0; iPoint < lengthScale.size(); ++iPoint) {
-      lengthScale[iPoint] = SU2_TYPE::GetValue(nodes->GetDES_LengthScale(iPoint));
-    }
-    device.UploadLengthScale(lengthScale.data());
-  }
-
-  auto* flowSolver = solver_container[FLOW_SOL];
-  auto* flowNodes = su2staticcast_p<CFlowVariable*>(flowSolver->GetNodes());
-
-  /*--- The constants of this evaluation, as the CPU builds them for the edge loop. ---*/
-  using Indices = CEulerVariable::CIndices<unsigned short>;
-  sa_gpu::EdgeInputs edge;
-  edge.opt = ScalarFluxOptions::Interior(*config, config->GetBounded_Turb(), config->GetUse_Accurate_Turb_Jacobians());
-  edge.params = sgpu::CScalarFlux_SA<su2double, Indices, 2, 1>::ParamsFromConfig(*config);
-
-  /*--- Preprocessing: gradients and limiter of nu tilde, as CScalarSolver::CommonPreprocessing. ---*/
-  const bool limiter = (config->GetKind_SlopeLimit() != LIMITER::NONE) && (config->GetInnerIter() <= config->GetLimiterIter());
-  const bool muscl = config->GetMUSCL();
-
-  if (uploadSolution) device.UploadSolution(nodes->GetSolution().data());
-
-  const bool timing = sa_gpu::TurbTimingRequested();
-  auto t0 = Clock::now();
-  if (config->GetReconstructionGradientRequired()) {
-    const auto method = config->GetKind_Gradient_Method_Recon();
-    ls_gpu::ComputeFieldGradient(geomDevice, method != GREEN_GAUSS, method == WEIGHTED_LEAST_SQUARES, device.Solution(),
-                                 1, device.GradRecon(), 1, -1);
-  }
-  ls_gpu::ComputeFieldGradient(geomDevice, config->GetKind_Gradient_Method() == WEIGHTED_LEAST_SQUARES, true,
-                               device.Solution(), 1, device.Gradient(), 1, -1);
-  if (timing) deviceStageMs[0] = Milliseconds(t0);
-
-  t0 = Clock::now();
-  if (limiter && muscl) {
-    lim_gpu::ComputeFieldLimiter(*geometry, geomDevice, *config, config->GetKind_SlopeLimit(), config->GetMUSCL_Kappa(),
-                                 device.Solution(), 1, device.GradRecon(), nDim_, device.Limiter(), 1, 1);
-  }
-  if (timing) deviceStageMs[1] = Milliseconds(t0);
-
-  /*--- The flow data (primitives, gradients, limiters) and the CFLs. ---*/
-  const auto flow = MakeDeviceFlowInputs(flowSolver, config, edge.params);
-  device.SetLocalCFL(nodes->GetLocalCFLData(), flowNodes->GetLocalCFLData());
-
-  /*--- Vorticity and strain rate of the flow, then the edges and the source, in the order of the CPU. ---*/
-  device.ComputeVorticityStrain(flow);
-  if (!device.ComputeEdgeResidual(flow, edge, targets, ef_device::ClearMode::DIAGONAL)) return false;
-  device.ComputeSourceResidual(flow, implicit, targets);
-  device.ComputeTimeStep(flow);
-  return true;
-}
-
-void CTurbSASolver::CheckResidualDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config) {
-  if (!ResidualOnDevice(geometry, solver_container, config, true)) return;
-  ++turbChecks;
-
-  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
-  const size_t nPoint_ = geometry->GetnPoint(), nPointDomain_ = geometry->GetnPointDomain(), nDim_ = geometry->GetnDim();
-  auto& device = *deviceSA;
-  auto* flowNodes = su2staticcast_p<CFlowVariable*>(solver_container[FLOW_SOL]->GetNodes());
-
-  const bool limiter = (config->GetKind_SlopeLimit() != LIMITER::NONE) && (config->GetInnerIter() <= config->GetLimiterIter());
-  const bool muscl = config->GetMUSCL();
-
-  struct Entry {
-    std::string name;
-    FieldDiff domain, halo;
-  };
-  std::vector<Entry> entries;
-  auto add = [&](const std::string& name, const FieldDiff& domain, const FieldDiff& halo) {
-    entries.push_back({name, domain, halo});
-  };
-
-  /*--- Vorticity and strain rate of the flow: all the points (the CPU computes them from the gradient of every point). ---*/
-  {
-    const auto vort = Download(device.Vorticity(), 3 * nPoint_);
-    std::vector<double> hostVort(3 * nPoint_);
-    for (size_t iPoint = 0; iPoint < nPoint_; ++iPoint) {
-      const auto* v = flowNodes->GetVorticity(iPoint);
-      for (size_t k = 0; k < 3; ++k) hostVort[3 * iPoint + k] = v[k];
-    }
-    add("vorticity", CompareRows(vort.data(), 3, hostVort.data(), 3, 3, 0, nPointDomain_),
-        CompareRows(vort.data(), 3, hostVort.data(), 3, 3, nPointDomain_, nPoint_));
-
-    const auto strain = Download(device.StrainMag(), nPoint_);
-    std::vector<double> hostStrain(nPoint_);
-    for (size_t iPoint = 0; iPoint < nPoint_; ++iPoint) hostStrain[iPoint] = flowNodes->GetStrainMag(iPoint);
-    add("strain", CompareRows(strain.data(), 1, hostStrain.data(), 1, 1, 0, nPointDomain_),
-        CompareRows(strain.data(), 1, hostStrain.data(), 1, 1, nPointDomain_, nPoint_));
-  }
-
-  /*--- Gradient (and the one for reconstruction if separate) and limiter of nu tilde. ---*/
-  {
-    const auto& hostGrad = nodes->GetGradient();
-    const auto grad = Download(device.Gradient(), nPoint_ * nDim_);
-    add("gradient", CompareRows(grad.data(), nDim_, hostGrad.data(), hostGrad.outerStride(), nDim_, 0, nPointDomain_),
-        CompareRows(grad.data(), nDim_, hostGrad.data(), hostGrad.outerStride(), nDim_, nPointDomain_, nPoint_));
-    if (config->GetReconstructionGradientRequired()) {
-      const auto& hostRecon = nodes->GetGradient_Reconstruction();
-      const auto recon = Download(device.GradRecon(), nPoint_ * nDim_);
-      add("gradRecon", CompareRows(recon.data(), nDim_, hostRecon.data(), hostRecon.outerStride(), nDim_, 0, nPointDomain_),
-          CompareRows(recon.data(), nDim_, hostRecon.data(), hostRecon.outerStride(), nDim_, nPointDomain_, nPoint_));
-    }
-    if (limiter && muscl) {
-      const auto& hostLim = nodes->GetLimiter();
-      const auto lim = Download(device.Limiter(), nPoint_);
-      add("limiter", CompareRows(lim.data(), 1, hostLim.data(), hostLim.cols(), 1, 0, nPointDomain_),
-          CompareRows(lim.data(), 1, hostLim.data(), hostLim.cols(), 1, nPointDomain_, nPoint_));
-    }
-  }
-
-  /*--- Residual and the blocks of the matrix. ---*/
-  {
-    const auto res = Download(LinSysRes.GetDevicePointer(), nPoint_);
-    const double* hostRes = LinSysRes.GetHostPointer();
-    add("residual", CompareRows(res.data(), 1, hostRes, 1, 1, 0, nPointDomain_),
-        CompareRows(res.data(), 1, hostRes, 1, 1, nPointDomain_, nPoint_));
-
-    if (implicit) {
-      const auto dev = Jacobian.DeviceBlockArrays();
-      const auto host = Jacobian.HostBlockArrays();
-      const auto d = DownloadBlocks(dev.d, nPoint_);
-      const auto hostD = HostBlocks(host.d, nPoint_);
-      add("D", CompareRows(d.data(), 1, hostD.data(), 1, 1, 0, nPointDomain_),
-          CompareRows(d.data(), 1, hostD.data(), 1, 1, nPointDomain_, nPoint_));
-      const auto l = DownloadBlocks(dev.l, dev.nnzL), u = DownloadBlocks(dev.u, dev.nnzU);
-      const auto hostL = HostBlocks(host.l, dev.nnzL), hostU = HostBlocks(host.u, dev.nnzU);
-      add("L", CompareRows(l.data(), 1, hostL.data(), 1, 1, 0, dev.nnzL), FieldDiff());
-      add("U", CompareRows(u.data(), 1, hostU.data(), 1, 1, 0, dev.nnzU), FieldDiff());
-    }
-  }
-
-  /*--- Time step of the domain points (the host one was computed before the residual). ---*/
-  {
-    const auto dt = Download(device.DeltaTime(), nPoint_);
-    std::vector<double> hostDt(nPointDomain_);
-    for (size_t iPoint = 0; iPoint < nPointDomain_; ++iPoint) hostDt[iPoint] = nodes->GetDelta_Time(iPoint);
-    add("timeStep", CompareRows(dt.data(), 1, hostDt.data(), 1, 1, 0, nPointDomain_), FieldDiff());
-
-    /*--- Vol/dt on the diagonal, from the device diagonal that was just compared: the device kernel against the
-     *    formula of the host (the system of the run is not changed, the transfers of the solver overwrite the device
-     *    arrays with the host ones). ---*/
-    if (implicit) {
-      const auto dev = Jacobian.DeviceBlockArrays();
-      const auto host = Jacobian.HostBlockArrays();
-      auto hostDiag = HostBlocks(host.d, nPoint_);
-      for (size_t iPoint = 0; iPoint < nPointDomain_; ++iPoint) {
-        const double dtHost = nodes->GetDelta_Time(iPoint);
-        if (dtHost != 0.0) {
-          const su2mixedfloat volOverDt = static_cast<su2mixedfloat>(
-              (geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint)) / dtHost);
-          hostDiag[iPoint] = static_cast<su2mixedfloat>(hostDiag[iPoint]) + volOverDt;
-        } else {
-          hostDiag[iPoint] = 1.0;
-        }
-      }
-      device.AddVolumeOverTimeStep(dev.d, LinSysRes.GetDevicePointer());
-      const auto d = DownloadBlocks(dev.d, nPoint_);
-      add("D+Vol/dt", CompareRows(d.data(), 1, hostDiag.data(), 1, 1, 0, nPointDomain_), FieldDiff());
-    }
-  }
-
-  /*--- Report: the largest difference of each quantity relative to the largest value of the field, domain rows and
-   *    (apart) the halo rows, and how many entries are identical bit by bit. ---*/
-  std::cout << std::scientific << std::setprecision(2) << "SU2_GPU_CHECK_TURB rank " << rank << " call " << turbChecks
-            << " (" << geometry->GetnEdge() << " edges, " << device.NumColors()
-            << " colors), max relative differences to the field maximum, domain rows [halo rows]:";
-  for (const auto& e : entries) {
-    std::cout << " " << e.name << " " << e.domain.Rel();
-    if (e.halo.nTotal > 0) std::cout << " [" << e.halo.Rel() << "]";
-    std::cout << " (bitwise " << e.domain.nBitwise << "/" << e.domain.nTotal << ")";
-    if (e.domain.nNonFinite + e.halo.nNonFinite) std::cout << " NON-FINITE";
-    std::cout << ";";
-  }
-  std::cout << std::endl;
-
-  /*--- Kernel times: a few more evaluations after the one above (which did the initialization and the checks). ---*/
-  if (sa_gpu::TurbTimingRequested()) {
-    for (int rep = 0; rep < 3; ++rep) ResidualOnDevice(geometry, solver_container, config, true);
-    const auto& t = device.Times();
-    std::vector<float> sorted(t.perColor);
-    std::sort(sorted.begin(), sorted.end());
-    std::cout << std::fixed << std::setprecision(3) << "SU2_GPU_TURB_TIMING rank " << rank << " (ms): gradient "
-              << deviceStageMs[0] << ", limiter " << deviceStageMs[1] << ", vorticity+strain " << t.vorticityStrain
-              << ", edge sweep " << t.edge << " (" << sorted.size() << " colors, per color median "
-              << (sorted.empty() ? 0.f : sorted[sorted.size() / 2]) << ", max " << (sorted.empty() ? 0.f : sorted.back())
-              << "), source " << t.source << ", eddy viscosity " << t.eddyViscosity << ", time step " << t.timeStep
-              << ", Vol/dt " << t.diagonal << ", edges " << geometry->GetnEdge()
-              << ", points " << nPoint_ << "." << std::endl;
-  }
-}
-
-void CTurbSASolver::CheckEddyViscosityDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config) {
-  std::string why;
-  if (!DeviceSupported(geometry, config, why)) return;
-
-  const size_t nPoint_ = geometry->GetnPoint(), nPointDomain_ = geometry->GetnPointDomain();
-  InitDeviceSA(geometry, config);
-  auto& device = *deviceSA;
-
-  /*--- The solution after the update, the primitives of the flow (density and laminar viscosity). ---*/
-  device.UploadSolution(nodes->GetSolution().data());
-  sa_gpu::FlowInputs flow;
-  auto* flowNodes = su2staticcast_p<CFlowVariable*>(solver_container[FLOW_SOL]->GetNodes());
-  const auto prim = ef::makeMatrixView(flowNodes->GetPrimitive());
-  flow.primitives = {device.Stage(sa_gpu::Slot::PRIMITIVES, prim.ptr, nPoint_ * prim.ld), prim.ld};
-  device.ComputeEddyViscosity(flow);
-
-  const auto muT = Download(device.EddyViscosity(), nPoint_);
-  const double* hostMuT = nodes->GetmuTData();
-  const auto domain = CompareRows(muT.data(), 1, hostMuT, 1, 1, 0, nPointDomain_);
-  const auto halo = CompareRows(muT.data(), 1, hostMuT, 1, 1, nPointDomain_, nPoint_);
-  std::cout << std::scientific << std::setprecision(2) << "SU2_GPU_CHECK_TURB rank " << rank
-            << " eddy viscosity: max relative difference to the field maximum " << domain.Rel() << " [halo " << halo.Rel()
-            << "] (bitwise " << domain.nBitwise << "/" << domain.nTotal << ")"
-            << (domain.nNonFinite + halo.nNonFinite ? " NON-FINITE" : "") << "." << std::endl;
+                                                       const sf::ScalarFluxParams& params) {
+  return turb_gpu::MakeFlowInputs(flowSolver, config, params);
 }
 
 /*============================================================================================================
@@ -517,7 +244,7 @@ void CTurbSASolver::DevicePreprocessing(CGeometry* geometry, CSolver** solver_co
   }
 
   /*--- The flow data, all on the device, and the CFLs. ---*/
-  deviceFlow = MakeDeviceFlowInputs(flowSolver, config, deviceEdge.params, true);
+  deviceFlow = MakeDeviceFlowInputs(flowSolver, config, deviceEdge.params);
   device.SetLocalCFL(nodes->GetLocalCFLData(), flowNodes->GetLocalCFLData());
 
   /*--- Vorticity and strain rate of the flow (the host does not compute them with the model on the device). ---*/
@@ -874,7 +601,6 @@ void CTurbSASolver::ReportDeviceTransfers(const CConfig* config, unsigned long i
       {"SA boundary ghost states", t.boundaryUp, 0},
       {"SA local CFL", t.cflUp, t.cflDown},
       {"SA local time step (output)", 0, t.deltaTimeDown},
-      {"SA flow data staged from the host", t.stagedUp, 0},
       {"SA residual norms", 0, t.scalarsDown},
       {"SA matrix D", matrix.upDiagonal, 0},
       {"SA matrix L/U", matrix.upOffDiagonal, 0},

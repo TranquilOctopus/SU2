@@ -49,13 +49,9 @@ private:
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*!< \brief Kernels and state of the SA model on the device (finest grid), created by the first call of
-   * ResidualOnDevice (or of the SU2_GPU_CHECK_TURB check). The arrays of the host that it mirrors are not page-locked,
-   * so there is no order of destruction to respect. */
+   * StartDeviceRun. The arrays of the host that it mirrors are not page-locked, so there is no order of destruction
+   * to respect. */
   std::unique_ptr<sa_gpu::CTurbSADevice> deviceSA;
-
-  /*!< \brief SU2_GPU_CHECK_TURB: number of checks made, and whether the reason for not checking was printed. */
-  unsigned long turbChecks = 0;
-  bool turbCheckReported = false;
 
   /*!< \brief Milliseconds of the gradient and of the limiter of the last ResidualOnDevice (SU2_GPU_TURB_TIMING). */
   double deviceStageMs[2] = {0.0, 0.0};
@@ -69,11 +65,11 @@ private:
   void InitDeviceSA(const CGeometry* geometry, const CConfig* config);
 
   /*!
-   * \brief The data of the flow that the kernels read, as views of device arrays: the mirrors that the flow solver
-   *        keeps (primitives, gradients, limiters) if it has them, a copy of the host arrays otherwise.
+   * \brief The data of the flow that the kernels read, as views of the device arrays of the flow solver, see
+   *        turb_gpu::MakeFlowInputs.
    */
-  sa_gpu::FlowInputs MakeDeviceFlowInputs(CSolver* flowSolver, const CConfig* config, const sf::ScalarFluxParams& params,
-                                          bool requireDevice = false);
+  sa_gpu::FlowInputs MakeDeviceFlowInputs(CSolver* flowSolver, const CConfig* config,
+                                          const sf::ScalarFluxParams& params);
 
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the iteration of the model on the device. The device holds the solution, the
    *    old solution, the residual and the matrix, the host copies of the solution and of the eddy viscosity are
@@ -205,35 +201,6 @@ public:
   ~CTurbSASolver() = default;
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*!
-   * \brief The residual and the Jacobian of the SA equation on the device: the gradient of nu tilde and its limiter,
-   *        vorticity and strain rate, the edge fluxes, the source, and the time step, with the same inputs and in the
-   *        same order as the preprocessing and the residual evaluation of the CPU. The device residual and matrix of the
-   *        linear system (LinSysRes, Jacobian) hold the result, the host ones are not touched. This is what the
-   *        device solver will call every iteration (CUDA_OFFLOAD= TURBULENCE, step 3.3): the iteration does not call it
-   *        yet, it is used by the SU2_GPU_CHECK_TURB debug comparison and the unit tests.
-   * \param[in] geometry - Finest grid.
-   * \param[in] solver_container - Solvers (the flow solver provides the primitives and their gradients).
-   * \param[in] config - Definition of the problem (the options of the turbulence model are the global parameters
-   *            of the SA system, see CConfig::SetGlobalParam).
-   * \param[in] uploadSolution - Copy the host solution to the device first (the device solution is the master once it
-   *            is updated on the device).
-   * \return False, without doing anything, if the problem is not supported or the system has no device arrays.
-   */
-  bool ResidualOnDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config, bool uploadSolution = true);
-
-  /*!
-   * \brief SU2_GPU_CHECK_TURB: after the CPU edge loop and source, runs ResidualOnDevice on the same state and compares
-   *        everything with the host (vorticity and strain rate, the gradient and limiter of nu tilde, the residual, every
-   *        block of the matrix, the time step), printing the largest differences. One thread, collective.
-   */
-  void CheckResidualDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
-
-  /*!
-   * \brief SU2_GPU_CHECK_TURB: the eddy viscosity of the device against the host one, after Postprocessing.
-   */
-  void CheckEddyViscosityDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
-
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the steps of the iteration that differ from the CPU solver. ---*/
   void Set_OldSolution() override;
   void SetResidual_DualTime(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iRKStep,

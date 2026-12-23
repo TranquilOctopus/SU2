@@ -46,12 +46,8 @@ private:
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*!< \brief Kernels and state of the SST model on the device (finest grid), created by the first call of
-   * ResidualOnDevice (or of the SU2_GPU_CHECK_TURB check). */
+   * StartDeviceRun. */
   std::unique_ptr<sst_gpu::CTurbSSTDevice> deviceSST;
-
-  /*!< \brief SU2_GPU_CHECK_TURB: number of checks made, and whether the reason for not checking was printed. */
-  unsigned long turbChecks = 0;
-  bool turbCheckReported = false;
 
   /*!
    * \brief Whether the kernels of the device can run this problem, and if not why (what the kernels do not have).
@@ -60,25 +56,6 @@ private:
 
   /*! \brief Creates deviceSST (maps, colours, geometry arrays), once. */
   void InitDeviceSST(const CGeometry* geometry, const CConfig* config);
-
-  /*!
-   * \brief Gradients, limiter, vorticity, edge fluxes (and the source if withSource) and time step of the current host
-   *        state, evaluated on the device into the device copies of the residual and the matrix.
-   * \return False if the problem has no kernels.
-   */
-  bool ResidualOnDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config, bool withSource);
-
-  /*! \brief SU2_GPU_CHECK_TURB, after the edge loop: the gradients, the limiter, the vorticity, and the edge residual and
-   *         matrix blocks of the device against the host ones. */
-  void CheckEdgeResidualDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
-
-  /*! \brief SU2_GPU_CHECK_TURB, after the source: the residual and diagonal with the source, the source alone, the time
-   *         step and Vol/dt. */
-  void CheckResidualDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
-
-  /*! \brief SU2_GPU_CHECK_TURB, after Postprocessing: the gradient, the blending functions, the cross diffusion and the
-   *         eddy viscosity of the device against the host ones. */
-  void CheckPostprocessingDevice(CGeometry* geometry, CSolver** solver_container, CConfig* config);
 
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the iteration of the model on the device. The device holds the solution, the
    *    old solution, the residual and the matrix, the host copies of the solution and of the eddy viscosity are

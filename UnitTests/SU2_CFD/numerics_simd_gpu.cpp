@@ -57,6 +57,7 @@
 #include "../../SU2_CFD/include/numerics_simd/flow/diffusion/viscous_terms.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/edgeFluxDeviceCheck.hpp"
 #include "../../SU2_CFD/include/numerics_simd/flow/computeEdgeFluxesGPU.hpp"
+#include "block_diff.hpp"
 
 /*============================================================================================================
  * Compressible flow edge fluxes and Jacobians: SIMD (CPU) against one edge per thread (GPU).

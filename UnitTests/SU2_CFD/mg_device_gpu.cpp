@@ -29,6 +29,7 @@
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -40,6 +41,7 @@
 #include "../../Common/include/geometry/CMultiGridGeometry.hpp"
 #include "../../SU2_CFD/include/integration/CMultiGridIntegration.hpp"
 #include "../../SU2_CFD/include/solvers/CMultigridDevice.hpp"
+#include "../../Common/include/containers/CDeviceMirror.hpp"
 
 /*============================================================================================================
  * The device kernels of the multigrid transfer operators (CMultigridDevice.cu) against the CPU functions of
@@ -72,6 +74,71 @@ struct CMultiGridIntegrationTestAccess {
 };
 
 namespace {
+
+/*--- Difference between the CPU and the device result, bit for bit. ---*/
+struct DiffStats {
+  size_t n = 0;          /*!< \brief Number of values compared. */
+  size_t nBitwise = 0;   /*!< \brief Number of values that are not identical bit for bit (a sign of zero counts). */
+  size_t nSignZero = 0;  /*!< \brief Of those, the ones that are +0 versus -0 (equal as numbers). */
+  size_t nNonFinite = 0; /*!< \brief Values that are NaN or infinite on either side. */
+  double maxAbs = 0.0;   /*!< \brief Largest absolute difference. */
+  double maxRel = 0.0;   /*!< \brief Largest |a - b| / max(|a|, |b|). */
+  size_t worst = 0;      /*!< \brief Index of the largest relative difference. */
+
+  /*! \brief Number of bitwise mismatches, not counting the sign of zero. */
+  size_t NumMismatch() const { return nBitwise - nSignZero; }
+};
+
+/*--- Compare two flat arrays of n values. ---*/
+DiffStats Compare(const double* cpu, const double* dev, size_t n) {
+  DiffStats s;
+  s.n = n;
+  for (size_t i = 0; i < n; ++i) {
+    uint64_t a, b;
+    std::memcpy(&a, &cpu[i], sizeof(a));
+    std::memcpy(&b, &dev[i], sizeof(b));
+    if (a == b) continue;
+    ++s.nBitwise;
+    if (cpu[i] == dev[i]) {
+      ++s.nSignZero;  // +0 versus -0
+      continue;
+    }
+    if (!std::isfinite(cpu[i]) || !std::isfinite(dev[i])) {
+      ++s.nNonFinite;
+      s.maxAbs = HUGE_VAL;
+      s.maxRel = HUGE_VAL;
+      s.worst = i;
+      continue;
+    }
+    const double d = std::fabs(cpu[i] - dev[i]);
+    const double m = std::max(std::fabs(cpu[i]), std::fabs(dev[i]));
+    s.maxAbs = std::max(s.maxAbs, d);
+    const double rel = d / m;
+    if (rel > s.maxRel) {
+      s.maxRel = rel;
+      s.worst = i;
+    }
+  }
+  return s;
+}
+
+/*--- Device copy of host values, for the operators of CTransitionDevice (they work on device arrays). ---*/
+class DeviceCopy {
+  std::vector<double> host;
+  CDeviceMirror<double> mirror;
+
+ public:
+  explicit DeviceCopy(std::vector<double> values) : host(std::move(values)), mirror(host.data(), host.size()) {
+    mirror.ToDevice();
+  }
+  /*! \brief Device array, which an operator may read and write. */
+  double* Data() { return mirror.DeviceWrite(); }
+  /*! \brief The values of the device array. */
+  const std::vector<double>& Download() {
+    mirror.ToHost();
+    return host;
+  }
+};
 
 struct MGCase {
   UnitQuadTestCase tc;
@@ -173,7 +240,7 @@ struct MGCase {
 
   static void Same(const std::vector<double>& cpu, const std::vector<double>& dev, const std::string& what) {
     REQUIRE(cpu.size() == dev.size());
-    const auto d = mg_gpu::Compare(cpu.data(), dev.data(), cpu.size());
+    const auto d = Compare(cpu.data(), dev.data(), cpu.size());
     INFO(what << ": max abs " << d.maxAbs << ", max rel " << d.maxRel << ", " << d.NumMismatch() << " of " << d.n
               << " differ, worst index " << d.worst);
     CHECK(d.NumMismatch() == 0);
@@ -209,7 +276,9 @@ TEST_CASE("Device multigrid transfer operators", "[CUDA]") {
   SECTION("Residual term") {
     auto trunc = t.FineTrunc();
     auto res = t.FineRes();
-    t.device->AddResidualTermHost(trunc.data(), res.data());
+    DeviceCopy dTrunc(trunc), dRes(res);
+    t.device->AddResidualTerm(dTrunc.Data(), dRes.Data());
+    res = dRes.Download();
     Acc::ResidualTerm(t.mg, t.GF(), t.F());
     MGCase::Same(t.FineRes(), res, "fine residual");
   }
@@ -219,7 +288,9 @@ TEST_CASE("Device multigrid transfer operators", "[CUDA]") {
     std::vector<double> rho(t.nC);
     for (size_t i = 0; i < t.nC; ++i) rho[i] = t.C()->GetNodes()->GetDensity(i);
     auto coarseSol = t.CoarseSol();
-    t.device->RestrictSolutionHost(fineSol.data(), rho.data(), coarseSol.data());
+    DeviceCopy dFine(fineSol), dRho(rho), dCoarse(coarseSol);
+    t.device->RestrictSolution(dFine.Data(), dRho.Data(), dCoarse.Data());
+    coarseSol = dCoarse.Download();
     Acc::Restrict(t.mg, t.F(), t.C(), t.GF(), t.GC(), t.Cfg());
     MGCase::Same(t.CoarseSol(), coarseSol, "coarse solution");
   }
@@ -228,8 +299,9 @@ TEST_CASE("Device multigrid transfer operators", "[CUDA]") {
     const auto fineRes = t.FineRes();
     const auto coarseRes = t.CoarseRes();
     auto trunc = t.CoarseTrunc();
-    t.device->ForcingTermHost(SU2_TYPE::GetValue(t.Cfg()->GetDamp_Res_Restric()), fineRes.data(), coarseRes.data(),
-                              trunc.data());
+    DeviceCopy dFine(fineRes), dCoarse(coarseRes), dTrunc(trunc);
+    t.device->ForcingTerm(SU2_TYPE::GetValue(t.Cfg()->GetDamp_Res_Restric()), dFine.Data(), dCoarse.Data(), dTrunc.Data());
+    trunc = dTrunc.Download();
     Acc::Forcing(t.mg, t.F(), t.C(), t.GF(), t.GC(), t.Cfg());
     MGCase::Same(t.CoarseTrunc(), trunc, "coarse truncation error");
   }
@@ -239,7 +311,10 @@ TEST_CASE("Device multigrid transfer operators", "[CUDA]") {
     const auto coarseSol = t.CoarseSol();
     auto old = t.CoarseSolOld();
     auto fineRes = t.FineRes();
-    t.device->ProlongCorrectionHost(fineSol.data(), coarseSol.data(), old.data(), fineRes.data());
+    DeviceCopy dFine(fineSol), dCoarse(coarseSol), dOld(old), dRes(fineRes);
+    t.device->ProlongCorrection(dFine.Data(), dCoarse.Data(), dOld.Data(), dRes.Data());
+    old = dOld.Download();
+    fineRes = dRes.Download();
     Acc::Prolong(t.mg, t.F(), t.C(), t.GF(), t.GC(), t.Cfg());
     MGCase::Same(t.CoarseSolOld(), old, "coarse correction");
     MGCase::Same(t.FineRes(), fineRes, "fine correction");
@@ -248,7 +323,9 @@ TEST_CASE("Device multigrid transfer operators", "[CUDA]") {
   SECTION("Smoothing of the correction") {
     for (unsigned n : {1u, 3u}) {
       auto res = t.FineRes();
-      t.device->SmoothCorrectionHost(n, 1.25, res.data());
+      DeviceCopy dRes(res);
+      t.device->SmoothCorrection(n, 1.25, dRes.Data());
+      res = dRes.Download();
       Acc::Smooth(t.mg, t.F(), t.GF(), n, 1.25, t.Cfg());
       MGCase::Same(t.FineRes(), res, "smoothed correction, passes " + std::to_string(n));
     }
@@ -258,7 +335,10 @@ TEST_CASE("Device multigrid transfer operators", "[CUDA]") {
     t.F()->LinSysRes(7, 1) = std::numeric_limits<double>::quiet_NaN();
     auto res = t.FineRes();
     auto sol = t.FineSol();
-    t.device->SetCorrectionHost(SU2_TYPE::GetValue(t.Cfg()->GetDamp_Correc_Prolong()), res.data(), sol.data());
+    DeviceCopy dRes(res), dSol(sol);
+    t.device->SetCorrection(SU2_TYPE::GetValue(t.Cfg()->GetDamp_Correc_Prolong()), dRes.Data(), dSol.Data());
+    res = dRes.Download();
+    sol = dSol.Download();
     Acc::SetCorrection(t.mg, t.F(), t.GF(), t.Cfg());
     MGCase::Same(t.FineRes(), res, "correction after the NaN removal");
     MGCase::Same(t.FineSol(), sol, "fine solution");

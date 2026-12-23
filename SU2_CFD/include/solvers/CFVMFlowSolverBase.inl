@@ -528,10 +528,6 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_GG_Device(CGeometry* geomet
 
   /*--- First parts (volume and boundary contributions at domain points, symmetry corrections) on the GPU, by one
    * thread. The barriers of the macros make the host data visible to it, and its results to all the threads. ---*/
-  /*--- SU2_GPU_CHECK_COMMS: keep the gradient that the device produced (shared by the threads, hence static). ---*/
-  const bool checkComms = gg_gpu::CheckCommsRequested();
-  static std::vector<su2double> deviceResult;
-
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
     if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
@@ -553,23 +549,11 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_GG_Device(CGeometry* geomet
                 << (reconstruction ? " (reconstruction gradient)." : ".") << std::endl;
     }
     DownloadBoundaryGradient(gradient.data(), gradient.rows() * nDim, reconstruction);
-    if (checkComms) deviceResult.assign(gradient.data(), gradient.data() + nPoint * gradient.rows() * nDim);
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
   /*--- Nothing is left to do on the CPU: the symmetry corrections and the MPI halo exchange were done on the GPU
-   * (periodic markers are not supported by the offload). With the check on, the CPU communication runs anyway,
-   * on the host gradient that the device produced, and the halo rows it writes are compared with the ones that
-   * came from the device exchange. ---*/
-  if (checkComms) {
-    detail::computeGradientsGreenGaussComms(this, comm, commPer, *geometry, *config);
-    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      gg_gpu::CheckHaloRows(deviceResult.data(), gradient.data(), geometry->GetnPointDomain(), nPoint,
-                            gradient.rows() * nDim, nPrimVarGrad * nDim, rank,
-                            reconstruction ? "reconstruction gradient" : "gradient");
-    }
-    END_SU2_OMP_SAFE_GLOBAL_ACCESS
-  }
+   * (periodic markers are not supported by the offload). ---*/
 }
 #endif
 
@@ -620,9 +604,6 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_LS_Device(CGeometry* geomet
   const auto& primitives = nodes->GetPrimitive();
   auto& gradient = reconstruction ? nodes->GetGradient_Reconstruction() : nodes->GetGradient_Primitive();
 
-  const bool checkComms = gg_gpu::CheckCommsRequested();
-  static std::vector<su2double> deviceResult;
-
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
     if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
@@ -637,22 +618,8 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_LS_Device(CGeometry* geomet
                 << (reconstruction ? " (reconstruction gradient)." : ".") << std::endl;
     }
     DownloadBoundaryGradient(gradient.data(), gradient.rows() * nDim, reconstruction);
-    if (checkComms) deviceResult.assign(gradient.data(), gradient.data() + nPoint * gradient.rows() * nDim);
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
-
-  /*--- With the check on, the CPU communication runs anyway on the host gradient that the device produced, and the
-   * halo rows it writes are compared with the ones that came from the device exchange. ---*/
-  if (checkComms) {
-    InitiateComms(geometry, config, comm);
-    CompleteComms(geometry, config, comm);
-    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      gg_gpu::CheckHaloRows(deviceResult.data(), gradient.data(), geometry->GetnPointDomain(), nPoint,
-                            gradient.rows() * nDim, nPrimVarGrad * nDim, rank,
-                            reconstruction ? "LS reconstruction gradient" : "LS gradient");
-    }
-    END_SU2_OMP_SAFE_GLOBAL_ACCESS
-  }
 }
 #endif
 
@@ -693,10 +660,6 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Limiter_Device(CGeometry* geometry, 
   auto& gradient = nodes->GetGradient_Reconstruction();
   auto& limiter = nodes->GetLimiter_Primitive();
 
-  /*--- SU2_GPU_CHECK_COMMS: keep the limiter that the device produced (shared by the threads, hence static). ---*/
-  const bool checkComms = gg_gpu::CheckCommsRequested();
-  static std::vector<su2double> deviceResult;
-
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
     if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
@@ -709,21 +672,8 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Limiter_Device(CGeometry* geometry, 
       std::cout << "CUDA_OFFLOAD: the " << lim_gpu::Name(kindLimiter)
                 << " limiter of the primitive variables is computed on the GPU." << std::endl;
     }
-    if (checkComms) deviceResult.assign(limiter.data(), limiter.data() + nPoint * limiter.cols());
   }
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
-
-  /*--- With the check on, the CPU communication runs anyway on the host limiter that the device produced, and the
-   * halo rows it writes are compared with the ones that came from the device exchange. ---*/
-  if (checkComms) {
-    InitiateComms(geometry, config, MPI_QUANTITIES::PRIMITIVE_LIMITER);
-    CompleteComms(geometry, config, MPI_QUANTITIES::PRIMITIVE_LIMITER);
-    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      gg_gpu::CheckHaloRows(deviceResult.data(), limiter.data(), geometry->GetnPointDomain(), nPoint, limiter.cols(),
-                            nPrimVarGrad, rank, "limiter");
-    }
-    END_SU2_OMP_SAFE_GLOBAL_ACCESS
-  }
 }
 #endif
 
@@ -1968,19 +1918,6 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
 
   su2activevector* massFluxes = config->GetBounded_Scalar() ? &EdgeMassFluxes : nullptr;
 
-#ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*--- SU2_GPU_CHECK_FLUXES: keep the state of the host that the loop below changes besides the residual and the
-   *    matrix, to give the same to the device edge loop that runs after it. ---*/
-  const bool checkDevice = ef_device::CheckFluxesRequested() && !ReducerStrategy;
-  if (checkDevice) {
-    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      const auto* counters = nodes->NonPhysicalEdgeCounter.data();
-      edgeFluxCounters0.assign(counters, counters + geometry->GetnEdge());
-    }
-    END_SU2_OMP_SAFE_GLOBAL_ACCESS
-  }
-#endif
-
   /*--- For hybrid parallel AD, pause preaccumulation if there is shared reading of
   * variables, otherwise switch to the faster adjoint evaluation mode. ---*/
   bool pausePreacc = false;
@@ -2013,15 +1950,6 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
     END_SU2_OMP_FOR
   }
 
-#ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  if (checkDevice) {
-    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      CheckEdgeFluxesDevice(geometry, config);
-    }
-    END_SU2_OMP_SAFE_GLOBAL_ACCESS
-  }
-#endif
-
   FinalizeResidualComputation(geometry, pausePreacc, counterLocal, config);
 }
 
@@ -2029,8 +1957,7 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
 template <class V, ENUM_REGIME R>
 bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config,
                                                       ef_device::ClearMode clear, int8_t* counters,
-                                                      ef_device::EdgeFluxTiming* timing, bool massFluxToHost,
-                                                      bool resident) {
+                                                      ef_device::EdgeFluxTiming* timing) {
   constexpr bool incompressible = (R == ENUM_REGIME::INCOMPRESSIBLE);
 
   /*--- What the CPU numerics do, as data: the compressible numerics describe themselves, the incompressible ones are
@@ -2217,8 +2144,8 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
   }
 
   /*--- Resident mode: the data of the JST scheme is computed on the device, the counters live there. ---*/
-  if (resident && flowState) edgeFluxDevice->SetResident(true);
-  if (resident && flowState) {
+  if (flowState) {
+    edgeFluxDevice->SetResident(true);
     deviceView.lambda = {flowState->Lambda()};
     deviceView.sensor = {flowState->Sensor()};
     if (flowState->RoeDissipation() != nullptr) {
@@ -2231,13 +2158,11 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     hostView.undivLaplacian = {};
   }
 
-  if (counters != nullptr) hostView.nonPhysCounter = counters;
+  hostView.nonPhysCounter = counters;
 
   const su2double umusclRamp = config->GetMUSCLRampValue() * config->GetNewtonKrylovRelaxation();
 
-  double* massFlux = (config->GetBounded_Scalar() && (counters == nullptr || massFluxToHost || resident))
-                         ? EdgeMassFluxes.data()
-                         : nullptr;
+  double* massFlux = config->GetBounded_Scalar() ? EdgeMassFluxes.data() : nullptr;
 
   if constexpr (incompressible) {
     /*--- Without the mirrors the arrays that the scheme does not read are not uploaded either. ---*/
@@ -2249,87 +2174,6 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
   }
 
   return edgeFluxDevice->Compute(setup, implicit, umusclRamp, deviceView, hostView, targets, clear, massFlux, timing);
-}
-
-template <class V, ENUM_REGIME R>
-void CFVMFlowSolverBase<V, R>::CheckEdgeFluxesDevice(const CGeometry* geometry, const CConfig* config) {
-  const bool implicit = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
-  const size_t nPoints = geometry->GetnPoint(), nEdges = geometry->GetnEdge(), nVarLoc = nVar;
-
-  /*--- The device edge loop writes into the arrays of the linear solver on the device, the transfers of the solver
-   *    overwrite them with the host data, which is what the run uses, so nothing of the CPU result changes. ---*/
-  std::vector<int8_t> counters = edgeFluxCounters0;
-  const bool ok = EdgeFluxResidualDevice(geometry, config, ef_device::ClearMode::ALL, counters.data());
-  if (!ok) {
-    if (edgeFluxChecks++ == 0 && rank == MASTER_NODE) {
-      std::cout << "SU2_GPU_CHECK_FLUXES: the device edge loop is not available for this case (it needs "
-                   "ENABLE_CUDA= YES, a numerical scheme with a device kernel and a Jacobian that is not "
-                   "quantized), no check is made."
-                << std::endl;
-    }
-    return;
-  }
-  ++edgeFluxChecks;
-
-  std::vector<double> res(nPoints * nVarLoc);
-  ef_device::DeviceToHost(res.data(), LinSysRes.GetDevicePointer(), res.size() * sizeof(double));
-  const auto dRes = ef_device::CompareBlocks(res.data(), LinSysRes.GetHostPointer(), nPoints, nVarLoc);
-
-  ef_device::BlockDiff dD, dDHalo, dU, dL;
-  if (implicit) {
-    const auto dev = Jacobian.DeviceBlockArrays();
-    const auto host = Jacobian.HostBlockArrays();
-    const size_t blk = nVarLoc * nVarLoc;
-    /*--- The blocks are su2mixedfloat (single precision with mixed precision), compared in double. ---*/
-    auto download = [](const su2mixedfloat* ptr, size_t n) {
-      std::vector<su2mixedfloat> blocks(n);
-      ef_device::DeviceToHost(blocks.data(), ptr, n * sizeof(su2mixedfloat));
-      return std::vector<double>(blocks.begin(), blocks.end());
-    };
-    const auto d = download(dev.d, nPoints * blk), l = download(dev.l, dev.nnzL * blk), u = download(dev.u, dev.nnzU * blk);
-    const std::vector<double> hostD(host.d, host.d + nPoints * blk), hostL(host.l, host.l + dev.nnzL * blk),
-        hostU(host.u, host.u + dev.nnzU * blk);
-    /*--- The diagonal blocks of the halo points are compared apart, the host does not use them. ---*/
-    const size_t nDomain = geometry->GetnPointDomain();
-    dD = ef_device::CompareBlocks(d.data(), hostD.data(), nDomain, blk);
-    dDHalo = ef_device::CompareBlocks(d.data() + nDomain * blk, hostD.data() + nDomain * blk, nPoints - nDomain, blk);
-    dL = ef_device::CompareBlocks(l.data(), hostL.data(), dev.nnzL, blk);
-    dU = ef_device::CompareBlocks(u.data(), hostU.data(), dev.nnzU, blk);
-  }
-
-  const bool sameCounters = std::equal(counters.begin(), counters.end(), nodes->NonPhysicalEdgeCounter.data());
-
-  auto print = [](const char* name, const ef_device::BlockDiff& d) {
-    std::cout << " " << name << " " << d.maxRelBlock << " (global " << d.maxRelGlobal << ", bitwise " << d.nBitwise
-              << "/" << d.nTotal << (d.nNonFinite ? ", NON-FINITE" : "") << ");";
-  };
-  std::cout << std::scientific << std::setprecision(2) << "SU2_GPU_CHECK_FLUXES rank " << rank << " level "
-            << MGLevel << " call "
-            << edgeFluxChecks << " (" << nEdges << " edges, " << edgeFluxDevice->NumColors()
-            << " colors), max relative differences to the block maximum:";
-  print("residual", dRes);
-  if (implicit) {
-    print("D", dD);
-    print("D(halo)", dDHalo);
-    print("U", dU);
-    print("L", dL);
-  }
-  std::cout << " non-physical counters " << (sameCounters ? "identical" : "DIFFERENT") << "." << std::endl;
-
-  /*--- Kernel times, the call above did the initialization. ---*/
-  if (ef_device::EdgeTimingRequested()) {
-    ef_device::EdgeFluxTiming timing;
-    for (int rep = 0; rep < 3; ++rep) {
-      counters = edgeFluxCounters0;
-      EdgeFluxResidualDevice(geometry, config, ef_device::ClearMode::ALL, counters.data(), &timing);
-    }
-    std::vector<float> sorted(timing.perColor);
-    std::sort(sorted.begin(), sorted.end());
-    std::cout << "SU2_GPU_EDGE_TIMING rank " << rank << ": " << timing.total << " ms for " << sorted.size()
-              << " colors (per color min " << (sorted.empty() ? 0.f : sorted.front()) << ", median "
-              << (sorted.empty() ? 0.f : sorted[sorted.size() / 2]) << ", max " << (sorted.empty() ? 0.f : sorted.back())
-              << " ms), " << nEdges << " edges." << std::endl;
-  }
 }
 
 template <class V, ENUM_REGIME R>
@@ -2773,7 +2617,7 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidualOnDevice(const CGeometry* geometr
 
     const bool firstCall = !edgeFluxDevice;
     const bool ok = EdgeFluxResidualDevice(geometry, config, ef_device::ClearMode::ALL,
-                                           nodes->NonPhysicalEdgeCounter.data(), nullptr, false, true);
+                                           nodes->NonPhysicalEdgeCounter.data());
     if (!ok) {
       SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): the edge loop of this problem has no GPU kernel (or the device matrix "
                      "is not available).", CURRENT_FUNCTION);

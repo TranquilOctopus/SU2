@@ -442,7 +442,6 @@ void CTurbSADevice::DownloadPreviousDES(double* lengthScale, double* lesMode) {
   DownloadArray(lesMode, sa->prevLesMode.Get(), impl->nPoint * sizeof(double));
 }
 
-void CTurbSADevice::UploadLengthScale(const double* host) { sa->lengthScale.Upload(host, impl->nPoint); }
 void CTurbSADevice::UploadEddyViscosity(const double* host) { impl->muT.Upload(host, impl->nPoint); }
 
 const double* CTurbSADevice::LengthScale() const { return sa->lengthScale.Get(); }

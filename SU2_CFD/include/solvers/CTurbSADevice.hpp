@@ -16,7 +16,7 @@
  *          With CUDA_OFFLOAD= (..., TURBULENCE) CTurbSASolver drives the whole iteration of the model through this class
  *          (device resident: the solution, the old solution, the boundary conditions, the right hand side and norms
  *          of the linear system, the clipped and under-relaxed update, the halo exchange and the eddy viscosity). It is
- *          also used by the unit tests and by the SU2_GPU_CHECK_TURB debug comparison of CTurbSASolver.
+ *          also used by the unit tests.
  *
  *          The model independent part (state, system, update, transfers) is turb_gpu::CScalarTurbDevice<1>, which the
  *          SST model (sst_gpu::CTurbSSTDevice, two equations) shares.
@@ -62,14 +62,12 @@
 namespace sa_gpu {
 
 /*--- The types that the model independent part defines (the names that the solver and the tests have always used). ---*/
-using turb_gpu::CheckTurbRequested;
 using turb_gpu::DownloadArray;
 using turb_gpu::EdgeInputs;
 using turb_gpu::FlowInputs;
 using turb_gpu::GhostKind;
 using turb_gpu::KernelTimes;
 using turb_gpu::ResidualNorm;
-using turb_gpu::Slot;
 using turb_gpu::TransferCounters;
 using turb_gpu::TurbTimingRequested;
 
@@ -185,9 +183,6 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
    *        flow solver of the CPU holds after its last evaluation of the primitives.
    */
   void DownloadPreviousDES(double* lengthScale, double* lesMode);
-
-  /*! \brief Length scale of the host to the device (SU2_GPU_CHECK_TURB). */
-  void UploadLengthScale(const double* host);
 
   /*! \brief Eddy viscosity of the host to the device: the length scale of the first iteration reads it. */
   void UploadEddyViscosity(const double* host);

@@ -735,12 +735,6 @@ void CFlowStateDevice::SetTurbulenceInputs(const double* muT, const double* kine
     shadow.assign(host, host + s.nPoint);
     s.counters.turbulenceUp += s.nPoint * sizeof(double);
   };
-  if (std::getenv("SU2_GPU_CHECK_STATE") != nullptr && muT != nullptr) {
-    size_t bad = 0;
-    for (size_t i = 0; i < s.nPoint; ++i) bad += !std::isfinite(muT[i]);
-    std::fprintf(stderr, "SU2_GPU_CHECK_STATE: host eddy viscosity input: %zu non-finite of %zu, first %g %g %g\n", bad,
-                 s.nPoint, muT[0], muT[1], muT[2]);
-  }
   sync(s.muT, s.muTShadow, muT);
   sync(s.kineticEnergy, s.keShadow, kineticEnergy);
 }
@@ -832,27 +826,6 @@ unsigned long CFlowStateDevice::ComputePrimitives(double* solution, const double
   gpuErrChk(cudaMemcpy(&count, s.nonPhysical.get(), sizeof(count), cudaMemcpyDeviceToHost));
   s.counters.scalarsDown += sizeof(count);
 
-  /*--- SU2_GPU_CHECK_STATE: report the non-finite primitives (a debugging aid, it copies the primitives). ---*/
-  static const bool check = [] {
-    const char* env = std::getenv("SU2_GPU_CHECK_STATE");
-    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  if (check) {
-    std::vector<double> prim(s.nPoint * s.nPrim), mu(s.muT.size());
-    gpuErrChk(cudaMemcpy(prim.data(), primitives, prim.size() * sizeof(double), cudaMemcpyDeviceToHost));
-    if (!mu.empty()) gpuErrChk(cudaMemcpy(mu.data(), s.muT.get(), mu.size() * sizeof(double), cudaMemcpyDeviceToHost));
-    std::vector<size_t> bad(s.nPrim, 0);
-    for (size_t i = 0; i < s.nPoint; ++i)
-      for (size_t c = 0; c < s.nPrim; ++c) bad[c] += !std::isfinite(prim[i * s.nPrim + c]);
-    double lo = 1e300, hi = -1e300;
-    for (double x : mu) {
-      lo = std::min(lo, x);
-      hi = std::max(hi, x);
-    }
-    std::fprintf(stderr, "SU2_GPU_CHECK_STATE: non-physical %u, muT [%g, %g], non-finite per primitive:", count, lo, hi);
-    for (size_t c = 0; c < s.nPrim; ++c) std::fprintf(stderr, " %zu", bad[c]);
-    std::fprintf(stderr, "\n");
-  }
   return count;
 }
 

@@ -44,26 +44,6 @@ class CConfig;
 namespace mg_gpu {
 
 /*!
- * \brief Difference between two arrays of doubles (CPU result and device result).
- */
-struct DiffStats {
-  size_t n = 0;           /*!< \brief Number of values compared. */
-  size_t nBitwise = 0;    /*!< \brief Number of values that are not identical bit for bit (a sign of zero counts). */
-  size_t nSignZero = 0;   /*!< \brief Of those, the ones that are +0 versus -0 (equal as numbers). */
-  size_t nNonFinite = 0;  /*!< \brief Values that are NaN or infinite on either side. */
-  double maxAbs = 0.0;    /*!< \brief Largest absolute difference. */
-  double maxRel = 0.0;    /*!< \brief Largest |a - b| / max(|a|, |b|). */
-  size_t worst = 0;       /*!< \brief Index of the largest relative difference. */
-
-  /*! \brief Number of bitwise mismatches, not counting the sign of zero. */
-  size_t NumMismatch() const { return nBitwise - nSignZero; }
-  void Merge(const DiffStats& other);
-};
-
-/*! \brief Compare two flat arrays of n values. */
-DiffStats Compare(const double* cpu, const double* dev, size_t n);
-
-/*!
  * \brief Host side description of a transition, filled from the two grids by MakeTransition (CMultigridDeviceBuild.cpp)
  *        so that the CUDA file does not need the geometry classes.
  */
@@ -96,8 +76,7 @@ struct TransitionHostData {
  *
  * The arithmetic is that of the host code compiled with -O3 -march=native -ffast-math (fused multiply-add where gcc
  * contracts, the reciprocals that the compiler hoists), written with explicit intrinsics, and gives the same bits.
- * The operators with a name ending in Host copy host arrays to the device and back, they are for tests and for the
- * check of the multigrid (SU2_GPU_CHECK_MG).
+ *
  *
  * Only the compressible Euler / Navier-Stokes layout is implemented (nDim + 2 variables, momentum from column 1).
  * The device halo exchange is used only if it is complete for the coarse and fine grid (HaloComplete()), otherwise
@@ -156,15 +135,6 @@ class CTransitionDevice {
    *         solution. Mirrors SetProlongated_Correction. */
   void SetCorrection(double factor, double* fineRes, double* fineSol);
 
-  /*--- The same with host arrays (dense, row-major, nVar columns, nPoint rows). The arrays that are modified are
-   *    inputs (what they hold before the call) and outputs. ---*/
-
-  void RestrictSolutionHost(const double* fineSol, const double* coarseDensity, double* coarseSol);
-  void AddResidualTermHost(const double* fineTrunc, double* fineRes);
-  void ForcingTermHost(double factor, const double* fineRes, const double* coarseRes, double* coarseTrunc);
-  void ProlongCorrectionHost(const double* fineSol, const double* coarseSol, double* coarseSolOld, double* fineRes);
-  void SmoothCorrectionHost(unsigned nSmooth, double coeff, double* fineRes);
-  void SetCorrectionHost(double factor, double* fineRes, double* fineSol);
 };
 
 /*!

@@ -37,52 +37,6 @@
 
 namespace mg_gpu {
 
-/*--- Compare, host side. ---*/
-
-void DiffStats::Merge(const DiffStats& other) {
-  n += other.n;
-  nBitwise += other.nBitwise;
-  nSignZero += other.nSignZero;
-  nNonFinite += other.nNonFinite;
-  maxAbs = std::max(maxAbs, other.maxAbs);
-  if (other.maxRel > maxRel) {
-    maxRel = other.maxRel;
-    worst = other.worst;
-  }
-}
-
-DiffStats Compare(const double* cpu, const double* dev, size_t n) {
-  DiffStats s;
-  s.n = n;
-  for (size_t i = 0; i < n; ++i) {
-    uint64_t a, b;
-    std::memcpy(&a, &cpu[i], sizeof(a));
-    std::memcpy(&b, &dev[i], sizeof(b));
-    if (a == b) continue;
-    ++s.nBitwise;
-    if (cpu[i] == dev[i]) {
-      ++s.nSignZero;  // +0 versus -0
-      continue;
-    }
-    if (!std::isfinite(cpu[i]) || !std::isfinite(dev[i])) {
-      ++s.nNonFinite;
-      s.maxAbs = HUGE_VAL;
-      s.maxRel = HUGE_VAL;
-      s.worst = i;
-      continue;
-    }
-    const double d = std::fabs(cpu[i] - dev[i]);
-    const double m = std::max(std::fabs(cpu[i]), std::fabs(dev[i]));
-    s.maxAbs = std::max(s.maxAbs, d);
-    const double rel = d / m;
-    if (rel > s.maxRel) {
-      s.maxRel = rel;
-      s.worst = i;
-    }
-  }
-  return s;
-}
-
 namespace {
 
 constexpr int BLOCK_SIZE = 128;
@@ -317,7 +271,6 @@ struct CTransitionDevice::Impl {
   };
   std::vector<std::unique_ptr<EulerWall>> euler;
   DevArray<double> smoothOld, smoothSum;           // scratch of the smoother (fine rows)
-  DevArray<double> s0, s1, s2, s3, s4;             // scratch of the host wrappers
 
   Impl(const TransitionHostData& d, const CGeometryDevice& fine, const CGeometryDevice& coarse)
       : fineGeo(fine),
@@ -474,69 +427,6 @@ void CTransitionDevice::SetCorrection(double factor, double* fineRes, double* fi
     gpuErrChk(cudaPeekAtLastError());
   }
   if (m.haloOk) m.fineGeo.GetHalo().Exchange(fineSol, m.nVar, m.nVar);
-}
-
-/*--- Host wrappers. ---*/
-
-void CTransitionDevice::RestrictSolutionHost(const double* fineSol, const double* coarseDensity, double* coarseSol) {
-  auto& m = *impl;
-  m.s0.Upload(fineSol, m.nFine * m.nVar);
-  m.s1.Upload(coarseDensity, m.nCoarse);
-  m.s2.Upload(coarseSol, m.nCoarse * m.nVar);
-  RestrictSolution(m.s0.get(), m.s1.get(), m.s2.get());
-  gpuErrChk(cudaDeviceSynchronize());
-  m.s2.Download(coarseSol, m.nCoarse * m.nVar);
-}
-
-void CTransitionDevice::AddResidualTermHost(const double* fineTrunc, double* fineRes) {
-  auto& m = *impl;
-  m.s0.Upload(fineTrunc, m.nFine * m.nVar);
-  m.s1.Upload(fineRes, m.nFine * m.nVar);
-  AddResidualTerm(m.s0.get(), m.s1.get());
-  gpuErrChk(cudaDeviceSynchronize());
-  m.s1.Download(fineRes, m.nFine * m.nVar);
-}
-
-void CTransitionDevice::ForcingTermHost(double factor, const double* fineRes, const double* coarseRes,
-                                        double* coarseTrunc) {
-  auto& m = *impl;
-  m.s0.Upload(fineRes, m.nFine * m.nVar);
-  m.s1.Upload(coarseRes, m.nCoarse * m.nVar);
-  m.s2.Upload(coarseTrunc, m.nCoarse * m.nVar);
-  ForcingTerm(factor, m.s0.get(), m.s1.get(), m.s2.get());
-  gpuErrChk(cudaDeviceSynchronize());
-  m.s2.Download(coarseTrunc, m.nCoarse * m.nVar);
-}
-
-void CTransitionDevice::ProlongCorrectionHost(const double* fineSol, const double* coarseSol, double* coarseSolOld,
-                                              double* fineRes) {
-  auto& m = *impl;
-  m.s0.Upload(fineSol, m.nFine * m.nVar);
-  m.s1.Upload(coarseSol, m.nCoarse * m.nVar);
-  m.s2.Upload(coarseSolOld, m.nCoarse * m.nVar);
-  m.s3.Upload(fineRes, m.nFine * m.nVar);
-  ProlongCorrection(m.s0.get(), m.s1.get(), m.s2.get(), m.s3.get());
-  gpuErrChk(cudaDeviceSynchronize());
-  m.s2.Download(coarseSolOld, m.nCoarse * m.nVar);
-  m.s3.Download(fineRes, m.nFine * m.nVar);
-}
-
-void CTransitionDevice::SmoothCorrectionHost(unsigned nSmooth, double coeff, double* fineRes) {
-  auto& m = *impl;
-  m.s0.Upload(fineRes, m.nFine * m.nVar);
-  SmoothCorrection(nSmooth, coeff, m.s0.get());
-  gpuErrChk(cudaDeviceSynchronize());
-  m.s0.Download(fineRes, m.nFine * m.nVar);
-}
-
-void CTransitionDevice::SetCorrectionHost(double factor, double* fineRes, double* fineSol) {
-  auto& m = *impl;
-  m.s0.Upload(fineRes, m.nFine * m.nVar);
-  m.s1.Upload(fineSol, m.nFine * m.nVar);
-  SetCorrection(factor, m.s0.get(), m.s1.get());
-  gpuErrChk(cudaDeviceSynchronize());
-  m.s0.Download(fineRes, m.nFine * m.nVar);
-  m.s1.Download(fineSol, m.nFine * m.nVar);
 }
 
 }  // namespace mg_gpu

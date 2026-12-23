@@ -12,8 +12,8 @@
  *          D(i) += jac_ii, D(j) += jac_jj, U(edge) = jac_ij, L(edge) = jac_ji. Gradients and limiters of k and omega
  *          use the kernels of the flow with two variables. Options with a kernel: V1994m and V2003m, with or without
  *          SUSTAINING (DIMENSIONLESS_LIMIT only changes the clipping limits). Base class: turb_gpu::CScalarTurbDevice<2>.
- * \note In this step (6.2 of the GPU port) the class is used by the unit tests and by the SU2_GPU_CHECK_TURB debug
- *       comparison of CTurbSSTSolver; the solver does not run its iteration on the device yet.
+ *          With CUDA_OFFLOAD= (..., TURBULENCE) CTurbSSTSolver drives the whole iteration of the model through this class;
+ *          the unit tests use it too.
  * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io

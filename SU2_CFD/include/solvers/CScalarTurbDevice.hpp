@@ -103,7 +103,6 @@ struct TransferCounters {
   size_t cflDown = 0;          /*!< \brief Local CFL numbers that the CFL adaption changed on the device. */
   size_t deltaTimeDown = 0;    /*!< \brief Local time step (output). */
   size_t scalarsDown = 0;      /*!< \brief Partial results of the residual norms. */
-  size_t stagedUp = 0;         /*!< \brief Flow data staged from the host (only without the flow device state). */
   size_t rowsDown = 0;         /*!< \brief Solution rows of the boundary points (host boundary conditions of the flow). */
 };
 
@@ -118,9 +117,6 @@ struct DualTimeInputs {
   const double* densityN1 = nullptr; /*!< \brief Density at time n-1 (2nd order). */
   size_t historyStride = 1;        /*!< \brief Distance between two points in densityN and densityN1. */
 };
-
-/*! \brief Staging buffers of host data that is not on the device, see CScalarTurbDevice::Stage. */
-enum class Slot { PRIMITIVES, GRAD_PRIM, GRAD_RECON, LIMITER, MASS_FLUX, DELTA_TIME, NUM_SLOTS };
 
 /*! \brief Milliseconds of the kernels of the last calls (CUDA events), see CScalarTurbDevice::SetTiming. */
 struct KernelTimes {
@@ -155,20 +151,6 @@ struct UpdateOptions {
 
 /*! \brief Copy of device memory to the host (synchronous). */
 void DownloadArray(void* host, const void* device, size_t bytes);
-
-/*!
- * \brief Whether the comparison of the device kernels with the CPU solver is requested (environment variable
- *        SU2_GPU_CHECK_TURB set to something other than empty or 0, read once). With the check on, the CPU solver of the
- *        model (SA or SST) runs as usual, then the kernels run on the same state and the results are compared with the
- *        host ones. The run continues with the CPU result.
- */
-inline bool CheckTurbRequested() {
-  static const bool requested = [] {
-    const char* env = std::getenv("SU2_GPU_CHECK_TURB");
-    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return requested;
-}
 
 /*! \brief Whether the kernels of the check are also timed (environment variable SU2_GPU_TURB_TIMING, as above). */
 inline bool TurbTimingRequested() {
@@ -325,9 +307,6 @@ class CScalarTurbDevice {
 
   /*! \brief Bytes by kind, see TransferCounters. */
   const TransferCounters& Transfers() const;
-
-  /*! \brief Copy of n values to the staging buffer of a slot (it grows when needed), returns the device pointer. */
-  const double* Stage(Slot slot, const double* host, size_t n);
 
   /*! \brief Whether to time the kernels with CUDA events (adds synchronizations between the launches). */
   void SetTiming(bool on);

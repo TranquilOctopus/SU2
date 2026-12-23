@@ -34,11 +34,6 @@
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include <cstddef>
-#include <cstdlib>
-#include <cstring>
-#include <iomanip>
-#include <iostream>
-#include <string>
 #include <vector>
 
 #include "../../../Common/include/containers/CDeviceMirror.hpp"
@@ -176,64 +171,6 @@ inline void ComputeGradientsGreenGauss(CFlowDeviceData& data, const CGeometryDev
     grad.ToHost();
   } else {
     grad.ToHostRowPrefix(nVarGrad * nDim, nVarStore * nDim);
-  }
-}
-
-/*!
- * @brief Whether the check of the device halo exchange is requested (environment variable SU2_GPU_CHECK_COMMS set to
- *        something other than empty or 0, read once).
- * @details With the check on, the caller keeps a copy of the gradient that the device produced (halo rows received
- *          by the device exchange), then runs the CPU communication on the host gradient, and compares the halo rows
- *          with CheckHaloRows. It costs a copy of the gradient and a CPU exchange per call, so it is off by default.
- */
-inline bool CheckCommsRequested() {
-  static const bool requested = [] {
-    const char* env = std::getenv("SU2_GPU_CHECK_COMMS");
-    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return requested;
-}
-
-/*!
- * @brief Compare, bit for bit, the halo rows that the device exchange produced with those of the CPU exchange. Ends
- *        the run with the details of the first differences if there is any.
- * @param[in] fromDevice - Copy of the host gradient as downloaded from the device.
- * @param[in] fromCpu - The host gradient after the CPU communication.
- * @param[in] nPointDomain - Number of domain points (the halo rows follow).
- * @param[in] nPoint - Number of points.
- * @param[in] pitch - Row length (nVarStore * nDim).
- * @param[in] width - Number of entries per row that the communication handles (nVarGrad * nDim).
- * @param[in] rank - MPI rank, for the messages.
- * @param[in] label - Name of the gradient, for the messages.
- */
-inline void CheckHaloRows(const su2double* fromDevice, const su2double* fromCpu, size_t nPointDomain, size_t nPoint,
-                          size_t pitch, size_t width, int rank, const std::string& label) {
-  static size_t nCalls = 0, nValues = 0;
-  size_t nBad = 0;
-  for (size_t iPoint = nPointDomain; iPoint < nPoint; ++iPoint) {
-    for (size_t j = 0; j < width; ++j) {
-      const size_t k = iPoint * pitch + j;
-      if (std::memcmp(&fromDevice[k], &fromCpu[k], sizeof(su2double)) != 0) {
-        if (nBad < 5) {
-          std::cerr << "SU2_GPU_CHECK_COMMS mismatch (rank " << rank << ", " << label << "): point " << iPoint
-                    << " (halo row " << iPoint - nPointDomain << "), entry " << j << ": device " << std::scientific
-                    << std::setprecision(17) << fromDevice[k] << ", CPU " << fromCpu[k] << std::endl;
-        }
-        ++nBad;
-      }
-    }
-  }
-  ++nCalls;
-  nValues += (nPoint - nPointDomain) * width;
-  if (nBad > 0) {
-    SU2_MPI::Error("The halo rows of the gradient from the device exchange differ from the CPU exchange (" +
-                       std::to_string(nBad) + " values, see above).",
-                   CURRENT_FUNCTION);
-  }
-  if (nCalls <= 2 || nCalls % 200 == 0) {
-    std::cout << "SU2_GPU_CHECK_COMMS rank " << rank << ": " << nCalls << " exchanges checked, " << nValues
-              << " halo values bit-identical to the CPU exchange (last: " << label << ", row length " << pitch
-              << ", exchanged " << width << ")." << std::endl;
   }
 }
 

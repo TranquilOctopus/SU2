@@ -52,6 +52,7 @@
 #include "../../SU2_CFD/include/numerics_simd/flow/edge_view_host.hpp"
 #include "../../SU2_CFD/include/solvers/CFlowStateDevice.hpp"
 #include "../../SU2_CFD/include/solvers/CIncNSSolver.hpp"
+#include "block_diff.hpp"
 
 /*============================================================================================================
  * The kernels do what the host code does, with the same operations in the same order, so the results agree up to the

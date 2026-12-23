@@ -122,7 +122,6 @@ struct CScalarTurbDevice<nVar>::Impl {
   detail::DevBuf<double> wallDist;
   detail::DevBuf<double> solution, gradient, gradRecon, limiter;
   detail::DevBuf<double> vorticity, strain, muT, dt, cflTurb, cflFlow;
-  detail::DevBuf<double> staging[static_cast<size_t>(Slot::NUM_SLOTS)];
 
   detail::DevBuf<double> solutionOld, underRelax;
   detail::DevBuf<double> solutionTimeN, solutionTimeN1; /*!< \brief Dual time stepping, reserved on first upload. */
@@ -181,7 +180,6 @@ struct CScalarTurbDevice<nVar>::Impl {
   size_t BytesUp() const {
     size_t total = node0.Uploaded() + node1.Uploaded() + edgeToLower.Uploaded() + colorEdges.Uploaded() +
                    wallDist.Uploaded() + solution.Uploaded() + cflTurb.Uploaded() + cflFlow.Uploaded();
-    for (const auto& buffer : staging) total += buffer.Uploaded();
     return total;
   }
 
