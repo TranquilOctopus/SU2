@@ -87,7 +87,6 @@ struct CEdgeFluxDevice::Impl {
   std::array<DeviceBuffer, SLOT_NUM_SLOTS> staging;
   DeviceBuffer counter, massFlux, countResult;
   bool resident = false, counterReady = false, neighborsReady = false, outliersReady = false;
-  std::vector<cudaEvent_t> events;
   size_t bytesDown = 0;
 
   size_t BytesUp() const {

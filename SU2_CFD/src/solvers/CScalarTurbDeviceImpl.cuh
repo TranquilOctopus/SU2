@@ -148,33 +148,9 @@ struct CScalarTurbDevice<nVar>::Impl {
   std::vector<std::unique_ptr<GhostMarker>> ghosts;
   std::vector<std::unique_ptr<WallMarker>> walls;
 
-  bool timing = false;
-  KernelTimes times;
-  std::vector<cudaEvent_t> events;
-  cudaEvent_t evStart = nullptr, evStop = nullptr;
   size_t bytesDown = 0;
 
   Impl(const CGeometryDevice& g, const BaseParams& p) : geometry(g), params(p) {}
-
-  ~Impl() {
-    for (auto event : events) cudaEventDestroy(event);
-    if (evStart) cudaEventDestroy(evStart);
-    if (evStop) cudaEventDestroy(evStop);
-  }
-
-  /*--- Runs f, and with the timing on measures it. ---*/
-  template <class F>
-  void Timed(float& ms, F&& f) {
-    if (!timing) {
-      f();
-      return;
-    }
-    gpuErrChk(cudaEventRecord(evStart));
-    f();
-    gpuErrChk(cudaEventRecord(evStop));
-    gpuErrChk(cudaEventSynchronize(evStop));
-    gpuErrChk(cudaEventElapsedTime(&ms, evStart, evStop));
-  }
 
   /*--- Bytes uploaded by the state of the base (the derived classes add theirs). ---*/
   size_t BytesUp() const {
@@ -217,38 +193,18 @@ struct CScalarTurbDevice<nVar>::Impl {
     }
   }
 
-  /*--- One launch per colour (launch(colorEdges, nEdgesOfTheColour)), with the CUDA events of the timing. ---*/
+  /*--- One launch per colour (launch(colorEdges, nEdgesOfTheColour)). ---*/
   template <class Launch>
   void SweepColors(Launch&& launch) {
     const size_t nColor = colorBegin.size() - 1;
-    std::vector<cudaEvent_t>* ev = nullptr;
-    if (timing) {
-      while (events.size() < nColor + 1) {
-        cudaEvent_t event;
-        gpuErrChk(cudaEventCreate(&event));
-        events.push_back(event);
-      }
-      ev = &events;
-    }
-
     const uint32_t* edges = colorEdges.Get();
-    if (ev) gpuErrChk(cudaEventRecord((*ev)[0]));
     for (size_t iColor = 0; iColor < nColor; ++iColor) {
       const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
       if (n > 0) launch(edges + colorBegin[iColor], n);
-      if (ev) gpuErrChk(cudaEventRecord((*ev)[iColor + 1]));
     }
     gpuErrChk(cudaGetLastError());
     gpuErrChk(cudaDeviceSynchronize());
     gpuErrChk(cudaGetLastError());
-
-    if (timing) {
-      times.perColor.resize(nColor);
-      for (size_t iColor = 0; iColor < nColor; ++iColor) {
-        gpuErrChk(cudaEventElapsedTime(&times.perColor[iColor], events[iColor], events[iColor + 1]));
-      }
-      gpuErrChk(cudaEventElapsedTime(&times.edge, events[0], events[nColor]));
-    }
   }
 };
 

@@ -549,17 +549,14 @@ __global__ void IncEdgeAssemblyKernel(IncKernelArgs a, const uint32_t* __restric
 }
 
 template <int nDim, bool kCentered>
-void LaunchIncColors(const IncKernelArgs& args, const uint32_t* colorEdges, const std::vector<size_t>& colorBegin,
-                     std::vector<cudaEvent_t>* events) {
+void LaunchIncColors(const IncKernelArgs& args, const uint32_t* colorEdges, const std::vector<size_t>& colorBegin) {
   const size_t nColor = colorBegin.size() - 1;
-  if (events) gpuErrChk(cudaEventRecord((*events)[0]));
   for (size_t iColor = 0; iColor < nColor; ++iColor) {
     const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
     if (n > 0) {
       const unsigned blocks = static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE);
       IncEdgeAssemblyKernel<nDim, kCentered><<<blocks, BLOCK_SIZE>>>(args, colorEdges + colorBegin[iColor], n);
     }
-    if (events) gpuErrChk(cudaEventRecord((*events)[iColor + 1]));
   }
   gpuErrChk(cudaGetLastError());
 }
@@ -568,8 +565,7 @@ void LaunchIncColors(const IncKernelArgs& args, const uint32_t* colorEdges, cons
 
 bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, double umusclRamp,
                                  const ef::FlowView& deviceView, const ef::FlowView& hostView,
-                                 const AssemblyTargets& targets, ClearMode clear, double* edgeMassFlux,
-                                 EdgeFluxTiming* timing) {
+                                 const AssemblyTargets& targets, ClearMode clear, double* edgeMassFlux) {
   if (setup.nDim != 2 && setup.nDim != 3) return false;
   auto& s = *impl;
   const size_t nPoint = s.nPoint, nEdge = s.nEdge, nVar = setup.nDim + 2;
@@ -656,23 +652,13 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
                      dMassFlux};
 
   const size_t nColor = NumColors();
-  std::vector<cudaEvent_t>* events = nullptr;
-  if (timing != nullptr) {
-    while (s.events.size() < nColor + 1) {
-      cudaEvent_t event;
-      gpuErrChk(cudaEventCreate(&event));
-      s.events.push_back(event);
-    }
-    events = &s.events;
-  }
-
   const uint32_t* colorEdges = s.colorEdges.Get<uint32_t>();
   if (setup.scheme == ef::IncFluxScheme::FDS) {
-    if (setup.nDim == 2) LaunchIncColors<2, false>(args, colorEdges, s.colorBegin, events);
-    else LaunchIncColors<3, false>(args, colorEdges, s.colorBegin, events);
+    if (setup.nDim == 2) LaunchIncColors<2, false>(args, colorEdges, s.colorBegin);
+    else LaunchIncColors<3, false>(args, colorEdges, s.colorBegin);
   } else {
-    if (setup.nDim == 2) LaunchIncColors<2, true>(args, colorEdges, s.colorBegin, events);
-    else LaunchIncColors<3, true>(args, colorEdges, s.colorBegin, events);
+    if (setup.nDim == 2) LaunchIncColors<2, true>(args, colorEdges, s.colorBegin);
+    else LaunchIncColors<3, true>(args, colorEdges, s.colorBegin);
   }
 
   /*--- Results to the host. The copies wait for the kernels (same stream). ---*/
@@ -687,13 +673,6 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
   gpuErrChk(cudaDeviceSynchronize());
   gpuErrChk(cudaGetLastError());
 
-  if (timing != nullptr) {
-    timing->perColor.resize(nColor);
-    for (size_t iColor = 0; iColor < nColor; ++iColor) {
-      gpuErrChk(cudaEventElapsedTime(&timing->perColor[iColor], s.events[iColor], s.events[iColor + 1]));
-    }
-    gpuErrChk(cudaEventElapsedTime(&timing->total, s.events[0], s.events[nColor]));
-  }
   return true;
 }
 

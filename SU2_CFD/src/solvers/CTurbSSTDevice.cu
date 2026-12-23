@@ -385,24 +385,20 @@ void CTurbSSTDevice::ComputeBlending(const FlowInputs& flow) {
                  flow.primitives.ptr, flow.primitives.ld, s.wallDist.Get(), sst->setup.sigma_om2,
                  sst->setup.source.beta_star, sst->setup.source.prod_lim_const, sst->F1.Get(), sst->F2.Get(),
                  sst->CDkw.Get()};
-  s.Timed(s.times.blending, [&] {
-    BlendingKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(a);
-    gpuErrChk(cudaGetLastError());
-    gpuErrChk(cudaDeviceSynchronize());
-  });
+  BlendingKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(a);
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
 }
 
 void CTurbSSTDevice::ComputeEddyViscosity(const FlowInputs& flow) {
   auto& s = *impl;
   if (s.nPoint == 0) return;
-  s.Timed(s.times.eddyViscosity, [&] {
-    EddyViscosityKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(sst->setup.v1994, sst->setup.source.a1, s.nPoint, s.idx,
-                                                             flow.primitives.ptr, flow.primitives.ld, s.solution.Get(),
-                                                             s.vorticity.Get(), s.strain.Get(), sst->F2.Get(),
-                                                             s.muT.Get());
-    gpuErrChk(cudaGetLastError());
-    gpuErrChk(cudaDeviceSynchronize());
-  });
+  EddyViscosityKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(sst->setup.v1994, sst->setup.source.a1, s.nPoint, s.idx,
+                                                           flow.primitives.ptr, flow.primitives.ld, s.solution.Get(),
+                                                           s.vorticity.Get(), s.strain.Get(), sst->F2.Get(),
+                                                           s.muT.Get());
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
 }
 
 bool CTurbSSTDevice::ComputeEdgeResidual(const FlowInputs& flow, const EdgeInputs& edge,
@@ -461,11 +457,9 @@ void CTurbSSTDevice::ComputeSourceResidual(const FlowInputs& flow, bool implicit
   SourceArgs a{sst->setup.source, sst->setup.v1994, sst->setup.sustaining, implicit, s.nPointDomain, s.idx,
                s.solution.Get(), flow.primitives.ptr, flow.primitives.ld, s.wallDist.Get(), s.strain.Get(),
                sst->F1.Get(), geom.volume, targets.residual, targets.diagonal};
-  s.Timed(s.times.source, [&] {
-    SourceKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(a);
-    gpuErrChk(cudaGetLastError());
-    gpuErrChk(cudaDeviceSynchronize());
-  });
+  SourceKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(a);
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
 }
 
 void CTurbSSTDevice::ApplyGhostFlux(size_t iMarker, const FlowInputs& flow, const EdgeInputs& edge,

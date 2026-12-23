@@ -53,9 +53,6 @@ private:
    * to respect. */
   std::unique_ptr<sa_gpu::CTurbSADevice> deviceSA;
 
-  /*!< \brief Milliseconds of the gradient and of the limiter of the last ResidualOnDevice (SU2_GPU_TURB_TIMING). */
-  double deviceStageMs[2] = {0.0, 0.0};
-
   /*!
    * \brief Whether the kernels of the device can run this problem, and if not why (what the kernels do not have).
    */

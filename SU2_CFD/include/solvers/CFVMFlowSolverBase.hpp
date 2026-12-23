@@ -30,8 +30,6 @@
 
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
-#include "../../../Common/include/toolboxes/CMGProfile.hpp"
-#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 #include "../gradients/computeGradientsGreenGaussGPU.hpp"
 #include "../gradients/computeGradientsLeastSquaresGPU.hpp"
 #include "../limiters/computeLimitersGPU.hpp"
@@ -372,12 +370,11 @@ class CFVMFlowSolverBase : public CSolver {
    * \param[in] config - Definition of the problem.
    * \param[in] clear - What to set to zero on the device before the edges are added.
    * \param[in,out] counters - The counters of the non-physical reconstructions (nEdge values) of the variables.
-   * \param[out] timing - Optional, kernel timings.
    * \return False, without doing anything, if the numerics, the scheme or the state of the device are not supported
    *         (not the finest grid, no device matrix for the implicit scheme, quantized matrix, real gas, UQ).
    */
   bool EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config, ef_device::ClearMode clear,
-                              int8_t* counters, ef_device::EdgeFluxTiming* timing = nullptr);
+                              int8_t* counters);
 
   /*!
    * \brief CUDA_OFFLOAD= (FLUXES): the edge loop of EdgeFluxResidual on the device, in place of the one of the CPU.

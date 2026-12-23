@@ -534,26 +534,22 @@ void CTurbSADevice::ComputeSourceResidual(const FlowInputs& flow, bool implicit,
     a.dist = sa->lengthScale.Get();
     a.roughness = sa->zeroRoughness.Get();
   }
-  s.Timed(s.times.source, [&] {
-    if (sa->setup.ft2) {
-      DispatchSource<detail::ft2::Nonzero>(sa->setup.variant, a);
-    } else {
-      DispatchSource<detail::ft2::Zero>(sa->setup.variant, a);
-    }
-    gpuErrChk(cudaDeviceSynchronize());
-  });
+  if (sa->setup.ft2) {
+    DispatchSource<detail::ft2::Nonzero>(sa->setup.variant, a);
+  } else {
+    DispatchSource<detail::ft2::Zero>(sa->setup.variant, a);
+  }
+  gpuErrChk(cudaDeviceSynchronize());
 }
 
 void CTurbSADevice::ComputeEddyViscosity(const FlowInputs& flow) {
   auto& s = *impl;
   if (s.nPoint == 0) return;
-  s.Timed(s.times.eddyViscosity, [&] {
-    EddyViscosityKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(sa->setup.sa.negativeSA, s.nPoint, s.idx,
-                                                             flow.primitives.ptr, flow.primitives.ld, s.solution.Get(),
-                                                             sa->roughness.Get(), s.wallDist.Get(), s.muT.Get());
-    gpuErrChk(cudaGetLastError());
-    gpuErrChk(cudaDeviceSynchronize());
-  });
+  EddyViscosityKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(sa->setup.sa.negativeSA, s.nPoint, s.idx,
+                                                           flow.primitives.ptr, flow.primitives.ld, s.solution.Get(),
+                                                           sa->roughness.Get(), s.wallDist.Get(), s.muT.Get());
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
 }
 
 void CTurbSADevice::ApplyGhostFlux(size_t iMarker, const FlowInputs& flow, const EdgeInputs& edge,

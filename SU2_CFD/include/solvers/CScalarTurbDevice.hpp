@@ -3,7 +3,7 @@
  * \brief Model independent part of the device state of the turbulence models on the finest grid: the solution and the
  *        old solution of nVar equations, the gradients and the limiter, the vorticity and strain rate of the flow, the
  *        eddy viscosity, the local time step, the ghost and wall markers, the linear system preparation (Vol/dt and the
- *        right hand side), the residual norms and the clipped, under-relaxed update, the transfers and the timing.
+ *        right hand side), the residual norms and the clipped, under-relaxed update and the transfers.
  * \details CTurbSADevice (nVar = 1, sa_gpu) and CTurbSSTDevice (nVar = 2, sst_gpu) derive from it and add the kernels of
  *          their model (edge flux, source, blending functions, eddy viscosity, boundary fluxes). The data layout is the
  *          one of the host containers: the solution is nPoint x nVar, the gradient nPoint x nVar x nDim, the residual
@@ -48,8 +48,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -118,13 +116,6 @@ struct DualTimeInputs {
   size_t historyStride = 1;        /*!< \brief Distance between two points in densityN and densityN1. */
 };
 
-/*! \brief Milliseconds of the kernels of the last calls (CUDA events), see CScalarTurbDevice::SetTiming. */
-struct KernelTimes {
-  float vorticityStrain = 0.0f, blending = 0.0f, edge = 0.0f, source = 0.0f, eddyViscosity = 0.0f, timeStep = 0.0f,
-        diagonal = 0.0f;
-  std::vector<float> perColor;  /*!< \brief Milliseconds of each colour of the last edge sweep. */
-};
-
 /*! \brief What the model independent kernels need to know of the problem. */
 struct BaseParams {
   unsigned nDim = 3;              /*!< \brief 2 or 3. */
@@ -151,15 +142,6 @@ struct UpdateOptions {
 
 /*! \brief Copy of device memory to the host (synchronous). */
 void DownloadArray(void* host, const void* device, size_t bytes);
-
-/*! \brief Whether the kernels of the check are also timed (environment variable SU2_GPU_TURB_TIMING, as above). */
-inline bool TurbTimingRequested() {
-  static const bool requested = [] {
-    const char* env = std::getenv("SU2_GPU_TURB_TIMING");
-    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return requested;
-}
 
 /*!
  * \class CScalarTurbDevice
@@ -307,10 +289,6 @@ class CScalarTurbDevice {
 
   /*! \brief Bytes by kind, see TransferCounters. */
   const TransferCounters& Transfers() const;
-
-  /*! \brief Whether to time the kernels with CUDA events (adds synchronizations between the launches). */
-  void SetTiming(bool on);
-  const KernelTimes& Times() const;
 
   /*! \brief Bytes copied host to device and device to host since the creation (of the state of this class). */
   size_t BytesUploaded() const;

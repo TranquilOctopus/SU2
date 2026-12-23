@@ -66,10 +66,8 @@ using turb_gpu::DownloadArray;
 using turb_gpu::EdgeInputs;
 using turb_gpu::FlowInputs;
 using turb_gpu::GhostKind;
-using turb_gpu::KernelTimes;
 using turb_gpu::ResidualNorm;
 using turb_gpu::TransferCounters;
-using turb_gpu::TurbTimingRequested;
 
 /*! \brief Variants of the SA source that have a kernel (the policies of CSourceBase_TurbSA). */
 enum class Variant { BASELINE, NEGATIVE, EDWARDS };

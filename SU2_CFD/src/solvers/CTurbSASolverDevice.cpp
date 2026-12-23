@@ -26,7 +26,6 @@
  */
 
 #include "../../include/solvers/CTurbSASolver.hpp"
-#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
@@ -117,7 +116,6 @@ void CTurbSASolver::InitDeviceSA(const CGeometry* geometry, const CConfig* confi
   deviceSA.reset(new sa_gpu::CTurbSADevice(geometry->GetDevice(config), setup, nEdge, geometry->edges->GetNodePtr(0),
                                            geometry->edges->GetNodePtr(1), edgeToLower, colors, wallDistance.data(),
                                            roughness.data(), config->GetReconstructionGradientRequired()));
-  deviceSA->SetTiming(sa_gpu::TurbTimingRequested());
   if (config->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES) {
     sa_des::Params des;
     des.kind = config->GetKind_HybridRANSLES();
@@ -130,7 +128,6 @@ void CTurbSASolver::InitDeviceSA(const CGeometry* geometry, const CConfig* confi
     }
     deviceSA->EnableDES(des, maxLength.data());
   }
-  StartupProfile::Mark("SA device setup");
 
   if (rank == MASTER_NODE) {
     std::cout << "CUDA kernels of the SA model: " << deviceSA->NumColors() << " edge colors"

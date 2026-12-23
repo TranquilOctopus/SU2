@@ -38,7 +38,6 @@
 #include <stdexcept>
 #include <type_traits>
 
-#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 #include "../../include/numerics/flow/vorticity_strain.hpp"
 #include "../../include/variables/CEulerVariable.hpp"
 #include "../../include/variables/CIncEulerVariable.hpp"
@@ -353,9 +352,7 @@ CScalarTurbDevice<nVar>::CScalarTurbDevice(const CGeometryDevice& geometry, cons
                                 : detail::MakePrimIdx<CEulerVariable::CIndices<unsigned short>>(params.nDim);
 
   /*--- Maps and colours, once: the colouring of the flow kernel. ---*/
-  StartupProfile::Mark("Turbulence device: begin");
   auto coloring = ef_device::BuildEdgeColoring(s.nPoint, nEdge, node0, node1, colors);
-  StartupProfile::Mark("Turbulence device: colouring");
   s.rebuilt = coloring.rebuilt;
   s.colorBegin = std::move(coloring.begin);
   s.node0.Upload(node0, nEdge);
@@ -389,8 +386,6 @@ CScalarTurbDevice<nVar>::CScalarTurbDevice(const CGeometryDevice& geometry, cons
   const std::vector<double> ones(s.nPoint, 1.0);
   s.underRelax.Upload(ones.data(), s.nPoint);
 
-  gpuErrChk(cudaEventCreate(&s.evStart));
-  gpuErrChk(cudaEventCreate(&s.evStop));
 }
 
 template <unsigned nVar>
@@ -538,14 +533,6 @@ const double* CScalarTurbDevice<nVar>::UnderRelaxation() const {
 }
 
 template <unsigned nVar>
-void CScalarTurbDevice<nVar>::SetTiming(bool on) {
-  impl->timing = on;
-}
-template <unsigned nVar>
-const KernelTimes& CScalarTurbDevice<nVar>::Times() const {
-  return impl->times;
-}
-template <unsigned nVar>
 size_t CScalarTurbDevice<nVar>::BytesUploaded() const {
   return impl->BytesUp();
 }
@@ -562,23 +549,19 @@ void CScalarTurbDevice<nVar>::ComputeVorticityStrain(const FlowInputs& flow) {
   VorticityArgs a{static_cast<unsigned short>(s.nDim), s.params.axisymmetric, s.nPoint, flow.gradPrim.ptr,
                   flow.gradPrim.ld, s.idx, flow.primitives.ptr, flow.primitives.ld, geom.coord, geom.coordLd,
                   s.vorticity.Get(), s.strain.Get()};
-  s.Timed(s.times.vorticityStrain, [&] {
-    VorticityStrainKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(a);
-    gpuErrChk(cudaGetLastError());
-    gpuErrChk(cudaDeviceSynchronize());
-  });
+  VorticityStrainKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(a);
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
 }
 
 template <unsigned nVar>
 void CScalarTurbDevice<nVar>::ComputeTimeStep(const FlowInputs& flow) {
   auto& s = *impl;
   if (s.nPointDomain == 0) return;
-  s.Timed(s.times.timeStep, [&] {
-    TimeStepKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, s.cflTurb.Get(), s.cflFlow.Get(),
-                                                              flow.deltaTime, s.dt.Get());
-    gpuErrChk(cudaGetLastError());
-    gpuErrChk(cudaDeviceSynchronize());
-  });
+  TimeStepKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, s.cflTurb.Get(), s.cflFlow.Get(),
+                                                            flow.deltaTime, s.dt.Get());
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
 }
 
 template <unsigned nVar>
@@ -586,12 +569,10 @@ void CScalarTurbDevice<nVar>::AddVolumeOverTimeStep(su2mixedfloat* diagonal, dou
   auto& s = *impl;
   if (s.nPointDomain == 0) return;
   const auto geom = s.geometry.GetGeomView();
-  s.Timed(s.times.diagonal, [&] {
-    VolumeOverDtKernel<nVar><<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, s.dt.Get(), geom.volume,
-                                                                        geom.periodicVolume, diagonal, residual);
-    gpuErrChk(cudaGetLastError());
-    gpuErrChk(cudaDeviceSynchronize());
-  });
+  VolumeOverDtKernel<nVar><<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, s.dt.Get(), geom.volume,
+                                                                      geom.periodicVolume, diagonal, residual);
+  gpuErrChk(cudaGetLastError());
+  gpuErrChk(cudaDeviceSynchronize());
 }
 
 template <unsigned nVar>

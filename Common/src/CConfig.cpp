@@ -30,7 +30,6 @@
 #include <limits>
 
 #include "../include/CConfig.hpp"
-#include "../include/toolboxes/CStartupProfile.hpp"
 #include "../include/linear_algebra/CSysVector.hpp"
 #undef ENABLE_MAPS
 
@@ -3729,7 +3728,6 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
   const bool linearSystems = (val_software == SU2_COMPONENT::SU2_CFD) || (val_software == SU2_COMPONENT::SU2_DEF) ||
                              (val_software == SU2_COMPONENT::SU2_DOT);
   if (Enable_Cuda && linearSystems) SelectCudaDeviceForRank(true);
-  StartupProfile::Mark("CUDA device selected (config)");
 #endif
 
   /*--- nvcc cannot compile the CoDiPack types, so the kernels are only built into the primal

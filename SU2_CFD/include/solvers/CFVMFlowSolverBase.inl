@@ -830,10 +830,7 @@ template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::ImplicitEulerOnDevice(CGeometry* geometry, CConfig* config) {
   SU2_ZONE_SCOPED
 
-  {
-    mgprof::Scope profScope(mgprof::IMPL_PREP);
-    PrepareImplicitOnDevice(geometry, config);
-  }
+  PrepareImplicitOnDevice(geometry, config);
 
   /*--- The right hand side and the initial guess are on the device, and the solution stays there. ---*/
   SU2_OMP_SAFE_GLOBAL_ACCESS(System.SetDeviceResident(true);)
@@ -902,10 +899,7 @@ void CFVMFlowSolverBase<V, R>::ImplicitEuler_Iteration(CGeometry *geometry, CSol
   }
 #endif
 
-  {
-    mgprof::Scope profScope(mgprof::IMPL_PREP);
-    PrepareImplicitIteration(geometry, nullptr, config);
-  }
+  PrepareImplicitIteration(geometry, nullptr, config);
 
   /*--- Solve or smooth the linear system. ---*/
 
@@ -1956,8 +1950,7 @@ void CFVMFlowSolverBase<V, R>::EdgeFluxResidual(const CGeometry *geometry,
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 template <class V, ENUM_REGIME R>
 bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry, const CConfig* config,
-                                                      ef_device::ClearMode clear, int8_t* counters,
-                                                      ef_device::EdgeFluxTiming* timing) {
+                                                      ef_device::ClearMode clear, int8_t* counters) {
   constexpr bool incompressible = (R == ENUM_REGIME::INCOMPRESSIBLE);
 
   /*--- What the CPU numerics do, as data: the compressible numerics describe themselves, the incompressible ones are
@@ -2092,7 +2085,6 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     edgeFluxDevice.reset(new ef_device::CEdgeFluxDevice(geometry->GetnPoint(), geometry->GetnEdge(),
                                                         geometry->edges->GetNodePtr(0), geometry->edges->GetNodePtr(1),
                                                         edgeToLower, colors));
-    StartupProfile::Mark("flow edge kernel setup");
     if (rank == MASTER_NODE) {
       std::cout << "CUDA edge kernel of the flow: " << edgeFluxDevice->NumColors() << " colors"
                 << (edgeFluxDevice->ColoringRebuilt() ? " (rebuilt, the coloring of the host was not usable)." : ".")
@@ -2170,10 +2162,10 @@ bool CFVMFlowSolverBase<V, R>::EdgeFluxResidualDevice(const CGeometry* geometry,
     if (!useLimiter) hostView.limiter = {};
     if (!useGradPrim) hostView.gradPrim = {};
     return edgeFluxDevice->ComputeInc(incSetup, implicit, SU2_TYPE::GetValue(umusclRamp), deviceView, hostView,
-                                      targets, clear, massFlux, timing);
+                                      targets, clear, massFlux);
   }
 
-  return edgeFluxDevice->Compute(setup, implicit, umusclRamp, deviceView, hostView, targets, clear, massFlux, timing);
+  return edgeFluxDevice->Compute(setup, implicit, umusclRamp, deviceView, hostView, targets, clear, massFlux);
 }
 
 template <class V, ENUM_REGIME R>
@@ -2255,7 +2247,6 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
                                     SU2_TYPE::GetValue(config->GetModVel_FreeStream() / config->GetRefLength()),
                                     wallDistance.data(), maxLength.data());
   }
-  StartupProfile::Mark("flow state on the device");
   /*--- The explicit schemes have no matrix. ---*/
   if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) Jacobian.SetBoundaryJoin(projected, deleted, added);
 

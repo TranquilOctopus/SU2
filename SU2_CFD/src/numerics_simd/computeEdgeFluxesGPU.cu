@@ -42,7 +42,6 @@
 #include <string>
 
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
-#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 #include "../../include/gradients/greenGaussPoint.hpp"
 #include "../../include/numerics_simd/flow/convection/upwind_flux.hpp"
 #include "../../include/numerics_simd/flow/convection/centered_flux.hpp"
@@ -214,17 +213,14 @@ std::vector<std::vector<uint32_t>> GreedyColoring(size_t nPoint, size_t nEdge, c
 }
 
 template <size_t nDim, class Flux, class Terms, EdgeFamily Family>
-void LaunchColors(const KernelArgs& args, const uint32_t* colorEdges, const std::vector<size_t>& colorBegin,
-                  std::vector<cudaEvent_t>* events) {
+void LaunchColors(const KernelArgs& args, const uint32_t* colorEdges, const std::vector<size_t>& colorBegin) {
   const size_t nColor = colorBegin.size() - 1;
-  if (events) gpuErrChk(cudaEventRecord((*events)[0]));
   for (size_t iColor = 0; iColor < nColor; ++iColor) {
     const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
     if (n > 0) {
       const unsigned blocks = static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE);
       EdgeAssemblyKernel<nDim, Flux, Terms, Family><<<blocks, BLOCK_SIZE>>>(args, colorEdges + colorBegin[iColor], n);
     }
-    if (events) gpuErrChk(cudaEventRecord((*events)[iColor + 1]));
   }
   gpuErrChk(cudaGetLastError());
 }
@@ -232,43 +228,41 @@ void LaunchColors(const KernelArgs& args, const uint32_t* colorEdges, const std:
 /*--- With or without the viscous terms. ---*/
 template <size_t nDim, class Flux, EdgeFamily Family>
 void LaunchScheme(const ef::EdgeKernelSetup& setup, const KernelArgs& args, const uint32_t* colorEdges,
-                  const std::vector<size_t>& colorBegin, std::vector<cudaEvent_t>* events) {
+                  const std::vector<size_t>& colorBegin) {
   if (setup.viscous) {
-    LaunchColors<nDim, Flux, ViscousTerms<nDim>, Family>(args, colorEdges, colorBegin, events);
+    LaunchColors<nDim, Flux, ViscousTerms<nDim>, Family>(args, colorEdges, colorBegin);
   } else {
-    LaunchColors<nDim, Flux, ef::NoViscousTerms<nDim>, Family>(args, colorEdges, colorBegin, events);
+    LaunchColors<nDim, Flux, ef::NoViscousTerms<nDim>, Family>(args, colorEdges, colorBegin);
   }
 }
 
 template <size_t nDim>
 void Dispatch(const ef::EdgeKernelSetup& setup, const KernelArgs& args, const uint32_t* colorEdges,
-              const std::vector<size_t>& colorBegin, std::vector<cudaEvent_t>* events) {
+              const std::vector<size_t>& colorBegin) {
   switch (setup.scheme) {
     case ef::FluxScheme::ROE:
-      LaunchScheme<nDim, ef::RoeFlux<nDim>, EdgeFamily::UPWIND>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::RoeFlux<nDim>, EdgeFamily::UPWIND>(setup, args, colorEdges, colorBegin);
       break;
     case ef::FluxScheme::MSW:
-      LaunchScheme<nDim, ef::MSWFlux<nDim>, EdgeFamily::UPWIND>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::MSWFlux<nDim>, EdgeFamily::UPWIND>(setup, args, colorEdges, colorBegin);
       break;
     case ef::FluxScheme::JST:
-      LaunchScheme<nDim, ef::JSTFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::JSTFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin);
       break;
     case ef::FluxScheme::JST_KE:
-      LaunchScheme<nDim, ef::JSTkeFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::JSTkeFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin);
       break;
     case ef::FluxScheme::JST_MAT:
-      LaunchScheme<nDim, ef::JSTmatFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::JSTmatFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin);
       break;
     case ef::FluxScheme::LAX:
-      LaunchScheme<nDim, ef::LaxFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin, events);
+      LaunchScheme<nDim, ef::LaxFlux<nDim>, EdgeFamily::CENTERED>(setup, args, colorEdges, colorBegin);
       break;
     case ef::FluxScheme::SLAU:
-      LaunchScheme<nDim, ef::SLAUFlux<nDim, false>, EdgeFamily::SCALAR_UPWIND>(setup, args, colorEdges, colorBegin,
-                                                                                events);
+      LaunchScheme<nDim, ef::SLAUFlux<nDim, false>, EdgeFamily::SCALAR_UPWIND>(setup, args, colorEdges, colorBegin);
       break;
     case ef::FluxScheme::SLAU2:
-      LaunchScheme<nDim, ef::SLAUFlux<nDim, true>, EdgeFamily::SCALAR_UPWIND>(setup, args, colorEdges, colorBegin,
-                                                                               events);
+      LaunchScheme<nDim, ef::SLAUFlux<nDim, true>, EdgeFamily::SCALAR_UPWIND>(setup, args, colorEdges, colorBegin);
       break;
     default:
       break;
@@ -303,11 +297,8 @@ CEdgeFluxDevice::CEdgeFluxDevice(size_t nPoint, size_t nEdge, const unsigned lon
   impl->nPoint = nPoint;
   impl->nEdge = nEdge;
 
-  StartupProfile::Region profRegion("CEdgeFluxDevice construction");
   /*--- The colouring of the host, in the order it has, or ours. ---*/
-  StartupProfile::Mark("edge flux device: begin");
   auto coloring = BuildEdgeColoring(nPoint, nEdge, node0, node1, colors);
-  StartupProfile::Mark("edge flux device: colouring");
   impl->rebuilt = coloring.rebuilt;
   impl->colorBegin = std::move(coloring.begin);
   const auto& concatenated = coloring.edges;
@@ -318,9 +309,7 @@ CEdgeFluxDevice::CEdgeFluxDevice(size_t nPoint, size_t nEdge, const unsigned lon
   impl->colorEdges.Upload(concatenated.data(), concatenated.size());
 }
 
-CEdgeFluxDevice::~CEdgeFluxDevice() {
-  for (auto event : impl->events) cudaEventDestroy(event);
-}
+CEdgeFluxDevice::~CEdgeFluxDevice() = default;
 
 size_t CEdgeFluxDevice::NumColors() const { return impl->colorBegin.size() - 1; }
 
@@ -388,8 +377,7 @@ bool CEdgeFluxDevice::HasKernel(const ef::EdgeKernelSetup& setup) {
 
 bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, double umusclRamp,
                               const ef::FlowView& deviceView, const ef::FlowView& hostView,
-                              const AssemblyTargets& targets, ClearMode clear, double* edgeMassFlux,
-                              EdgeFluxTiming* timing) {
+                              const AssemblyTargets& targets, ClearMode clear, double* edgeMassFlux) {
   if (!HasKernel(setup)) return false;
   auto& s = *impl;
   const size_t nPoint = s.nPoint, nEdge = s.nEdge, nVar = setup.nDim + 2;
@@ -481,20 +469,10 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
 
   /*--- Launch, one kernel per colour. ---*/
   const size_t nColor = NumColors();
-  std::vector<cudaEvent_t>* events = nullptr;
-  if (timing != nullptr) {
-    while (s.events.size() < nColor + 1) {
-      cudaEvent_t event;
-      gpuErrChk(cudaEventCreate(&event));
-      s.events.push_back(event);
-    }
-    events = &s.events;
-  }
-
   if (setup.nDim == 2) {
-    Dispatch<2>(setup, args, s.colorEdges.Get<uint32_t>(), s.colorBegin, events);
+    Dispatch<2>(setup, args, s.colorEdges.Get<uint32_t>(), s.colorBegin);
   } else {
-    Dispatch<3>(setup, args, s.colorEdges.Get<uint32_t>(), s.colorBegin, events);
+    Dispatch<3>(setup, args, s.colorEdges.Get<uint32_t>(), s.colorBegin);
   }
 
   /*--- Results to the host. The copies wait for the kernels (same stream). ---*/
@@ -509,13 +487,6 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
   gpuErrChk(cudaDeviceSynchronize());
   gpuErrChk(cudaGetLastError());
 
-  if (timing != nullptr) {
-    timing->perColor.resize(nColor);
-    for (size_t iColor = 0; iColor < nColor; ++iColor) {
-      gpuErrChk(cudaEventElapsedTime(&timing->perColor[iColor], s.events[iColor], s.events[iColor + 1]));
-    }
-    gpuErrChk(cudaEventElapsedTime(&timing->total, s.events[0], s.events[nColor]));
-  }
   return true;
 }
 

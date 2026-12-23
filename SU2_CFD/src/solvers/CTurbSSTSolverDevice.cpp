@@ -26,7 +26,6 @@
  */
 
 #include "../../include/solvers/CTurbSSTSolver.hpp"
-#include "../../../Common/include/toolboxes/CStartupProfile.hpp"
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
@@ -111,8 +110,6 @@ void CTurbSSTSolver::InitDeviceSST(const CGeometry* geometry, const CConfig* con
   deviceSST.reset(new sst_gpu::CTurbSSTDevice(geometry->GetDevice(config), setup, nEdge, geometry->edges->GetNodePtr(0),
                                               geometry->edges->GetNodePtr(1), edgeToLower, colors,
                                               wallDistance.data(), config->GetReconstructionGradientRequired()));
-  deviceSST->SetTiming(turb_gpu::TurbTimingRequested());
-  StartupProfile::Mark("SST device setup");
 
   if (rank == MASTER_NODE) {
     std::cout << "CUDA kernels of the SST model: " << deviceSST->NumColors() << " edge colors"

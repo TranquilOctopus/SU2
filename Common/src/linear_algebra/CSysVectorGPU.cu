@@ -33,9 +33,7 @@
 #include "../../include/linear_algebra/GPUComms.cuh"
 #include <algorithm>
 #include <cstdlib>
-#include "../../include/toolboxes/CStartupProfile.hpp"
 #include <iostream>
-#include <chrono>
 #include <memory>
 #include <string>
 #include <thread>
@@ -912,22 +910,16 @@ namespace {
  */
 struct CudaContextThread {
   std::thread thread;
-  double ms = 0.0;
   void Start() {
     thread = std::thread([this] {
-      const auto t0 = std::chrono::steady_clock::now();
       /*--- Errors are not handled here: they come back to the main thread at its first CUDA call. ---*/
       (void)cudaSetDevice(0);
       (void)cudaFree(nullptr);
-      ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     });
   }
   void Join() {
     if (!thread.joinable()) return;
     thread.join();
-    if (StartupProfile::Enabled()) {
-      std::cout << "STARTUP_PROF CUDA context created in the helper thread: " << ms << " ms" << std::endl;
-    }
   }
   ~CudaContextThread() { Join(); }
 };
@@ -951,10 +943,8 @@ void SelectCudaDeviceForRank(bool allowCollectives) {
   }
   done = true;
 
-  StartupProfile::Mark("SelectCudaDeviceForRank: begin");
   int deviceCount = 0;
   const auto err = cudaGetDeviceCount(&deviceCount);
-  StartupProfile::Mark("SelectCudaDeviceForRank: cudaGetDeviceCount");
   if (err != cudaSuccess || deviceCount == 0) {
     SU2_MPI::Error(std::string("ENABLE_CUDA= YES (or a CUDA build) but no CUDA device is visible to this rank (") +
                        cudaGetErrorString(err) + "). Check CUDA_VISIBLE_DEVICES and the job's GPU allocation.",
@@ -990,7 +980,6 @@ void SelectCudaDeviceForRank(bool allowCollectives) {
   }
 #endif
 
-  StartupProfile::Mark("SelectCudaDeviceForRank: local rank");
   const char* contextThreadEnv = std::getenv("SU2_GPU_CONTEXT_THREAD");
   const bool contextThread = allowCollectives && localRank % deviceCount == 0 &&
                              (contextThreadEnv == nullptr || contextThreadEnv[0] != '0');
@@ -1000,7 +989,6 @@ void SelectCudaDeviceForRank(bool allowCollectives) {
   } else {
     gpuErrChk(cudaSetDevice(localRank % deviceCount));
   }
-  StartupProfile::Mark("SelectCudaDeviceForRank: device selected");
 
   /*--- Summary, needs collectives so it is only done when they are allowed. ---*/
   if (allowCollectives) {

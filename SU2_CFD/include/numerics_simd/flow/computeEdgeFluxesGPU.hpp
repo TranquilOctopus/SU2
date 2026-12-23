@@ -99,14 +99,6 @@ enum class ClearMode {
 };
 
 /*!
- * \brief Timings of the kernels of a call (CUDA events).
- */
-struct EdgeFluxTiming {
-  float total = 0.0f;                 /*!< \brief Milliseconds from the first to the last launch. */
-  std::vector<float> perColor;        /*!< \brief Milliseconds of each colour. */
-};
-
-/*!
  * \class CEdgeFluxDevice
  * \brief Device state of the edge kernel for the finest grid of one rank: the edge to point and edge to L block maps
  *        (built once), the colours, and the staging buffers of the data that is not (yet) on the device.
@@ -177,12 +169,11 @@ class CEdgeFluxDevice {
    * \param[in] targets - Where to assemble to. The matrix arrays are needed only if implicit.
    * \param[in] clear - What to set to zero first.
    * \param[out] edgeMassFlux - Optional, host array of nEdge values that receives the density flux of every edge.
-   * \param[out] timing - Optional, kernel timings (adds synchronizations between the launches).
    * \return False, without doing anything, for what has no kernel.
    */
   bool Compute(const ef::EdgeKernelSetup& setup, bool implicit, double umusclRamp, const ef::FlowView& deviceView,
                const ef::FlowView& hostView, const AssemblyTargets& targets, ClearMode clear,
-               double* edgeMassFlux = nullptr, EdgeFluxTiming* timing = nullptr);
+               double* edgeMassFlux = nullptr);
 
   /*!
    * \brief The edges of the density-based incompressible solver (CIncEulerSolver::Upwind_Residual and
@@ -197,7 +188,7 @@ class CEdgeFluxDevice {
    */
   bool ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, double umusclRamp, const ef::FlowView& deviceView,
                   const ef::FlowView& hostView, const AssemblyTargets& targets, ClearMode clear,
-                  double* edgeMassFlux = nullptr, EdgeFluxTiming* timing = nullptr);
+                  double* edgeMassFlux = nullptr);
 
   /*! \brief Whether the combination of scheme and viscous terms has a kernel. */
   static bool HasKernel(const ef::EdgeKernelSetup& setup);
@@ -220,17 +211,6 @@ void DeviceToHost(void* host, const void* device, size_t bytes);
 inline bool MultigridHostRequested() {
   static const bool requested = [] {
     const char* env = std::getenv("SU2_GPU_MG_HOST");
-    return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-  }();
-  return requested;
-}
-
-/*!
- * \brief Whether the kernels of the check are also timed (environment variable SU2_GPU_EDGE_TIMING, as above).
- */
-inline bool EdgeTimingRequested() {
-  static const bool requested = [] {
-    const char* env = std::getenv("SU2_GPU_EDGE_TIMING");
     return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
   }();
   return requested;

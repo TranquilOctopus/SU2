@@ -54,8 +54,6 @@
 #include <unordered_map>
 #endif
 
-#include "CStartupProfile.hpp"
-
 namespace MemoryAllocation {
 
 #ifdef SU2_LARGE_HOST_ARRAYS_MMAP
@@ -211,7 +209,6 @@ inline T* gpu_alloc(size_t size) noexcept {
   void* ptr = nullptr;
 
 #if defined(HAVE_CUDA)
-  StartupProfile::Call prof(StartupProfile::MALLOC, size);
   gpuErrChk(cudaMalloc((void**)(&ptr), size));
   if (ZeroInit) gpuErrChk(cudaMemset((void*)(ptr), 0.0, size));
 #else
@@ -230,7 +227,6 @@ inline void gpu_free(T* ptr) noexcept {
 #ifdef HAVE_CUDA
   /*--- Also destructors of programs that run without a GPU free null pointers, which must not call CUDA. ---*/
   if (ptr == nullptr) return;
-  StartupProfile::Call prof(StartupProfile::FREE, 0);
   gpuErrChk(cudaFree((void*)ptr));
 #endif
 }
@@ -244,7 +240,6 @@ inline T* gpu_alloc_cpy(const T* src_ptr, size_t size) noexcept {
   void* ptr = nullptr;
 
 #ifdef HAVE_CUDA
-  StartupProfile::Call prof(StartupProfile::MALLOC, size);
   gpuErrChk(cudaMalloc((void**)(&ptr), size));
   gpuErrChk(cudaMemcpy((void*)(ptr), (void*)src_ptr, size, cudaMemcpyHostToDevice));
 #endif
@@ -267,7 +262,6 @@ inline T* pinned_alloc(size_t size) noexcept {
   void* ptr = nullptr;
 
 #if defined(HAVE_CUDA)
-  StartupProfile::Call prof(StartupProfile::MALLOC_HOST, size);
   gpuErrChk(cudaMallocHost((void**)(&ptr), size));
   if (ZeroInit) memset(ptr, 0, size);
 #else
@@ -300,7 +294,6 @@ inline void pinned_free(T* ptr) noexcept {
 inline bool pinned_register(void* ptr, size_t size) noexcept {
 #if defined(HAVE_CUDA)
   if (ptr == nullptr || size == 0) return false;
-  StartupProfile::Call prof(StartupProfile::HOST_REGISTER, size);
   const auto err = cudaHostRegister(ptr, size, cudaHostRegisterDefault);
   if (err == cudaSuccess) return true;
   (void)cudaGetLastError();  // clear the (non sticky) error so later checks do not trip over it
