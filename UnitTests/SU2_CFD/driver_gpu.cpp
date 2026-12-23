@@ -505,4 +505,43 @@ TEST_CASE("The time levels of the Python accessors and a GPU run", "[CUDA][Drive
   CheckSameBits(plain, RunUnsteady(true, TimeLevels::READ));
 }
 
+TEST_CASE("Custom outputs of the turbulence variables of a GPU run", "[CUDA][Driver]") {
+  auto history = [](bool gpu) {
+    CSingleRun run(Options(Model::SA, gpu, "INNER_ITER= 1\nCUSTOM_OUTPUTS= 'turb_outlet : AreaAvg{TURB[0]}[outlet]'\n"));
+    std::vector<double> values;
+    for (int iter = 0; iter < 3; ++iter) {
+      run.Iterate();
+      values.push_back(run.driver().GetOutputValue("turb_outlet"));
+    }
+    return values;
+  };
+  const auto cpu = history(false), gpu = history(true);
+  for (size_t i = 0; i < cpu.size(); ++i) {
+    INFO("iteration " << i + 1);
+    CHECK(gpu[i] == Approx(cpu[i]).epsilon(kTol));
+  }
+}
+
+TEST_CASE("Surface averages on an internal marker in a GPU run", "[CUDA][Driver]") {
+  const std::vector<std::string> fields = {"SURFACE_STATIC_PRESSURE", "AVG_DENSITY", "SURFACE_MASSFLOW"};
+  for (const auto model : {Model::EULER, Model::SA}) {
+    auto history = [&](bool gpu) {
+      CSingleRun run(Options(model, gpu, "INNER_ITER= 1\n"));
+      std::vector<double> values;
+      for (int iter = 0; iter < 3; ++iter) {
+        run.Iterate();
+        for (const auto& field : fields)
+          values.push_back(run.driver().GetMarkerAnalyzeOutputValue(field, "internal"));
+      }
+      return values;
+    };
+    const auto cpu = history(false), gpu = history(true);
+    for (size_t i = 0; i < cpu.size(); ++i) {
+      INFO("model " << static_cast<int>(model) << ", iteration " << i / fields.size() + 1 << ", "
+                    << fields[i % fields.size()]);
+      CHECK(gpu[i] == Approx(cpu[i]).epsilon(kTol));
+    }
+  }
+}
+
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE

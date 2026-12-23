@@ -849,9 +849,17 @@ void CFlowOutput::SetCustomOutputs(const CSolver* const* solver, const CGeometry
    * host between the writes of the volume output, hence it is brought to the host here, only for this. ---*/
   if (nProbes > 0 && config->GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) {
     const_cast<CSolver*>(solver[FLOW_SOL])->SyncHostFlowState(config);
-    if (config->GetCUDA_Offload(CUDA_OFFLOAD::TURBULENCE) && solver[TURB_SOL] != nullptr) {
-      const_cast<CSolver*>(solver[TURB_SOL])->SyncHostFlowState(config);
-    }
+  }
+
+  /*--- The solution of a turbulence model on the device (CUDA_OFFLOAD= TURBULENCE) is not on the host at all, bring it
+   * for the custom outputs that read it. A no-op for a turbulence model on the host. ---*/
+  bool readsTurbulence = false;
+  for (const auto& output : customOutputs) {
+    if (output.skip) continue;
+    for (const auto& var : output.varSymbols) readsTurbulence |= (var.rfind("TURB", 0) == 0);
+  }
+  if (readsTurbulence && solver[TURB_SOL] != nullptr) {
+    const_cast<CSolver*>(solver[TURB_SOL])->SyncHostSolution();
   }
 
   /*--- Heuristic: Build ADT if we have more than 10 probes. For small numbers of probes,

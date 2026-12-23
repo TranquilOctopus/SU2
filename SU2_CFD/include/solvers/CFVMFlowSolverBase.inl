@@ -2358,7 +2358,8 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
    *    - the residual row of the points is modified,
    *    - the symmetry planes and Euler walls project their rows of the matrix (read and rewrite them),
    *    - the no-slip walls delete rows (written, not read), and set the momentum of the old solution to zero,
-   *    - far-field, inlet, outlet, isothermal and heat transfer walls add blocks to the diagonal block. ---*/
+   *    - far-field, inlet, outlet, isothermal and heat transfer walls add blocks to the diagonal block.
+   *    The points of internal markers have no boundary condition, but the surface outputs read their state. ---*/
   std::vector<unsigned long> stateRows, residualRows, projected, deleted, added, walls;
   for (unsigned short iMarker = 0; iMarker < geometry->GetnMarker(); ++iMarker) {
     const auto kind = config->GetMarker_All_KindBC(iMarker);
@@ -2366,11 +2367,13 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
     const bool wall = (kind == HEAT_FLUX || kind == ISOTHERMAL || kind == HEAT_TRANSFER);
     const bool add = (kind == FAR_FIELD || kind == INLET_FLOW || kind == OUTLET_FLOW || kind == ISOTHERMAL ||
                       kind == HEAT_TRANSFER);
-    if (!project && !wall && !add) continue;
+    const bool internal = (kind == INTERNAL_BOUNDARY);
+    if (!project && !wall && !add && !internal) continue;
     for (unsigned long iVertex = 0; iVertex < geometry->nVertex[iMarker]; ++iVertex) {
       const auto* vertex = geometry->vertex[iMarker][iVertex];
       const auto iPoint = vertex->GetNode();
       stateRows.push_back(iPoint);
+      if (internal) continue;
       stateRows.push_back(vertex->GetNormal_Neighbor());
       if (!geometry->nodes->GetDomain(iPoint)) continue;
       residualRows.push_back(iPoint);
