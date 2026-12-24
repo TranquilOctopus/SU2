@@ -28,8 +28,6 @@
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include <algorithm>
-#include <exception>
-#include <string>
 #include <type_traits>
 
 #include "../../include/geometry/CGeometry.hpp"
@@ -51,6 +49,7 @@ CDeviceHaloExchange::CDeviceHaloExchange(const CGeometry& geometry)
     recvRank.assign(geometry.Neighbors_P2PRecv, geometry.Neighbors_P2PRecv + nRecv);
   }
   const size_t nSendPoint = sendOffset.back(), nRecvPoint = recvOffset.back();
+  std::vector<unsigned long> hostSendIdx, hostRecvIdx;
   if (nSendPoint > 0) hostSendIdx.assign(geometry.Local_Point_P2PSend, geometry.Local_Point_P2PSend + nSendPoint);
   if (nRecvPoint > 0) hostRecvIdx.assign(geometry.Local_Point_P2PRecv, geometry.Local_Point_P2PRecv + nRecvPoint);
 
@@ -70,37 +69,12 @@ CDeviceHaloExchange::CDeviceHaloExchange(const CGeometry& geometry)
     if (iPoint >= nPointDomain) complete = false;
   }
 
-  try {
-    if (nSendPoint > 0) {
-      sendIdx.Attach(hostSendIdx.data(), nSendPoint, "CDeviceHaloExchange::sendIdx");
-      sendIdx.ToDevice();
-      bytes += nSendPoint * sizeof(unsigned long);
-    }
-    if (nRecvPoint > 0) {
-      recvIdx.Attach(hostRecvIdx.data(), nRecvPoint, "CDeviceHaloExchange::recvIdx");
-      recvIdx.ToDevice();
-      bytes += nRecvPoint * sizeof(unsigned long);
-    }
-  } catch (const std::exception& e) {
-    SU2_MPI::Error(std::string("Could not copy the halo exchange lists to the GPU: ") + e.what(), CURRENT_FUNCTION);
-  }
+  sendIdx.Upload(hostSendIdx.data(), nSendPoint);
+  recvIdx.Upload(hostRecvIdx.data(), nRecvPoint);
+  bytes = (nSendPoint + nRecvPoint) * sizeof(unsigned long);
 
   reqSend.resize(std::max(nSend, 1));
   reqRecv.resize(std::max(nRecv, 1));
-}
-
-void CDeviceHaloExchange::EnsureCapacity(CDeviceMirror<double>& mirror, std::vector<double>& host, size_t n,
-                                         const char* name) {
-  if (n <= host.size() && (mirror.IsAttached() || n == 0)) return;
-  /*--- Detach before the vector reallocates, the page-locked range must not outlive the memory. ---*/
-  mirror.Detach();
-  host.assign(std::max(n, host.size()), 0.0);
-  try {
-    mirror.Attach(host.data(), host.size(), name);
-  } catch (const std::exception& e) {
-    SU2_MPI::Error(std::string("Could not allocate the halo exchange buffers on the GPU: ") + e.what(),
-                   CURRENT_FUNCTION);
-  }
 }
 
 void CDeviceHaloExchange::Exchange(double* data, size_t pitch, size_t width) {
@@ -116,22 +90,24 @@ void CDeviceHaloExchange::Exchange(double* data, size_t pitch, size_t width) {
   const int nSend = static_cast<int>(sendRank.size()), nRecv = static_cast<int>(recvRank.size());
   if ((nSend == 0 && nRecv == 0) || width == 0) return;
 
-  EnsureCapacity(sendBuf, hostSendBuf, nSendPoint * width, "CDeviceHaloExchange::sendBuf");
-  EnsureCapacity(recvBuf, hostRecvBuf, nRecvPoint * width, "CDeviceHaloExchange::recvBuf");
+  hostSendBuf.Reserve(nSendPoint * width);
+  sendBuf.Reserve(nSendPoint * width);
+  hostRecvBuf.Reserve(nRecvPoint * width);
+  recvBuf.Reserve(nRecvPoint * width);
 
 #ifdef HAVE_MPI
   /*--- Same neighbours, counts and tags as CGeometry::PostP2PRecvs and PostP2PSends. The recvs are posted first. ---*/
   for (int iRecv = 0; iRecv < nRecv; ++iRecv) {
     const int count = static_cast<int>(width * (recvOffset[iRecv + 1] - recvOffset[iRecv]));
-    SU2_MPI::Irecv(hostRecvBuf.data() + width * recvOffset[iRecv], count, MPI_DOUBLE, recvRank[iRecv],
+    SU2_MPI::Irecv(hostRecvBuf.get() + width * recvOffset[iRecv], count, MPI_DOUBLE, recvRank[iRecv],
                    recvRank[iRecv] + 1, SU2_MPI::GetComm(), &reqRecv[iRecv]);
   }
 #endif
 
   /*--- Pack all the messages (the order of the points is that of the CPU), one transfer to the host. ---*/
-  DeviceHaloGPU::PackRows(data, pitch, sendIdx.DeviceData(), sendBuf.DeviceData(), nSendPoint, width);
+  DeviceHaloGPU::PackRows(data, pitch, sendIdx.get(), sendBuf.get(), nSendPoint, width);
   if (nSendPoint > 0) {
-    gpuErrChk(cudaMemcpy(hostSendBuf.data(), sendBuf.DeviceData(), nSendPoint * width * sizeof(double),
+    gpuErrChk(cudaMemcpy(hostSendBuf.get(), sendBuf.get(), nSendPoint * width * sizeof(double),
                          cudaMemcpyDeviceToHost));
     bytesDown += nSendPoint * width * sizeof(double);
     ++nDown;
@@ -140,7 +116,7 @@ void CDeviceHaloExchange::Exchange(double* data, size_t pitch, size_t width) {
 #ifdef HAVE_MPI
   for (int iSend = 0; iSend < nSend; ++iSend) {
     const int count = static_cast<int>(width * (sendOffset[iSend + 1] - sendOffset[iSend]));
-    SU2_MPI::Isend(hostSendBuf.data() + width * sendOffset[iSend], count, MPI_DOUBLE, sendRank[iSend],
+    SU2_MPI::Isend(hostSendBuf.get() + width * sendOffset[iSend], count, MPI_DOUBLE, sendRank[iSend],
                    SU2_MPI::GetRank() + 1, SU2_MPI::GetComm(), &reqSend[iSend]);
   }
 
@@ -148,11 +124,11 @@ void CDeviceHaloExchange::Exchange(double* data, size_t pitch, size_t width) {
 #endif
 
   if (nRecvPoint > 0) {
-    gpuErrChk(cudaMemcpy(recvBuf.DeviceData(), hostRecvBuf.data(), nRecvPoint * width * sizeof(double),
+    gpuErrChk(cudaMemcpy(recvBuf.get(), hostRecvBuf.get(), nRecvPoint * width * sizeof(double),
                          cudaMemcpyHostToDevice));
     bytesUp += nRecvPoint * width * sizeof(double);
     ++nUp;
-    DeviceHaloGPU::UnpackRows(data, pitch, recvIdx.DeviceData(), recvBuf.DeviceData(), nRecvPoint, width);
+    DeviceHaloGPU::UnpackRows(data, pitch, recvIdx.get(), recvBuf.get(), nRecvPoint, width);
   }
 
 #ifdef HAVE_MPI

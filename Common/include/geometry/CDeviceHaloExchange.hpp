@@ -33,7 +33,7 @@
 #include <cstddef>
 #include <vector>
 
-#include "../containers/CDeviceMirror.hpp"
+#include "../containers/CDeviceBuffer.hpp"
 #include "../parallelization/mpi_structure.hpp"
 
 class CGeometry;
@@ -85,18 +85,14 @@ class CDeviceHaloExchange {
 
   /*--- Copies of the point-to-point structure of the geometry (offsets in points, one more than messages). ---*/
   std::vector<int> sendOffset, recvOffset, sendRank, recvRank;
-  std::vector<unsigned long> hostSendIdx, hostRecvIdx;
-  /*--- Page-locked staging buffers, the mirrors page-lock them and own the device side (the buffers of the pack and
-   * unpack kernels). They are declared after the vectors they borrow, so they are destroyed first. ---*/
-  std::vector<double> hostSendBuf, hostRecvBuf;
-  CDeviceMirror<unsigned long> sendIdx, recvIdx;
-  CDeviceMirror<double> sendBuf, recvBuf;
+  /*--- Index lists, page-locked staging buffers, and the buffers of the pack and unpack kernels. ---*/
+  CDeviceBuffer<unsigned long> sendIdx, recvIdx;
+  CPinnedBuffer<double> hostSendBuf, hostRecvBuf;
+  CDeviceBuffer<double> sendBuf, recvBuf;
   std::vector<SU2_MPI::Request> reqSend, reqRecv;
 
   size_t bytes = 0;
   size_t bytesUp = 0, bytesDown = 0, nUp = 0, nDown = 0;
-
-  void EnsureCapacity(CDeviceMirror<double>& mirror, std::vector<double>& host, size_t n, const char* name);
 
  public:
   /*!

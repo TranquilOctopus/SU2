@@ -31,6 +31,7 @@
 #include "../../include/linear_algebra/CSysVector.hpp"
 #include "../../include/linear_algebra/CSysFgmresGPU.hpp"
 #include "../../include/linear_algebra/GPUComms.cuh"
+#include "../../include/containers/CDeviceBuffer.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
@@ -1087,29 +1088,17 @@ su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSys
    * V/W pointers themselves need no device buffer at all: they go to MultiDotKernel as ordinary
    * by-value launch parameters (see MultiDotPointers/MULTIDOT_MAX_VEC_LARGE/SMALL). ---*/
   struct Workspace {
-    ScalarType* d_D = nullptr;
-    ScalarType* d_partial = nullptr;  /*!< One row of nm partial sums per block. */
-    unsigned int* d_counter = nullptr;
-    size_t capacity = 0;
+    CDeviceBuffer<ScalarType> d_D;
+    CDeviceBuffer<ScalarType> d_partial; /*!< One row of nm partial sums per block. */
+    CDeviceBuffer<unsigned int> d_counter;
 
     void EnsureCapacity(size_t nm) {
-      if (d_counter == nullptr) {
-        gpuErrChk(cudaMalloc(&d_counter, sizeof(unsigned int)));
-        gpuErrChk(cudaMemset(d_counter, 0, sizeof(unsigned int)));
+      if (d_counter.size() == 0) {
+        d_counter.Resize(1);
+        d_counter.Zero();
       }
-      if (nm > capacity) {
-        cudaFree(d_D);
-        cudaFree(d_partial);
-        gpuErrChk(cudaMalloc(&d_D, nm * sizeof(ScalarType)));
-        gpuErrChk(cudaMalloc(&d_partial, nm * MULTIDOT_MAX_BLOCKS * sizeof(ScalarType)));
-        capacity = nm;
-      }
-    }
-
-    ~Workspace() {
-      cudaFree(d_D);
-      cudaFree(d_partial);
-      cudaFree(d_counter);
+      d_D.Reserve(nm);
+      d_partial.Reserve(nm * MULTIDOT_MAX_BLOCKS);
     }
   };
   static Workspace ws;
@@ -1135,10 +1124,10 @@ su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSys
       for (size_t b = 0; b < nb; ++b) bPtrs.ptr[b] = (swap ? V[i0 + b0 + b] : W[b0 + b]).GetDevicePointer();
 
       MultiDotKernel<ScalarType><<<blocks, threadsPerBlock>>>(
-          aPtrs, static_cast<unsigned int>(na), bPtrs, static_cast<unsigned int>(nb), size, ws.d_partial,
-          ws.d_counter, ws.d_D);
+          aPtrs, static_cast<unsigned int>(na), bPtrs, static_cast<unsigned int>(nb), size, ws.d_partial.get(),
+          ws.d_counter.get(), ws.d_D.get());
 
-      gpuErrChk(cudaMemcpyAsync(D.data(), ws.d_D, na * nb * sizeof(ScalarType), cudaMemcpyDeviceToHost));
+      gpuErrChk(cudaMemcpyAsync(D.data(), ws.d_D.get(), na * nb * sizeof(ScalarType), cudaMemcpyDeviceToHost));
       gpuErrChk(cudaStreamSynchronize(nullptr));
 
       for (size_t a = 0; a < na; ++a) {
@@ -1188,20 +1177,15 @@ void CSysVector<ScalarType>::fusedLinCombGPU(const std::vector<CSysVector<Scalar
   /*--- Persistent workspace of the reductions, allocated once (the counter wraps to zero by itself, see
    * LastBlockToFinish). ---*/
   struct Workspace {
-    ScalarType* d_out = nullptr;
-    ScalarType* d_partial = nullptr;  /*!< One row of n partial sums per block. */
-    unsigned int* d_counter = nullptr;
+    CDeviceBuffer<ScalarType> d_out;
+    CDeviceBuffer<ScalarType> d_partial; /*!< One row of n partial sums per block. */
+    CDeviceBuffer<unsigned int> d_counter;
 
     Workspace() {
-      gpuErrChk(cudaMalloc(&d_out, FUSED_MAX * sizeof(ScalarType)));
-      gpuErrChk(cudaMalloc(&d_partial, DOT_MAX_BLOCKS * FUSED_MAX * sizeof(ScalarType)));
-      gpuErrChk(cudaMalloc(&d_counter, sizeof(unsigned int)));
-      gpuErrChk(cudaMemset(d_counter, 0, sizeof(unsigned int)));
-    }
-    ~Workspace() {
-      cudaFree(d_out);
-      cudaFree(d_partial);
-      cudaFree(d_counter);
+      d_out.Resize(FUSED_MAX);
+      d_partial.Resize(DOT_MAX_BLOCKS * FUSED_MAX);
+      d_counter.Resize(1);
+      d_counter.Zero();
     }
   };
   static Workspace ws;
@@ -1212,14 +1196,14 @@ void CSysVector<ScalarType>::fusedLinCombGPU(const std::vector<CSysVector<Scalar
 
   if (mode == 1) {
     FusedLinCombNormKernel<ScalarType, false><<<blocks, DOT_THREADS_PER_BLOCK>>>(
-        args, nu, v.GetDevicePointer(), v.nElm, v.nElmDomain, ws.d_partial, ws.d_counter, ws.d_out);
+        args, nu, v.GetDevicePointer(), v.nElm, v.nElmDomain, ws.d_partial.get(), ws.d_counter.get(), ws.d_out.get());
     nOut = 1;
   } else {
     const auto nd = static_cast<unsigned int>(n);
     static_assert(MULTIDOT_THREADS == DOT_THREADS_PER_BLOCK, "The reductions share the grid.");
 #define SU2_FUSED_MULTIDOT(NA)                                                                                  \
   FusedLinCombMultiDotKernel<ScalarType, NA, false><<<blocks, MULTIDOT_THREADS>>>(                            \
-      args, nu, nd, v.GetDevicePointer(), v.nElm, v.nElmDomain, ws.d_partial, ws.d_counter, ws.d_out)
+      args, nu, nd, v.GetDevicePointer(), v.nElm, v.nElmDomain, ws.d_partial.get(), ws.d_counter.get(), ws.d_out.get())
     if (n <= 8) {
       SU2_FUSED_MULTIDOT(8);
     } else if (n <= 16) {
@@ -1233,7 +1217,7 @@ void CSysVector<ScalarType>::fusedLinCombGPU(const std::vector<CSysVector<Scalar
     nOut = n;
   }
 
-  gpuErrChk(cudaMemcpyAsync(out, ws.d_out, nOut * sizeof(ScalarType), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpyAsync(out, ws.d_out.get(), nOut * sizeof(ScalarType), cudaMemcpyDeviceToHost));
   gpuErrChk(cudaStreamSynchronize(nullptr));
   gpuErrChk(cudaGetLastError());
 }

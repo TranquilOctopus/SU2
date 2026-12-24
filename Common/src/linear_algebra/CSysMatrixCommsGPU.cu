@@ -80,17 +80,6 @@ inline unsigned int NumBlocks(size_t n) { return static_cast<unsigned int>((n + 
 
 namespace CSysMatrixCommsGPU {
 
-void* Malloc(size_t bytes) {
-  void* ptr = nullptr;
-  gpuErrChk(cudaMalloc(&ptr, bytes));
-  return ptr;
-}
-
-void Free(void* ptr) noexcept {
-  /*--- Errors are ignored on purpose, the CUDA runtime may already be shut down when static destructors run. ---*/
-  if (ptr) (void)cudaFree(ptr);
-}
-
 void CopyToDevice(void* dst, const void* src, size_t bytes) { gpuErrChk(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice)); }
 
 void CopyToHost(void* dst, const void* src, size_t bytes) { gpuErrChk(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost)); }

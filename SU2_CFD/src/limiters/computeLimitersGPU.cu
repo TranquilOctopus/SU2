@@ -209,9 +209,12 @@ void ReduceFieldMinMax(const CGeometryDevice& geometry, const su2double* field, 
   const unsigned nBlocks = static_cast<unsigned>(
       std::max<size_t>(1, std::min<size_t>(REDUCE_MAX_BLOCKS, (nPointDomain + REDUCE_BLOCK - 1) / REDUCE_BLOCK)));
 
-  su2double *partial = nullptr, *result = nullptr;
-  gpuErrChk(cudaMalloc(&partial, static_cast<size_t>(nBlocks) * nVar * 2 * sizeof(su2double)));
-  gpuErrChk(cudaMalloc(&result, nVar * 2 * sizeof(su2double)));
+  auto& partialBuffer = geometry.GetReducePartial();
+  auto& resultBuffer = geometry.GetReduceResult();
+  partialBuffer.Reserve(static_cast<size_t>(nBlocks) * nVar * 2);
+  resultBuffer.Reserve(nVar * 2);
+  su2double* partial = partialBuffer.get();
+  su2double* result = resultBuffer.get();
 
   MinMaxPartialKernel<<<nBlocks, REDUCE_BLOCK>>>(field, fieldLd, nPointDomain, varBegin, nVar, largeNum, partial);
   gpuErrChk(cudaGetLastError());
@@ -219,9 +222,7 @@ void ReduceFieldMinMax(const CGeometryDevice& geometry, const su2double* field, 
   gpuErrChk(cudaGetLastError());
 
   std::vector<su2double> host(nVar * 2);
-  gpuErrChk(cudaMemcpy(host.data(), result, nVar * 2 * sizeof(su2double), cudaMemcpyDeviceToHost));
-  gpuErrChk(cudaFree(partial));
-  gpuErrChk(cudaFree(result));
+  resultBuffer.Download(host.data(), nVar * 2);
 
   for (size_t iVar = 0; iVar < nVar; ++iVar) {
     minimum[iVar] = host[iVar * 2];

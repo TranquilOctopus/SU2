@@ -33,6 +33,7 @@
 #include "../../include/linear_algebra/CSysMatrixCommsGPU.hpp"
 #endif
 #include "../../include/toolboxes/allocation_toolbox.hpp"
+#include "../../include/containers/CDeviceBuffer.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -2145,60 +2146,28 @@ struct DeviceHaloState {
   using Request = typename SelectMPIWrapper<T>::W::Request;
 
   size_t nSend{0}, nRecv{0};
-  unsigned long* sendIdx{nullptr};  /*!< \brief Device copy of Local_Point_P2PSend. */
-  unsigned long* recvIdx{nullptr};  /*!< \brief Device copy of Local_Point_P2PRecv. */
-  T* packBuf{nullptr};              /*!< \brief Device buffer where the data to send is packed. */
-  T* unpackBuf{nullptr};            /*!< \brief Device buffer where the received data lands. */
-  size_t capacity{0};               /*!< \brief Size of the buffers in number of entries of T. */
+  CDeviceBuffer<unsigned long> sendIdx; /*!< \brief Device copy of Local_Point_P2PSend. */
+  CDeviceBuffer<unsigned long> recvIdx; /*!< \brief Device copy of Local_Point_P2PRecv. */
+  CDeviceBuffer<T> packBuf;             /*!< \brief Device buffer where the data to send is packed. */
+  CDeviceBuffer<T> unpackBuf;           /*!< \brief Device buffer where the received data lands. */
   std::vector<Request> reqSend, reqRecv; /*!< \brief Requests, used only with CUDA-aware MPI. */
-
-  DeviceHaloState() = default;
-  DeviceHaloState(const DeviceHaloState&) = delete;
-  DeviceHaloState& operator=(const DeviceHaloState&) = delete;
-  ~DeviceHaloState() { Release(); }
-
-  void ReleaseIndices() {
-    CSysMatrixCommsGPU::Free(sendIdx);
-    CSysMatrixCommsGPU::Free(recvIdx);
-    sendIdx = recvIdx = nullptr;
-  }
-  void ReleaseBuffers() {
-    CSysMatrixCommsGPU::Free(packBuf);
-    CSysMatrixCommsGPU::Free(unpackBuf);
-    packBuf = unpackBuf = nullptr;
-    capacity = 0;
-  }
-  void Release() {
-    ReleaseIndices();
-    ReleaseBuffers();
-  }
 
   /*--- Make sure the state is valid for this geometry and nVar. ---*/
   void Prepare(const CGeometry* geometry, size_t nVar) {
     /*--- Upload the index lists once. ---*/
-    if (!sendIdx) {
+    if (!sendIdx.get()) {
       nSend = geometry->nPoint_P2PSend[geometry->nP2PSend];
       nRecv = geometry->nPoint_P2PRecv[geometry->nP2PRecv];
-      sendIdx =
-          static_cast<unsigned long*>(CSysMatrixCommsGPU::Malloc(std::max<size_t>(nSend, 1) * sizeof(unsigned long)));
-      recvIdx =
-          static_cast<unsigned long*>(CSysMatrixCommsGPU::Malloc(std::max<size_t>(nRecv, 1) * sizeof(unsigned long)));
-      if (nSend) {
-        CSysMatrixCommsGPU::CopyToDevice(sendIdx, geometry->Local_Point_P2PSend, nSend * sizeof(unsigned long));
-      }
-      if (nRecv) {
-        CSysMatrixCommsGPU::CopyToDevice(recvIdx, geometry->Local_Point_P2PRecv, nRecv * sizeof(unsigned long));
-      }
+      sendIdx.Resize(std::max<size_t>(nSend, 1));
+      recvIdx.Resize(std::max<size_t>(nRecv, 1));
+      sendIdx.Upload(geometry->Local_Point_P2PSend, nSend);
+      recvIdx.Upload(geometry->Local_Point_P2PRecv, nRecv);
     }
 
     /*--- Buffers are used for both directions, so size them for the largest. ---*/
     const size_t needed = std::max(nSend, nRecv) * nVar;
-    if (needed > capacity) {
-      ReleaseBuffers();
-      packBuf = static_cast<T*>(CSysMatrixCommsGPU::Malloc(needed * sizeof(T)));
-      unpackBuf = static_cast<T*>(CSysMatrixCommsGPU::Malloc(needed * sizeof(T)));
-      capacity = needed;
-    }
+    packBuf.Reserve(needed);
+    unpackBuf.Reserve(needed);
 
     reqSend.resize(geometry->nP2PSend);
     reqRecv.resize(geometry->nP2PRecv);
@@ -2239,12 +2208,12 @@ void CSysMatrixComms::InitiateGPU(const CSysVector<T>& x, CGeometry* geometry, c
   /*--- As in the host version, in reverse mode everything is derived from the recv structures. ---*/
   const auto* nPoint = reverse ? geometry->nPoint_P2PRecv : geometry->nPoint_P2PSend;
   const auto nPack = static_cast<size_t>(nPoint[geometry->nP2PSend]);
-  const auto* packIdx = reverse ? state.recvIdx : state.sendIdx;
+  const auto* packIdx = reverse ? state.recvIdx.get() : state.sendIdx.get();
 
 #if defined(HAVE_CUDA_AWARE_MPI) && defined(HAVE_MPI)
   /*--- CUDA-aware MPI: the device buffers are handed to MPI directly. ---*/
 
-  CSysMatrixCommsGPU::Pack(x.GetDevicePointer(), packIdx, state.packBuf, nPack, nVar);
+  CSysMatrixCommsGPU::Pack(x.GetDevicePointer(), packIdx, state.packBuf.get(), nPack, nVar);
 
   /*--- The pack kernel must be done before MPI reads the buffer. This also guarantees that any unpack kernel of a
    previous exchange, which reads unpackBuf, is done before MPI writes to it again. ---*/
@@ -2259,14 +2228,15 @@ void CSysMatrixComms::InitiateGPU(const CSysVector<T>& x, CGeometry* geometry, c
     const auto source = reverse ? geometry->Neighbors_P2PSend[iRecv] : geometry->Neighbors_P2PRecv[iRecv];
     const auto offset = nVar * nPointRecv[iRecv];
     const auto count = nVar * (nPointRecv[iRecv + 1] - nPointRecv[iRecv]);
-    W::Irecv(state.unpackBuf + offset, count, mpiType, source, source + 1, SU2_MPI::GetComm(), &state.reqRecv[iRecv]);
+    W::Irecv(state.unpackBuf.get() + offset, count, mpiType, source, source + 1, SU2_MPI::GetComm(),
+             &state.reqRecv[iRecv]);
   }
 
   for (int iSend = 0; iSend < geometry->nP2PSend; iSend++) {
     const auto dest = reverse ? geometry->Neighbors_P2PRecv[iSend] : geometry->Neighbors_P2PSend[iSend];
     const auto offset = nVar * nPoint[iSend];
     const auto count = nVar * (nPoint[iSend + 1] - nPoint[iSend]);
-    W::Isend(state.packBuf + offset, count, mpiType, dest, SU2_MPI::GetRank() + 1, SU2_MPI::GetComm(),
+    W::Isend(state.packBuf.get() + offset, count, mpiType, dest, SU2_MPI::GetRank() + 1, SU2_MPI::GetComm(),
              &state.reqSend[iSend]);
   }
 #else
@@ -2277,11 +2247,11 @@ void CSysMatrixComms::InitiateGPU(const CSysVector<T>& x, CGeometry* geometry, c
 
   geometry->PostP2PRecvs(geometry, config, MPI_TYPE, nVar, reverse);
 
-  CSysMatrixCommsGPU::Pack(x.GetDevicePointer(), packIdx, state.packBuf, nPack, nVar);
+  CSysMatrixCommsGPU::Pack(x.GetDevicePointer(), packIdx, state.packBuf.get(), nPack, nVar);
 
   /*--- One blocking transfer for all messages, same layout as the host buffer. ---*/
   auto* hostBuf = reverse ? geometry->GetP2PRecvBuf<T>() : geometry->GetP2PSendBuf<T>();
-  CSysMatrixCommsGPU::CopyToHost(hostBuf, state.packBuf, nPack * nVar * sizeof(T));
+  CSysMatrixCommsGPU::CopyToHost(hostBuf, state.packBuf.get(), nPack * nVar * sizeof(T));
 
   for (int iMessage = 0; iMessage < geometry->nP2PSend; iMessage++) {
     geometry->PostP2PSends(geometry, config, MPI_TYPE, nVar, iMessage, reverse);
@@ -2311,7 +2281,7 @@ void CSysMatrixComms::CompleteGPU(CSysVector<T>& x, CGeometry* geometry, const C
   /*--- In reverse mode the received data goes to the "send" points and is accumulated. The accumulation is done
    message by message (kernels serialized on the stream), a point can be in more than one message. ---*/
   const auto* nPoint = reverse ? geometry->nPoint_P2PSend : geometry->nPoint_P2PRecv;
-  const auto* idx = reverse ? state.sendIdx : state.recvIdx;
+  const auto* idx = reverse ? state.sendIdx.get() : state.recvIdx.get();
 
   typename SelectMPIWrapper<T>::W::Status status;
   int ind;
@@ -2326,14 +2296,14 @@ void CSysMatrixComms::CompleteGPU(CSysVector<T>& x, CGeometry* geometry, const C
 
     /*--- Move this message to the device, it lands at the same offset as in the host buffer. ---*/
     const auto* hostBuf = reverse ? geometry->GetP2PSendBuf<T>() : geometry->GetP2PRecvBuf<T>();
-    CSysMatrixCommsGPU::CopyToDevice(state.unpackBuf + size_t(nPoint[ind]) * nVar,
+    CSysMatrixCommsGPU::CopyToDevice(state.unpackBuf.get() + size_t(nPoint[ind]) * nVar,
                                      hostBuf + size_t(nPoint[ind]) * nVar,
                                      size_t(nPoint[ind + 1] - nPoint[ind]) * nVar * sizeof(T));
 #endif
 
     const size_t offset = nPoint[ind];
     const size_t nRecv = nPoint[ind + 1] - nPoint[ind];
-    CSysMatrixCommsGPU::Unpack(x.GetDevicePointer(), idx + offset, state.unpackBuf + offset * nVar, nRecv, nVar,
+    CSysMatrixCommsGPU::Unpack(x.GetDevicePointer(), idx + offset, state.unpackBuf.get() + offset * nVar, nRecv, nVar,
                                reverse);
   }
 

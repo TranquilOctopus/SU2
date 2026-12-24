@@ -38,12 +38,6 @@
  */
 namespace CSysMatrixCommsGPU {
 
-/*! \brief Allocate device memory, aborts on failure. */
-void* Malloc(size_t bytes);
-
-/*! \brief Free device memory, never throws or aborts (called from static destructors at exit). */
-void Free(void* ptr) noexcept;
-
 /*! \brief Copy from host to device (blocking for the host unless the source is pinned). */
 void CopyToDevice(void* dst, const void* src, size_t bytes);
 

@@ -36,6 +36,7 @@
 #include <string>
 #include <vector>
 
+#include "../containers/CDeviceBuffer.hpp"
 #include "../containers/CDeviceMirror.hpp"
 #include "../toolboxes/graph_toolbox.hpp"
 #include "CDeviceHaloExchange.hpp"
@@ -96,6 +97,7 @@ class CGeometryDevice {
   CDeviceMirror<uint8_t> domain;
   std::vector<Marker> markers;
   std::unique_ptr<CDeviceHaloExchange> halo;
+  mutable CDeviceBuffer<su2double> reducePartial, reduceResult;
 
   void Upload(const CGeometry& geometry, const CConfig& config);
 
@@ -133,6 +135,10 @@ class CGeometryDevice {
 
   /*! @brief MPI halo exchange of device arrays (non-const on purpose: it owns staging buffers, not geometry data). */
   CDeviceHaloExchange& GetHalo() const { return *halo; }
+
+  /*! @brief Scratch of the reductions over the points (per block and combined), sized by their users. */
+  CDeviceBuffer<su2double>& GetReducePartial() const { return reducePartial; }
+  CDeviceBuffer<su2double>& GetReduceResult() const { return reduceResult; }
 };
 
 #endif  // SU2_ENABLE_GEOMETRY_DEVICE

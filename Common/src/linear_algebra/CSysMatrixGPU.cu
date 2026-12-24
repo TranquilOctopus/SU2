@@ -38,6 +38,7 @@
 #include "../../include/linear_algebra/CSysMatrix.inl"
 #include "../../include/linear_algebra/CSysMatrixGPUTest.hpp"
 #include "../../include/linear_algebra/GPUComms.cuh"
+#include "../../include/containers/CDeviceBuffer.hpp"
 
 namespace {
 
@@ -2162,41 +2163,23 @@ inline unsigned JoinBlocks(unsigned long n) { return static_cast<unsigned>((n + 
 template <class ScalarType>
 struct CSysMatrix<ScalarType>::DeviceJoin {
   std::vector<unsigned long> points, lIdx, uIdx;
-  unsigned long *dPoints = nullptr, *dL = nullptr, *dU = nullptr;
-  ScalarType* dPack = nullptr;  /*!< \brief Device pack of the rows. */
-  ScalarType* hPack = nullptr;  /*!< \brief Host (page-locked) pack of the rows. */
+  CDeviceBuffer<unsigned long> dPoints, dL, dU;
+  CDeviceBuffer<ScalarType> dPack; /*!< \brief Device pack of the rows. */
+  CPinnedBuffer<ScalarType> hPack; /*!< \brief Host (page-locked) pack of the rows. */
 
   /*--- Boundary join (SetBoundaryJoin): the points whose host diagonal block is added, the delete-only points
    *    and the rows deleted there. ---*/
   std::vector<unsigned long> addPoints;
-  unsigned long* dAddPoints = nullptr;
-  ScalarType* dAddPack = nullptr;  /*!< \brief Device pack of the host diagonal blocks of the added points. */
-  ScalarType* hAddPack = nullptr;  /*!< \brief Host (page-locked) pack of the same. */
+  CDeviceBuffer<unsigned long> dAddPoints;
+  CDeviceBuffer<ScalarType> dAddPack; /*!< \brief Device pack of the host diagonal blocks of the added points. */
+  CPinnedBuffer<ScalarType> hAddPack; /*!< \brief Host (page-locked) pack of the same. */
   std::vector<uint8_t> deleteOnly; /*!< \brief One flag per domain point. */
   std::vector<unsigned long> recPoints, recRows;
   std::mutex recMutex;
-  su2uint* dRowPtrL = nullptr;
-  su2uint* dRowPtrU = nullptr;
-  unsigned long* dRecPoints = nullptr;
-  unsigned long* dRecRows = nullptr;
-  size_t recCapacity = 0;
+  CDeviceBuffer<su2uint> dRowPtrL, dRowPtrU;
+  CDeviceBuffer<unsigned long> dRecPoints, dRecRows;
 
   size_t PackBlocks() const { return points.size() + lIdx.size() + uIdx.size(); }
-
-  ~DeviceJoin() {
-    cudaFree(dPoints);
-    cudaFree(dL);
-    cudaFree(dU);
-    cudaFree(dPack);
-    cudaFree(dAddPoints);
-    cudaFree(dAddPack);
-    cudaFree(dRowPtrL);
-    cudaFree(dRowPtrU);
-    cudaFree(dRecPoints);
-    cudaFree(dRecRows);
-    if (hPack != nullptr) cudaFreeHost(hPack);
-    if (hAddPack != nullptr) cudaFreeHost(hAddPack);
-  }
 };
 
 template <class ScalarType>
@@ -2222,17 +2205,17 @@ void CSysMatrix<ScalarType>::SetRewrittenRows(const std::vector<unsigned long>& 
     for (auto k = mat.row_ptr_u[p]; k < mat.row_ptr_u[p + 1]; ++k) j.uIdx.push_back(k);
   }
 
-  auto upload = [](unsigned long*& dst, const std::vector<unsigned long>& src) {
-    gpuErrChk(cudaMalloc(&dst, std::max<size_t>(src.size(), 1) * sizeof(unsigned long)));
-    if (!src.empty()) gpuErrChk(cudaMemcpy(dst, src.data(), src.size() * sizeof(unsigned long), cudaMemcpyHostToDevice));
+  auto upload = [](CDeviceBuffer<unsigned long>& dst, const std::vector<unsigned long>& src) {
+    dst.Resize(std::max<size_t>(src.size(), 1));
+    dst.Upload(src.data(), src.size());
   };
   upload(j.dPoints, j.points);
   upload(j.dL, j.lIdx);
   upload(j.dU, j.uIdx);
 
-  const size_t packBytes = std::max<size_t>(j.PackBlocks(), 1) * nVar * nEqn * sizeof(ScalarType);
-  gpuErrChk(cudaMalloc(&j.dPack, packBytes));
-  gpuErrChk(cudaMallocHost(&j.hPack, packBytes));
+  const size_t packSize = std::max<size_t>(j.PackBlocks(), 1) * nVar * nEqn;
+  j.dPack.Resize(packSize);
+  j.hPack.Resize(packSize);
 }
 
 template <class ScalarType>
@@ -2244,17 +2227,20 @@ void CSysMatrix<ScalarType>::DownloadRewrittenRows() {
   const auto nD = j.points.size(), nL = j.lIdx.size(), nU = j.uIdx.size();
 
   /*--- Gather on the device, one copy to the host. ---*/
-  if (nD) GatherBlocksKernel<<<JoinBlocks(nD * blk), kJoinThreads>>>(gpu.d, j.dPoints, nD, blk, j.dPack);
-  if (nL) GatherBlocksKernel<<<JoinBlocks(nL * blk), kJoinThreads>>>(gpu.l, j.dL, nL, blk, j.dPack + nD * blk);
-  if (nU) GatherBlocksKernel<<<JoinBlocks(nU * blk), kJoinThreads>>>(gpu.u, j.dU, nU, blk, j.dPack + (nD + nL) * blk);
+  if (nD) GatherBlocksKernel<<<JoinBlocks(nD * blk), kJoinThreads>>>(gpu.d, j.dPoints.get(), nD, blk, j.dPack.get());
+  if (nL)
+    GatherBlocksKernel<<<JoinBlocks(nL * blk), kJoinThreads>>>(gpu.l, j.dL.get(), nL, blk, j.dPack.get() + nD * blk);
+  if (nU)
+    GatherBlocksKernel<<<JoinBlocks(nU * blk), kJoinThreads>>>(gpu.u, j.dU.get(), nU, blk,
+                                                               j.dPack.get() + (nD + nL) * blk);
   gpuErrChk(cudaGetLastError());
   const size_t bytes = j.PackBlocks() * blk * sizeof(ScalarType);
-  gpuErrChk(cudaMemcpy(j.hPack, j.dPack, bytes, cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(j.hPack.get(), j.dPack.get(), bytes, cudaMemcpyDeviceToHost));
   transfer_stats.downRows += bytes;
 
   /*--- The host diagonal block adds up (the host contributions of the boundary conditions come after, as the edge
    * loop of the CPU does), the off-diagonal blocks are set. ---*/
-  const ScalarType* pack = j.hPack;
+  const ScalarType* pack = j.hPack.get();
   for (size_t i = 0; i < nD; ++i) {
     ScalarType* d = &mat.d[j.points[i] * blk];
     for (size_t k = 0; k < blk; ++k) d[k] += pack[i * blk + k];
@@ -2290,18 +2276,14 @@ void CSysMatrix<ScalarType>::SetBoundaryJoin(const std::vector<unsigned long>& p
   j.addPoints.erase(std::unique(j.addPoints.begin(), j.addPoints.end()), j.addPoints.end());
 
   const size_t nAdd = j.addPoints.size();
-  gpuErrChk(cudaMalloc(&j.dAddPoints, std::max<size_t>(nAdd, 1) * sizeof(unsigned long)));
-  if (nAdd > 0) {
-    gpuErrChk(cudaMemcpy(j.dAddPoints, j.addPoints.data(), nAdd * sizeof(unsigned long), cudaMemcpyHostToDevice));
-  }
-  gpuErrChk(cudaMalloc(&j.dAddPack, std::max<size_t>(nAdd, 1) * blk * sizeof(ScalarType)));
-  gpuErrChk(cudaMallocHost(&j.hAddPack, std::max<size_t>(nAdd, 1) * blk * sizeof(ScalarType)));
+  j.dAddPoints.Resize(std::max<size_t>(nAdd, 1));
+  j.dAddPoints.Upload(j.addPoints.data(), nAdd);
+  j.dAddPack.Resize(std::max<size_t>(nAdd, 1) * blk);
+  j.hAddPack.Resize(std::max<size_t>(nAdd, 1) * blk);
 
   /*--- Row pointers of L and U, to delete rows. ---*/
-  gpuErrChk(cudaMalloc(&j.dRowPtrL, (nPointDomain + 1) * sizeof(su2uint)));
-  gpuErrChk(cudaMalloc(&j.dRowPtrU, (nPointDomain + 1) * sizeof(su2uint)));
-  gpuErrChk(cudaMemcpy(j.dRowPtrL, mat.row_ptr_l, (nPointDomain + 1) * sizeof(su2uint), cudaMemcpyHostToDevice));
-  gpuErrChk(cudaMemcpy(j.dRowPtrU, mat.row_ptr_u, (nPointDomain + 1) * sizeof(su2uint), cudaMemcpyHostToDevice));
+  j.dRowPtrL.Upload(mat.row_ptr_l, nPointDomain + 1);
+  j.dRowPtrU.Upload(mat.row_ptr_u, nPointDomain + 1);
 }
 
 template <class ScalarType>
@@ -2322,16 +2304,18 @@ void CSysMatrix<ScalarType>::JoinBoundaryWithDevice() {
   /*--- The host diagonal blocks of the points where the host added to them are added to the device ones. ---*/
   const auto nAdd = j.addPoints.size();
   if (nAdd > 0) {
-    for (size_t i = 0; i < nAdd; ++i) std::memcpy(j.hAddPack + i * blk, &mat.d[j.addPoints[i] * blk], blk * sizeof(ScalarType));
-    gpuErrChk(cudaMemcpy(j.dAddPack, j.hAddPack, nAdd * blk * sizeof(ScalarType), cudaMemcpyHostToDevice));
+    for (size_t i = 0; i < nAdd; ++i) {
+      std::memcpy(j.hAddPack.get() + i * blk, &mat.d[j.addPoints[i] * blk], blk * sizeof(ScalarType));
+    }
+    gpuErrChk(cudaMemcpy(j.dAddPack.get(), j.hAddPack.get(), nAdd * blk * sizeof(ScalarType), cudaMemcpyHostToDevice));
     transfer_stats.joinDiagonal += nAdd * blk * sizeof(ScalarType);
-    AddBlocksKernel<<<JoinBlocks(nAdd * blk), kJoinThreads>>>(gpu.d, j.dAddPoints, nAdd, blk, j.dAddPack);
+    AddBlocksKernel<<<JoinBlocks(nAdd * blk), kJoinThreads>>>(gpu.d, j.dAddPoints.get(), nAdd, blk, j.dAddPack.get());
   }
 
   /*--- The rows that the host rewrote replace the ones of the device. ---*/
   const auto nD = j.points.size(), nL = j.lIdx.size(), nU = j.uIdx.size();
   if (j.PackBlocks() > 0) {
-    ScalarType* pack = j.hPack;
+    ScalarType* pack = j.hPack.get();
     for (size_t i = 0; i < nD; ++i) std::memcpy(pack + i * blk, &mat.d[j.points[i] * blk], blk * sizeof(ScalarType));
     pack += nD * blk;
     for (size_t i = 0; i < nL; ++i) std::memcpy(pack + i * blk, &mat.l[j.lIdx[i] * blk], blk * sizeof(ScalarType));
@@ -2339,12 +2323,14 @@ void CSysMatrix<ScalarType>::JoinBoundaryWithDevice() {
     for (size_t i = 0; i < nU; ++i) std::memcpy(pack + i * blk, &mat.u[j.uIdx[i] * blk], blk * sizeof(ScalarType));
 
     const size_t bytes = j.PackBlocks() * blk * sizeof(ScalarType);
-    gpuErrChk(cudaMemcpy(j.dPack, j.hPack, bytes, cudaMemcpyHostToDevice));
+    gpuErrChk(cudaMemcpy(j.dPack.get(), j.hPack.get(), bytes, cudaMemcpyHostToDevice));
     transfer_stats.joinRows += bytes;
-    if (nD) ScatterBlocksKernel<<<JoinBlocks(nD * blk), kJoinThreads>>>(gpu.d, j.dPoints, nD, blk, j.dPack);
-    if (nL) ScatterBlocksKernel<<<JoinBlocks(nL * blk), kJoinThreads>>>(gpu.l, j.dL, nL, blk, j.dPack + nD * blk);
+    if (nD) ScatterBlocksKernel<<<JoinBlocks(nD * blk), kJoinThreads>>>(gpu.d, j.dPoints.get(), nD, blk, j.dPack.get());
+    if (nL)
+      ScatterBlocksKernel<<<JoinBlocks(nL * blk), kJoinThreads>>>(gpu.l, j.dL.get(), nL, blk, j.dPack.get() + nD * blk);
     if (nU) {
-      ScatterBlocksKernel<<<JoinBlocks(nU * blk), kJoinThreads>>>(gpu.u, j.dU, nU, blk, j.dPack + (nD + nL) * blk);
+      ScatterBlocksKernel<<<JoinBlocks(nU * blk), kJoinThreads>>>(gpu.u, j.dU.get(), nU, blk,
+                                                                  j.dPack.get() + (nD + nL) * blk);
     }
   }
 
@@ -2352,18 +2338,13 @@ void CSysMatrix<ScalarType>::JoinBoundaryWithDevice() {
    *    deleted on the host, and are not recorded). ---*/
   const size_t nRec = j.recPoints.size();
   if (nRec > 0) {
-    if (j.recCapacity < nRec) {
-      cudaFree(j.dRecPoints);
-      cudaFree(j.dRecRows);
-      gpuErrChk(cudaMalloc(&j.dRecPoints, nRec * sizeof(unsigned long)));
-      gpuErrChk(cudaMalloc(&j.dRecRows, nRec * sizeof(unsigned long)));
-      j.recCapacity = nRec;
-    }
-    gpuErrChk(cudaMemcpy(j.dRecPoints, j.recPoints.data(), nRec * sizeof(unsigned long), cudaMemcpyHostToDevice));
-    gpuErrChk(cudaMemcpy(j.dRecRows, j.recRows.data(), nRec * sizeof(unsigned long), cudaMemcpyHostToDevice));
+    j.dRecPoints.Reserve(nRec);
+    j.dRecRows.Reserve(nRec);
+    gpuErrChk(cudaMemcpy(j.dRecPoints.get(), j.recPoints.data(), nRec * sizeof(unsigned long), cudaMemcpyHostToDevice));
+    gpuErrChk(cudaMemcpy(j.dRecRows.get(), j.recRows.data(), nRec * sizeof(unsigned long), cudaMemcpyHostToDevice));
     transfer_stats.joinRows += 2 * nRec * sizeof(unsigned long);
-    DeleteRowsKernel<<<JoinBlocks(nRec), kJoinThreads>>>(gpu.d, gpu.l, gpu.u, j.dRowPtrL, j.dRowPtrU, nVar, nEqn,
-                                                         j.dRecPoints, j.dRecRows, nRec);
+    DeleteRowsKernel<<<JoinBlocks(nRec), kJoinThreads>>>(gpu.d, gpu.l, gpu.u, j.dRowPtrL.get(), j.dRowPtrU.get(), nVar,
+                                                         nEqn, j.dRecPoints.get(), j.dRecRows.get(), nRec);
     j.recPoints.clear();
     j.recRows.clear();
   }
