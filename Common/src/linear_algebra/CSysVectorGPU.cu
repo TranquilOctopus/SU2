@@ -71,6 +71,70 @@ __device__ __forceinline__ bool LastBlockToFinish(unsigned int* counter) {
   return isLast;
 }
 
+/*! \brief Warp-level reduction by a fixed shuffle tree, lane 0 of every warp gets the sum of the warp. */
+template <class ScalarType>
+__device__ __forceinline__ ScalarType WarpSum(ScalarType val) {
+  for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+  return val;
+}
+
+/*!
+ * \brief Sum of the values of the threads of a block of DOT_WARPS_PER_BLOCK warps, the warps by their shuffle tree and
+ *        the warps of the block by a fixed loop. Thread 0 gets the sum, the others zero.
+ * \note Must be called by every thread of the block.
+ */
+template <class ScalarType>
+__device__ __forceinline__ ScalarType BlockSum(ScalarType val) {
+  __shared__ ScalarType warpSums[DOT_WARPS_PER_BLOCK];
+  val = WarpSum(val);
+  if (threadIdx.x % 32u == 0) warpSums[threadIdx.x / 32u] = val;
+  __syncthreads();
+
+  ScalarType total = 0;
+  if (threadIdx.x == 0) {
+    for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) total += warpSums[w];
+  }
+  return total;
+}
+
+/*!
+ * \brief The end of a single dot product: the block stores its partial sum, the last block adds them in the order of the
+ *        blocks into result[0].
+ */
+template <class ScalarType>
+__device__ __forceinline__ void FinishDot(ScalarType threadSum, ScalarType* __restrict__ partial,
+                                          unsigned int* __restrict__ counter, ScalarType* __restrict__ result) {
+  const ScalarType blockSum = BlockSum(threadSum);
+  if (threadIdx.x == 0) partial[blockIdx.x] = blockSum;
+
+  if (!LastBlockToFinish(counter)) return;
+
+  /*--- Last block: thread t adds the partials t, t + blockDim, ... (in that order), then the same tree as above. ---*/
+  ScalarType sum = 0;
+  for (unsigned int b = threadIdx.x; b < gridDim.x; b += blockDim.x) sum += __ldcg(&partial[b]);
+  const ScalarType total = BlockSum(sum);
+  if (threadIdx.x == 0) result[0] = total;
+}
+
+/*!
+ * \brief The end of the multiple dot products: the last block adds, for each of the n entries, the rows of the partial
+ *        sums (one row of n per block) in a fixed order into D.
+ * \note One warp per entry, lane l adds the rows l, l + 32, ... in order, then the shuffle tree.
+ */
+template <class ScalarType>
+__device__ __forceinline__ void CombineRows(const ScalarType* __restrict__ partial, unsigned int n,
+                                            ScalarType* __restrict__ D) {
+  const unsigned int lane = threadIdx.x % 32u;
+  for (unsigned int t = threadIdx.x / 32u; t < n; t += blockDim.x / 32u) {
+    ScalarType sum = 0;
+    for (unsigned int blk = lane; blk < gridDim.x; blk += 32u) {
+      sum += __ldcg(&partial[static_cast<unsigned long>(blk) * n + t]);
+    }
+    sum = WarpSum(sum);
+    if (lane == 0) D[t] = sum;
+  }
+}
+
 /*!
  * \brief Single dot product result[0] = <x, y>. Deterministic: every thread sums a fixed set of elements in a fixed
  *        order (grid-stride loop), the warps combine by a fixed shuffle tree, the warps of a block by a fixed
@@ -81,41 +145,13 @@ template <class ScalarType>
 __global__ void DotKernel(const ScalarType* __restrict__ x, const ScalarType* __restrict__ y, unsigned long size,
                           ScalarType* __restrict__ partial, unsigned int* __restrict__ counter,
                           ScalarType* __restrict__ result) {
-  __shared__ ScalarType warpSums[DOT_WARPS_PER_BLOCK];
-  const unsigned int lane = threadIdx.x % 32u;
-  const unsigned int warpId = threadIdx.x / 32u;
-
   ScalarType sum = 0;
   const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
   for (auto k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x; k < size; k += stride) {
     sum += x[k] * y[k];
   }
 
-  /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's sum. ---*/
-  for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
-
-  if (lane == 0) warpSums[warpId] = sum;
-  __syncthreads();
-
-  if (threadIdx.x == 0) {
-    ScalarType blockSum = 0;
-    for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) blockSum += warpSums[w];
-    partial[blockIdx.x] = blockSum;
-  }
-
-  if (!LastBlockToFinish(counter)) return;
-
-  /*--- Last block: thread t adds the partials t, t + blockDim, ... (in that order), then the same tree as above. ---*/
-  sum = 0;
-  for (unsigned int b = threadIdx.x; b < gridDim.x; b += blockDim.x) sum += __ldcg(&partial[b]);
-  for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
-  if (lane == 0) warpSums[warpId] = sum;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    ScalarType total = 0;
-    for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) total += warpSums[w];
-    result[0] = total;
-  }
+  FinishDot(sum, partial, counter, result);
 }
 
 /*!
@@ -210,9 +246,7 @@ __global__ void __launch_bounds__(MULTIDOT_THREADS)
       /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's sum. ---*/
 #pragma unroll
       for (unsigned int t = 0; t < MULTIDOT_TILE; ++t) {
-        ScalarType val = acc[t];
-        for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
-        acc[t] = val;
+        acc[t] = WarpSum(acc[t]);
       }
       if (lane == 0) {
 #pragma unroll
@@ -233,17 +267,7 @@ __global__ void __launch_bounds__(MULTIDOT_THREADS)
     }
   }
 
-  if (!LastBlockToFinish(counter)) return;
-
-  /*--- Last block: one warp per entry, lane l adds the rows l, l + 32, ... in order, then the shuffle tree. ---*/
-  for (unsigned int t = warpId; t < nm; t += kWarps) {
-    ScalarType sum = 0;
-    for (unsigned int blk = lane; blk < gridDim.x; blk += 32u) {
-      sum += __ldcg(&partial[static_cast<unsigned long>(blk) * nm + t]);
-    }
-    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
-    if (lane == 0) D[t] = sum;
-  }
+  if (LastBlockToFinish(counter)) CombineRows(partial, nm, D);
 }
 
 
@@ -357,10 +381,7 @@ __global__ void __launch_bounds__(DOT_THREADS_PER_BLOCK)
     FusedLinCombNormKernel(FusedLinCombArgs<ScalarType> args, unsigned int nu, ScalarType* v, unsigned long nSize,
                            unsigned long nDomain, ScalarType* __restrict__ partial,
                            unsigned int* __restrict__ counter, ScalarType* __restrict__ result) {
-  __shared__ ScalarType warpSums[DOT_WARPS_PER_BLOCK];
   __shared__ ScalarType sw[DevW ? FUSED_MAX : 1];
-  const unsigned int lane = threadIdx.x % 32u;
-  const unsigned int warpId = threadIdx.x / 32u;
   FusedStageWeights<DevW>(args, nu, sw);
 
   ScalarType sum = 0;
@@ -371,30 +392,7 @@ __global__ void __launch_bounds__(DOT_THREADS_PER_BLOCK)
     if (k < nDomain) sum = FmaRN(val, val, sum);
   }
 
-  /*--- The rest is DotKernel. ---*/
-  for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
-
-  if (lane == 0) warpSums[warpId] = sum;
-  __syncthreads();
-
-  if (threadIdx.x == 0) {
-    ScalarType blockSum = 0;
-    for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) blockSum += warpSums[w];
-    partial[blockIdx.x] = blockSum;
-  }
-
-  if (!LastBlockToFinish(counter)) return;
-
-  sum = 0;
-  for (unsigned int b = threadIdx.x; b < gridDim.x; b += blockDim.x) sum += __ldcg(&partial[b]);
-  for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
-  if (lane == 0) warpSums[warpId] = sum;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    ScalarType total = 0;
-    for (unsigned int w = 0; w < DOT_WARPS_PER_BLOCK; ++w) total += warpSums[w];
-    result[0] = total;
-  }
+  FinishDot(sum, partial, counter, result);
 }
 
 /*!
@@ -442,9 +440,7 @@ __global__ void __launch_bounds__(MULTIDOT_THREADS)
   /*--- Warp-level reduction: after this, lane 0 of every warp holds that warp's sum. ---*/
 #pragma unroll
   for (unsigned int a = 0; a < NA; ++a) {
-    ScalarType x = acc[a];
-    for (int offset = 16; offset > 0; offset >>= 1) x += __shfl_down_sync(0xFFFFFFFFu, x, offset);
-    acc[a] = x;
+    acc[a] = WarpSum(acc[a]);
   }
   if (lane == 0) {
 #pragma unroll
@@ -459,17 +455,7 @@ __global__ void __launch_bounds__(MULTIDOT_THREADS)
     partial[static_cast<unsigned long>(blockIdx.x) * nd + threadIdx.x] = sum;
   }
 
-  if (!LastBlockToFinish(counter)) return;
-
-  /*--- Last block: one warp per entry, lane l adds the rows l, l + 32, ... in order, then the shuffle tree. ---*/
-  for (unsigned int t = warpId; t < nd; t += kWarps) {
-    ScalarType sum = 0;
-    for (unsigned int blk = lane; blk < gridDim.x; blk += 32u) {
-      sum += __ldcg(&partial[static_cast<unsigned long>(blk) * nd + t]);
-    }
-    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
-    if (lane == 0) D[t] = sum;
-  }
+  if (LastBlockToFinish(counter)) CombineRows(partial, nd, D);
 }
 
 
