@@ -49,19 +49,8 @@ namespace {
 
 constexpr double EPS_INC = 1.0E-16; /*!< \brief EPS of option_structure.hpp. */
 
-struct IncKernelArgs {
+struct IncKernelArgs : EdgeLoopArgs {
   ef::IncEdgeSetup setup;
-  ef::FlowView view;
-  double umusclRamp;
-  bool implicit;
-  const unsigned long* node0;
-  const unsigned long* node1;
-  const uint32_t* edgeToLower;
-  double* residual;
-  su2mixedfloat* diagonal;
-  su2mixedfloat* lower;
-  su2mixedfloat* upper;
-  double* massFlux;
 };
 
 /*--- CNumerics::GetInviscidIncProjFlux. ---*/
@@ -550,15 +539,9 @@ __global__ void IncEdgeAssemblyKernel(IncKernelArgs a, const uint32_t* __restric
 
 template <int nDim, bool kCentered>
 void LaunchIncColors(const IncKernelArgs& args, const uint32_t* colorEdges, const std::vector<size_t>& colorBegin) {
-  const size_t nColor = colorBegin.size() - 1;
-  for (size_t iColor = 0; iColor < nColor; ++iColor) {
-    const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
-    if (n > 0) {
-      const unsigned blocks = static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE);
-      IncEdgeAssemblyKernel<nDim, kCentered><<<blocks, BLOCK_SIZE>>>(args, colorEdges + colorBegin[iColor], n);
-    }
-  }
-  gpuErrChk(cudaGetLastError());
+  ForEachColor(colorEdges, colorBegin, [&](const uint32_t* edges, unsigned blocks, size_t n) {
+    IncEdgeAssemblyKernel<nDim, kCentered><<<blocks, BLOCK_SIZE>>>(args, edges, n);
+  });
 }
 
 }  // namespace
@@ -571,87 +554,43 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
   const size_t nPoint = s.nPoint, nEdge = s.nEdge, nVar = setup.nDim + 2;
   if (nEdge == 0) return true;
 
-  if (targets.residual == nullptr || (implicit && (targets.diagonal == nullptr || targets.lower == nullptr ||
-                                                   targets.upper == nullptr))) {
-    throw std::runtime_error("CEdgeFluxDevice::ComputeInc: a target of the assembly is missing.");
-  }
+  s.CheckTargets(targets, implicit, "CEdgeFluxDevice::ComputeInc");
 
   /*--- The view of the device: what is on the device, and the staging copies of what is not. ---*/
   const ef::FlowView& h = hostView;
   ef::FlowView v = deviceView;
 
-  auto matrix = [&](ef::MatrixView<double>& dst, const ef::MatrixView<double>& src, Slot slot, size_t rows) {
-    if (src.ptr != nullptr) dst = {s.staging[slot].Upload(src.ptr, rows * src.ld), src.ld};
-  };
-  auto matrix3 = [&](ef::Matrix3View<double>& dst, const ef::Matrix3View<double>& src, Slot slot) {
-    if (src.ptr != nullptr) dst = {s.staging[slot].Upload(src.ptr, nPoint * src.ld), src.ld, src.inner};
-  };
-
   const bool limiter = setup.muscl && setup.limiterType != LIMITER::NONE &&
                        setup.limiterType != LIMITER::VAN_ALBADA_EDGE;
   const bool counter = setup.muscl && setup.energy;
 
-  matrix(v.normal, h.normal, SLOT_NORMAL, nEdge);
-  matrix(v.coord, h.coord, SLOT_COORD, nPoint);
-  matrix(v.primitives, h.primitives, SLOT_PRIMITIVES, nPoint);
-  if (setup.muscl) matrix3(v.gradRecon, h.gradRecon, SLOT_GRAD_RECON);
-  if (setup.viscous) matrix3(v.gradPrim, h.gradPrim, SLOT_GRAD_PRIM);
-  if (limiter) matrix(v.limiter, h.limiter, SLOT_LIMITER, nPoint);
+  s.Stage(v.normal, h.normal, SLOT_NORMAL, nEdge);
+  s.Stage(v.coord, h.coord, SLOT_COORD, nPoint);
+  s.Stage(v.primitives, h.primitives, SLOT_PRIMITIVES, nPoint);
+  if (setup.muscl) s.Stage(v.gradRecon, h.gradRecon, SLOT_GRAD_RECON);
+  if (setup.viscous) s.Stage(v.gradPrim, h.gradPrim, SLOT_GRAD_PRIM);
+  if (limiter) s.Stage(v.limiter, h.limiter, SLOT_LIMITER, nPoint);
 
   /*--- The memory of the non-physical reconstructions, see Compute. ---*/
-  if (counter && h.nonPhysCounter != nullptr) {
-    if (s.resident && s.counterReady) {
-      v.nonPhysCounter = s.counter.get();
-    } else {
-      v.nonPhysCounter = s.counter.Upload(h.nonPhysCounter, nEdge);
-      s.counterReady = true;
-    }
-  }
+  int8_t* hostCounter = counter ? h.nonPhysCounter : nullptr;
+  if (hostCounter != nullptr) v.nonPhysCounter = s.StageOnce(s.counter, hostCounter, nEdge, s.counterReady);
   if (setup.scheme != ef::IncFluxScheme::FDS) {
-    auto vector = [&](ef::VectorView<double>& dst, const ef::VectorView<double>& src, Slot slot) {
-      if (src.ptr != nullptr) dst = {s.staging[slot].Upload(src.ptr, nPoint)};
-    };
-    vector(v.lambda, h.lambda, SLOT_LAMBDA);
+    s.Stage(v.lambda, h.lambda, SLOT_LAMBDA);
     if (setup.scheme == ef::IncFluxScheme::JST) {
-      vector(v.sensor, h.sensor, SLOT_SENSOR);
-      matrix(v.undivLaplacian, h.undivLaplacian, SLOT_LAPLACIAN, nPoint);
+      s.Stage(v.sensor, h.sensor, SLOT_SENSOR);
+      s.Stage(v.undivLaplacian, h.undivLaplacian, SLOT_LAPLACIAN, nPoint);
     }
-    if (h.nNeighbor != nullptr) {
-      if (s.resident && s.neighborsReady) {
-        v.nNeighbor = s.nNeighbor.get();
-      } else {
-        v.nNeighbor = s.nNeighbor.Upload(h.nNeighbor, nPoint);
-        s.neighborsReady = true;
-      }
-    }
+    if (h.nNeighbor != nullptr) v.nNeighbor = s.StageOnce(s.nNeighbor, h.nNeighbor, nPoint, s.neighborsReady);
   }
 
   if (counter && v.nonPhysCounter == nullptr) {
     throw std::runtime_error("CEdgeFluxDevice::ComputeInc: the counters of the non-physical edges are missing.");
   }
 
-  double* dMassFlux = nullptr;
-  if (edgeMassFlux != nullptr) {
-    s.massFlux.Reserve(nEdge);
-    dMassFlux = s.massFlux.get();
-  }
+  double* dMassFlux = s.MassFluxBuffer(edgeMassFlux);
+  s.ClearTargets(targets, implicit, clear, nVar);
+  const IncKernelArgs args{s.LoopArgs(v, umusclRamp, implicit, targets, dMassFlux), setup};
 
-  if (clear != ClearMode::NONE) {
-    gpuErrChk(cudaMemset(targets.residual, 0, nPoint * nVar * sizeof(double)));
-    if (implicit) {
-      gpuErrChk(cudaMemset(targets.diagonal, 0, nPoint * nVar * nVar * sizeof(su2mixedfloat)));
-      if (clear == ClearMode::ALL) {
-        gpuErrChk(cudaMemset(targets.lower, 0, targets.nnzLower * nVar * nVar * sizeof(su2mixedfloat)));
-        gpuErrChk(cudaMemset(targets.upper, 0, targets.nnzUpper * nVar * nVar * sizeof(su2mixedfloat)));
-      }
-    }
-  }
-
-  IncKernelArgs args{setup, v, umusclRamp, implicit, s.node0.get(), s.node1.get(),
-                     s.edgeToLower.get(), targets.residual, targets.diagonal, targets.lower, targets.upper,
-                     dMassFlux};
-
-  const size_t nColor = NumColors();
   const uint32_t* colorEdges = s.colorEdges.get();
   if (setup.scheme == ef::IncFluxScheme::FDS) {
     if (setup.nDim == 2) LaunchIncColors<2, false>(args, colorEdges, s.colorBegin);
@@ -661,17 +600,7 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
     else LaunchIncColors<3, true>(args, colorEdges, s.colorBegin);
   }
 
-  /*--- Results to the host. The copies wait for the kernels (same stream). ---*/
-  if (counter && h.nonPhysCounter != nullptr && !s.resident) {
-    gpuErrChk(cudaMemcpy(h.nonPhysCounter, s.counter.get(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
-    s.bytesDown += nEdge * sizeof(int8_t);
-  }
-  if (edgeMassFlux != nullptr && !s.resident) {
-    gpuErrChk(cudaMemcpy(edgeMassFlux, dMassFlux, nEdge * sizeof(double), cudaMemcpyDeviceToHost));
-    s.bytesDown += nEdge * sizeof(double);
-  }
-  gpuErrChk(cudaDeviceSynchronize());
-  gpuErrChk(cudaGetLastError());
+  s.CopyBack(hostCounter, edgeMassFlux);
 
   return true;
 }

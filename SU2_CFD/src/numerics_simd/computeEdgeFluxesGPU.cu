@@ -57,20 +57,9 @@ namespace {
 template <size_t nDim>
 using ViscousTerms = ef::CompressibleViscousTerms<nDim, ef::IdealGasThermo, false>;
 
-/*--- What every launch of a call has in common. ---*/
-struct KernelArgs {
+/*--- The arguments of the kernel. ---*/
+struct KernelArgs : EdgeLoopArgs {
   ef::FlowParams params;
-  ef::FlowView view;
-  double umusclRamp;
-  bool implicit;
-  const unsigned long* node0;
-  const unsigned long* node1;
-  const uint32_t* edgeToLower;
-  double* residual;
-  su2mixedfloat* diagonal;
-  su2mixedfloat* lower;
-  su2mixedfloat* upper;
-  double* massFlux;
 };
 
 /*--- The function that computes the flux of an edge. ---*/
@@ -214,15 +203,9 @@ std::vector<std::vector<uint32_t>> GreedyColoring(size_t nPoint, size_t nEdge, c
 
 template <size_t nDim, class Flux, class Terms, EdgeFamily Family>
 void LaunchColors(const KernelArgs& args, const uint32_t* colorEdges, const std::vector<size_t>& colorBegin) {
-  const size_t nColor = colorBegin.size() - 1;
-  for (size_t iColor = 0; iColor < nColor; ++iColor) {
-    const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
-    if (n > 0) {
-      const unsigned blocks = static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE);
-      EdgeAssemblyKernel<nDim, Flux, Terms, Family><<<blocks, BLOCK_SIZE>>>(args, colorEdges + colorBegin[iColor], n);
-    }
-  }
-  gpuErrChk(cudaGetLastError());
+  ForEachColor(colorEdges, colorBegin, [&](const uint32_t* edges, unsigned blocks, size_t n) {
+    EdgeAssemblyKernel<nDim, Flux, Terms, Family><<<blocks, BLOCK_SIZE>>>(args, edges, n);
+  });
 }
 
 /*--- With or without the viscous terms. ---*/
@@ -383,109 +366,51 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
   const size_t nPoint = s.nPoint, nEdge = s.nEdge, nVar = setup.nDim + 2;
   if (nEdge == 0) return true;
 
-  if (targets.residual == nullptr || (implicit && (targets.diagonal == nullptr || targets.lower == nullptr ||
-                                                   targets.upper == nullptr))) {
-    throw std::runtime_error("CEdgeFluxDevice::Compute: a target of the assembly is missing.");
-  }
+  s.CheckTargets(targets, implicit, "CEdgeFluxDevice::Compute");
 
   /*--- The view of the device: what is on the device, and the staging copies of what is not. ---*/
   const ef::FlowView& h = hostView;
   ef::FlowView v = deviceView;
 
-  auto matrix = [&](ef::MatrixView<double>& dst, const ef::MatrixView<double>& src, Slot slot, size_t rows) {
-    if (src.ptr != nullptr) dst = {s.staging[slot].Upload(src.ptr, rows * src.ld), src.ld};
-  };
-  auto vector = [&](ef::VectorView<double>& dst, const ef::VectorView<double>& src, Slot slot) {
-    if (src.ptr != nullptr) dst = {s.staging[slot].Upload(src.ptr, nPoint)};
-  };
-  auto matrix3 = [&](ef::Matrix3View<double>& dst, const ef::Matrix3View<double>& src, Slot slot) {
-    if (src.ptr != nullptr) dst = {s.staging[slot].Upload(src.ptr, nPoint * src.ld), src.ld, src.inner};
-  };
-
   const auto use = FieldsRead(setup);
-  matrix(v.normal, h.normal, SLOT_NORMAL, nEdge);
-  matrix(v.coord, h.coord, SLOT_COORD, nPoint);
-  matrix(v.primitives, h.primitives, SLOT_PRIMITIVES, nPoint);
-  if (use.reconstruction) matrix3(v.gradRecon, h.gradRecon, SLOT_GRAD_RECON);
-  if (use.viscousGradient) matrix3(v.gradPrim, h.gradPrim, SLOT_GRAD_PRIM);
-  if (use.limiter) matrix(v.limiter, h.limiter, SLOT_LIMITER, nPoint);
-  if (use.lambda) vector(v.lambda, h.lambda, SLOT_LAMBDA);
-  if (use.sensor) vector(v.sensor, h.sensor, SLOT_SENSOR);
-  if (use.laplacian) matrix(v.undivLaplacian, h.undivLaplacian, SLOT_LAPLACIAN, nPoint);
-  if (use.roeDissipation) vector(v.roeDissip, h.roeDissip, SLOT_ROE_DISSIP);
-  if (use.gridVelocity) matrix(v.gridVel, h.gridVel, SLOT_GRID_VEL, nPoint);
-  if (use.wallShear) vector(v.tauWall, h.tauWall, SLOT_TAU_WALL);
+  s.Stage(v.normal, h.normal, SLOT_NORMAL, nEdge);
+  s.Stage(v.coord, h.coord, SLOT_COORD, nPoint);
+  s.Stage(v.primitives, h.primitives, SLOT_PRIMITIVES, nPoint);
+  if (use.reconstruction) s.Stage(v.gradRecon, h.gradRecon, SLOT_GRAD_RECON);
+  if (use.viscousGradient) s.Stage(v.gradPrim, h.gradPrim, SLOT_GRAD_PRIM);
+  if (use.limiter) s.Stage(v.limiter, h.limiter, SLOT_LIMITER, nPoint);
+  if (use.lambda) s.Stage(v.lambda, h.lambda, SLOT_LAMBDA);
+  if (use.sensor) s.Stage(v.sensor, h.sensor, SLOT_SENSOR);
+  if (use.laplacian) s.Stage(v.undivLaplacian, h.undivLaplacian, SLOT_LAPLACIAN, nPoint);
+  if (use.roeDissipation) s.Stage(v.roeDissip, h.roeDissip, SLOT_ROE_DISSIP);
+  if (use.gridVelocity) s.Stage(v.gridVel, h.gridVel, SLOT_GRID_VEL, nPoint);
+  if (use.wallShear) s.Stage(v.tauWall, h.tauWall, SLOT_TAU_WALL);
   if (use.numNeighbors && h.nNeighbor != nullptr) {
-    if (s.resident && s.neighborsReady) {
-      v.nNeighbor = s.nNeighbor.get();
-    } else {
-      v.nNeighbor = s.nNeighbor.Upload(h.nNeighbor, nPoint);
-      s.neighborsReady = true;
-    }
+    v.nNeighbor = s.StageOnce(s.nNeighbor, h.nNeighbor, nPoint, s.neighborsReady);
   }
   if (use.outlierAndCounter && h.outlier != nullptr) {
-    if (s.resident && s.outliersReady) {
-      v.outlier = s.outlier.get();
-    } else {
-      v.outlier = s.outlier.Upload(h.outlier, nPoint);
-      s.outliersReady = true;
-    }
+    v.outlier = s.StageOnce(s.outlier, h.outlier, nPoint, s.outliersReady);
   }
 
   /*--- The memory of the non-physical reconstructions is a state of the host that the kernel updates (in resident
    *    mode it lives on the device after the first call). ---*/
-  if (use.outlierAndCounter && h.nonPhysCounter != nullptr) {
-    if (s.resident && s.counterReady) {
-      v.nonPhysCounter = s.counter.get();
-    } else {
-      v.nonPhysCounter = s.counter.Upload(h.nonPhysCounter, nEdge);
-      s.counterReady = true;
-    }
-  }
+  int8_t* hostCounter = use.outlierAndCounter ? h.nonPhysCounter : nullptr;
+  if (hostCounter != nullptr) v.nonPhysCounter = s.StageOnce(s.counter, hostCounter, nEdge, s.counterReady);
   v.edgeNodes[0] = s.node0.get();
   v.edgeNodes[1] = s.node1.get();
 
-  double* dMassFlux = nullptr;
-  if (edgeMassFlux != nullptr) {
-    s.massFlux.Reserve(nEdge);
-    dMassFlux = s.massFlux.get();
-  }
-
-  /*--- Clear. ---*/
-  if (clear != ClearMode::NONE) {
-    gpuErrChk(cudaMemset(targets.residual, 0, nPoint * nVar * sizeof(double)));
-    if (implicit) {
-      gpuErrChk(cudaMemset(targets.diagonal, 0, nPoint * nVar * nVar * sizeof(su2mixedfloat)));
-      if (clear == ClearMode::ALL) {
-        gpuErrChk(cudaMemset(targets.lower, 0, targets.nnzLower * nVar * nVar * sizeof(su2mixedfloat)));
-        gpuErrChk(cudaMemset(targets.upper, 0, targets.nnzUpper * nVar * nVar * sizeof(su2mixedfloat)));
-      }
-    }
-  }
-
-  KernelArgs args{setup.params, v, umusclRamp, implicit, s.node0.get(), s.node1.get(),
-                  s.edgeToLower.get(), targets.residual, targets.diagonal, targets.lower, targets.upper,
-                  dMassFlux};
+  double* dMassFlux = s.MassFluxBuffer(edgeMassFlux);
+  s.ClearTargets(targets, implicit, clear, nVar);
+  const KernelArgs args{s.LoopArgs(v, umusclRamp, implicit, targets, dMassFlux), setup.params};
 
   /*--- Launch, one kernel per colour. ---*/
-  const size_t nColor = NumColors();
   if (setup.nDim == 2) {
     Dispatch<2>(setup, args, s.colorEdges.get(), s.colorBegin);
   } else {
     Dispatch<3>(setup, args, s.colorEdges.get(), s.colorBegin);
   }
 
-  /*--- Results to the host. The copies wait for the kernels (same stream). ---*/
-  if (use.outlierAndCounter && h.nonPhysCounter != nullptr && !s.resident) {
-    gpuErrChk(cudaMemcpy(h.nonPhysCounter, s.counter.get(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
-    s.bytesDown += nEdge * sizeof(int8_t);
-  }
-  if (edgeMassFlux != nullptr && !s.resident) {
-    gpuErrChk(cudaMemcpy(edgeMassFlux, dMassFlux, nEdge * sizeof(double), cudaMemcpyDeviceToHost));
-    s.bytesDown += nEdge * sizeof(double);
-  }
-  gpuErrChk(cudaDeviceSynchronize());
-  gpuErrChk(cudaGetLastError());
+  s.CopyBack(hostCounter, edgeMassFlux);
 
   return true;
 }

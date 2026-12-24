@@ -27,6 +27,8 @@
 #pragma once
 
 #include <array>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "../../include/numerics_simd/device/computeEdgeFluxesGPU.hpp"
@@ -42,6 +44,32 @@ enum Slot {
   SLOT_NORMAL, SLOT_COORD, SLOT_PRIMITIVES, SLOT_GRAD_RECON, SLOT_GRAD_PRIM, SLOT_LIMITER, SLOT_LAMBDA, SLOT_SENSOR, SLOT_LAPLACIAN, SLOT_ROE_DISSIP, SLOT_GRID_VEL,
   SLOT_TAU_WALL, SLOT_NUM_SLOTS
 };
+
+/*! \brief What the kernel arguments of the flux functions have in common: the data, the maps and the targets. */
+struct EdgeLoopArgs {
+  ef::FlowView view;
+  double umusclRamp;
+  bool implicit;
+  const unsigned long* node0;
+  const unsigned long* node1;
+  const uint32_t* edgeToLower;
+  double* residual;
+  su2mixedfloat* diagonal;
+  su2mixedfloat* lower;
+  su2mixedfloat* upper;
+  double* massFlux;
+};
+
+/*! \brief One launch per colour: launch(edges of the colour, number of blocks, number of edges). */
+template <class Launch>
+void ForEachColor(const uint32_t* colorEdges, const std::vector<size_t>& colorBegin, Launch&& launch) {
+  const size_t nColor = colorBegin.size() - 1;
+  for (size_t iColor = 0; iColor < nColor; ++iColor) {
+    const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
+    if (n > 0) launch(colorEdges + colorBegin[iColor], static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE), n);
+  }
+  gpuErrChk(cudaGetLastError());
+}
 
 struct CEdgeFluxDevice::Impl {
   size_t nPoint = 0, nEdge = 0;
@@ -65,6 +93,71 @@ struct CEdgeFluxDevice::Impl {
                    nNeighbor.Uploaded() + outlier.Uploaded() + counter.Uploaded() + massFlux.Uploaded();
     for (const auto& buffer : staging) total += buffer.Uploaded();
     return total;
+  }
+
+  void CheckTargets(const AssemblyTargets& targets, bool implicit, const char* who) const {
+    if (targets.residual == nullptr || (implicit && (targets.diagonal == nullptr || targets.lower == nullptr ||
+                                                     targets.upper == nullptr))) {
+      throw std::runtime_error(std::string(who) + ": a target of the assembly is missing.");
+    }
+  }
+
+  /*--- Copy of a host field (if set) to its staging buffer, the view of the device then points there. ---*/
+  void Stage(ef::MatrixView<double>& dst, const ef::MatrixView<double>& src, Slot slot, size_t rows) {
+    if (src.ptr != nullptr) dst = {staging[slot].Upload(src.ptr, rows * src.ld), src.ld};
+  }
+  void Stage(ef::VectorView<double>& dst, const ef::VectorView<double>& src, Slot slot) {
+    if (src.ptr != nullptr) dst = {staging[slot].Upload(src.ptr, nPoint)};
+  }
+  void Stage(ef::Matrix3View<double>& dst, const ef::Matrix3View<double>& src, Slot slot) {
+    if (src.ptr != nullptr) dst = {staging[slot].Upload(src.ptr, nPoint * src.ld), src.ld, src.inner};
+  }
+
+  /*--- A host array that is copied once in resident mode (every time otherwise), see SetResident. ---*/
+  template <class T>
+  T* StageOnce(CDeviceBuffer<T>& buffer, const T* host, size_t n, bool& ready) {
+    if (resident && ready) return buffer.get();
+    ready = true;
+    return buffer.Upload(host, n);
+  }
+
+  /*--- The device array of the density flux of the edges, if the caller wants it (host not null). ---*/
+  double* MassFluxBuffer(const double* host) {
+    if (host == nullptr) return nullptr;
+    massFlux.Reserve(nEdge);
+    return massFlux.get();
+  }
+
+  void ClearTargets(const AssemblyTargets& targets, bool implicit, ClearMode clear, size_t nVar) const {
+    if (clear == ClearMode::NONE) return;
+    gpuErrChk(cudaMemset(targets.residual, 0, nPoint * nVar * sizeof(double)));
+    if (!implicit) return;
+    gpuErrChk(cudaMemset(targets.diagonal, 0, nPoint * nVar * nVar * sizeof(su2mixedfloat)));
+    if (clear == ClearMode::ALL) {
+      gpuErrChk(cudaMemset(targets.lower, 0, targets.nnzLower * nVar * nVar * sizeof(su2mixedfloat)));
+      gpuErrChk(cudaMemset(targets.upper, 0, targets.nnzUpper * nVar * nVar * sizeof(su2mixedfloat)));
+    }
+  }
+
+  EdgeLoopArgs LoopArgs(const ef::FlowView& view, double umusclRamp, bool implicit, const AssemblyTargets& targets,
+                        double* deviceMassFlux) const {
+    return {view, umusclRamp, implicit, node0.get(), node1.get(), edgeToLower.get(), targets.residual,
+            targets.diagonal, targets.lower, targets.upper, deviceMassFlux};
+  }
+
+  /*--- After the kernels: the results that the host keeps (not in resident mode), null for those not asked for. The
+   *    copies wait for the kernels (same stream). ---*/
+  void CopyBack(int8_t* hostCounter, double* hostMassFlux) {
+    if (hostCounter != nullptr && !resident) {
+      gpuErrChk(cudaMemcpy(hostCounter, counter.get(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
+      bytesDown += nEdge * sizeof(int8_t);
+    }
+    if (hostMassFlux != nullptr && !resident) {
+      gpuErrChk(cudaMemcpy(hostMassFlux, massFlux.get(), nEdge * sizeof(double), cudaMemcpyDeviceToHost));
+      bytesDown += nEdge * sizeof(double);
+    }
+    gpuErrChk(cudaDeviceSynchronize());
+    gpuErrChk(cudaGetLastError());
   }
 };
 
