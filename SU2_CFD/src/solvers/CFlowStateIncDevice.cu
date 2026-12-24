@@ -217,33 +217,22 @@ __global__ void SetColumnKernel(size_t n, double* data, size_t stride, size_t of
   if (i < n) data[i * stride + offset] = value;
 }
 
-/*--- Inviscid and viscous spectral radius of the domain points from their edges (SetTime_Step_impl with the sound
- *    speed and LambdaVisc of CIncEulerSolver::SetTime_Step). ---*/
-template <int nDim>
-__global__ void IncTimeStepEdgesKernel(GeomRef g, size_t nPointDomain, const double* primitives, bool viscous,
-                                       bool energy, double* lambdaInv, double* lambdaVisc) {
-  constexpr int nPrim = nDim + 10;
-  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= nPointDomain) return;
+/*--- The incompressible flow as the shared kernels see it: the artificial speed of sound (its square is stored), and
+ *    the density of the primitives. ---*/
+struct IncompressibleSpectral {
+  static constexpr int PRIM_EXTRA = 10;
+  bool energy;
 
-  const double* vi = primitives + i * nPrim;
-  double sumInv = 0.0, sumVisc = 0.0;
-  for (auto k = g.nbrOuter[i]; k < g.nbrOuter[i + 1]; ++k) {
-    const size_t j = g.nbrIdx[k];
-    const double* n = g.normal + static_cast<size_t>(g.edgeIdx[k]) * nDim;
-    const double* vj = primitives + j * nPrim;
-
-    double area2 = 0.0;
-    for (int d = 0; d < nDim; ++d) area2 += n[d] * n[d];
-    double projI = 0.0, projJ = 0.0;
-    for (int d = 0; d < nDim; ++d) projI += vi[1 + d] * n[d];
-    for (int d = 0; d < nDim; ++d) projJ += vj[1 + d] * n[d];
-
-    const double meanProjVel = 0.5 * (projI + projJ);
-    const double meanSoundSpeed = sqrt(0.5 * (vi[nDim + 4] + vj[nDim + 4])) * sqrt(area2);
-    sumInv += fabs(meanProjVel) + meanSoundSpeed;
-
-    if (!viscous) continue;
+  template <int nDim>
+  __device__ double EdgeSoundSpeed(const double* vi, const double* vj) const {
+    return sqrt(0.5 * (vi[nDim + 4] + vj[nDim + 4]));
+  }
+  template <int nDim>
+  __device__ double SoundSpeed(const double* vi) const {
+    return sqrt(vi[nDim + 4]);
+  }
+  template <int nDim>
+  __device__ double EdgeViscous(const double* vi, const double* vj, const double*, size_t, size_t) const {
     const double conductivity = 0.5 * (vi[nDim + 7] + vj[nDim + 7]);
     const double laminar = 0.5 * (vi[nDim + 5] + vj[nDim + 5]);
     const double eddy = 0.5 * (vi[nDim + 6] + vj[nDim + 6]);
@@ -251,79 +240,15 @@ __global__ void IncTimeStepEdgesKernel(GeomRef g, size_t nPointDomain, const dou
     const double cv = 0.5 * (vi[nDim + 9] + vj[nDim + 9]);
     const double lambda1 = (4.0 / 3.0) * (laminar + eddy);
     const double lambda2 = energy ? conductivity / cv : 0.0;
-    sumVisc += ((lambda1 + lambda2) / density) * area2;
+    return (lambda1 + lambda2) / density;
   }
-  lambdaInv[i] = sumInv;
-  if (viscous) lambdaVisc[i] = sumVisc;
-}
-
-/*--- The vertices of one marker add to the spectral radius of their (domain) points. ---*/
-template <int nDim>
-__global__ void IncTimeStepBoundaryKernel(size_t nVertex, const unsigned long* node, const double* vertexNormal,
-                                          const uint8_t* domain, const double* primitives, bool viscous, bool energy,
-                                          double* lambdaInv, double* lambdaVisc) {
-  constexpr int nPrim = nDim + 10;
-  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= nVertex) return;
-  const size_t i = node[k];
-  if (!domain[i]) return;
-
-  const double* n = vertexNormal + k * nDim;
-  const double* vi = primitives + i * nPrim;
-  double area2 = 0.0;
-  for (int d = 0; d < nDim; ++d) area2 += n[d] * n[d];
-  double proj = 0.0;
-  for (int d = 0; d < nDim; ++d) proj += vi[1 + d] * n[d];
-  const double soundSpeed = sqrt(vi[nDim + 4]) * sqrt(area2);
-  lambdaInv[i] += fabs(proj) + soundSpeed;
-
-  if (!viscous) return;
-  const double lambda1 = (4.0 / 3.0) * (vi[nDim + 5] + vi[nDim + 6]);
-  const double lambda2 = energy ? vi[nDim + 7] / vi[nDim + 9] : 0.0;
-  lambdaVisc[i] += ((lambda1 + lambda2) / vi[nDim + 2]) * area2;
-}
-
-/*--- Spectral radius of the centered schemes (CIncEulerSolver::SetMax_Eigenvalue, SetMax_Eigenvalue_impl with the
- *    artificial sound speed), edges and vertices. ---*/
-template <int nDim>
-__global__ void IncLambdaEdgesKernel(GeomRef g, size_t nPointDomain, const double* primitives, double* lambda) {
-  constexpr int nPrim = nDim + 10;
-  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= nPointDomain) return;
-  const double* vi = primitives + i * nPrim;
-  double sum = 0.0;
-  for (auto k = g.nbrOuter[i]; k < g.nbrOuter[i + 1]; ++k) {
-    const size_t j = g.nbrIdx[k];
-    const double* n = g.normal + static_cast<size_t>(g.edgeIdx[k]) * nDim;
-    const double* vj = primitives + j * nPrim;
-    double area2 = 0.0;
-    for (int d = 0; d < nDim; ++d) area2 += n[d] * n[d];
-    double projI = 0.0, projJ = 0.0;
-    for (int d = 0; d < nDim; ++d) projI += vi[1 + d] * n[d];
-    for (int d = 0; d < nDim; ++d) projJ += vj[1 + d] * n[d];
-    const double meanProjVel = 0.5 * (projI + projJ);
-    const double meanSoundSpeed = sqrt(0.5 * (vi[nDim + 4] + vj[nDim + 4])) * sqrt(area2);
-    sum += fabs(meanProjVel) + meanSoundSpeed;
+  template <int nDim>
+  __device__ double VertexViscous(const double* vi, const double*, size_t) const {
+    const double lambda1 = (4.0 / 3.0) * (vi[nDim + 5] + vi[nDim + 6]);
+    const double lambda2 = energy ? vi[nDim + 7] / vi[nDim + 9] : 0.0;
+    return (lambda1 + lambda2) / vi[nDim + 2];
   }
-  lambda[i] = sum;
-}
-
-template <int nDim>
-__global__ void IncLambdaBoundaryKernel(size_t nVertex, const unsigned long* node, const double* vertexNormal,
-                                        const uint8_t* domain, const double* primitives, double* lambda) {
-  constexpr int nPrim = nDim + 10;
-  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= nVertex) return;
-  const size_t i = node[k];
-  if (!domain[i]) return;
-  const double* n = vertexNormal + k * nDim;
-  const double* vi = primitives + i * nPrim;
-  double area2 = 0.0;
-  for (int d = 0; d < nDim; ++d) area2 += n[d] * n[d];
-  double proj = 0.0;
-  for (int d = 0; d < nDim; ++d) proj += vi[1 + d] * n[d];
-  lambda[i] += fabs(proj) + sqrt(vi[nDim + 4]) * sqrt(area2);
-}
+};
 
 /*--- Sensor of JST on the density (CIncEulerSolver::SetCentered_Dissipation_Sensor), zero for a constant density. A
  *    point of a physical boundary only takes the contributions of the other points of physical boundaries. ---*/
@@ -399,116 +324,34 @@ __device__ void IncPreconditioner(const double* v, bool variableDensity, bool en
   }
 }
 
-/*--- As PrepareSystemKernel of the compressible solvers, with the preconditioner times Vol/dt on the diagonal. ---*/
-template <int nDim, bool kTrunc>
-__global__ void IncPrepareSystemKernel(GeomRef g, size_t nPoint, size_t nPointDomain, const double* deltaTime,
-                                       const double* primitives, bool variableDensity, bool energy,
-                                       su2mixedfloat* diagonal, double* residual, double* increment, double* truncError,
-                                       double* partialSum, double* partialMax, unsigned long* partialIdx) {
-  constexpr int nVar = nDim + 2;
-  constexpr int nPrim = nDim + 10;
-  constexpr int blk = nVar * nVar;
-  __shared__ double sSum[nVar][REDUCE_BLOCK];
-  __shared__ double sMax[nVar][REDUCE_BLOCK];
-  __shared__ unsigned long sIdx[nVar][REDUCE_BLOCK];
+/*--- The preconditioner times Vol/dt on the diagonal. ---*/
+struct PreconditionedTimeTerm {
+  const double* primitives;
+  bool variableDensity, energy;
 
-  double sum[nVar], mx[nVar];
-  unsigned long idx[nVar];
-  for (int v = 0; v < nVar; ++v) {
-    sum[v] = 0.0;
-    mx[v] = 0.0;
-    idx[v] = NO_POINT;
-  }
-
-  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < nPoint;
-       i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    double* r = residual + i * nVar;
-    double* x = increment + i * nVar;
-    if (i >= nPointDomain) {
-      for (int v = 0; v < nVar; ++v) {
-        r[v] = 0.0;
-        x[v] = 0.0;
-      }
-      continue;
-    }
-
-    su2mixedfloat* d = diagonal + i * blk;
-    const double dt = deltaTime[i];
-    if (dt != 0.0) {
-      const double vol = g.volume[i] + g.periodicVolume[i];
-      double p[nVar][nVar];
-      IncPreconditioner<nDim>(primitives + i * nPrim, variableDensity, energy, true, vol / dt, p);
-      for (int v = 0; v < nVar; ++v)
-        for (int w = 0; w < nVar; ++w) d[v * nVar + w] += static_cast<su2mixedfloat>(p[v][w]);
-    } else {
-      for (int k = 0; k < blk; ++k) d[k] = 0.0;
-      for (int v = 0; v < nVar; ++v) d[v * (nVar + 1)] += 1.0;
-      for (int v = 0; v < nVar; ++v) r[v] = 0.0;
-      if constexpr (kTrunc) {
-        for (int v = 0; v < nVar; ++v) truncError[i * nVar + v] = 0.0;
-      }
-    }
-
-    for (int v = 0; v < nVar; ++v) {
-      double rhs;
-      if constexpr (kTrunc) {
-        rhs = -(r[v] + truncError[i * nVar + v]);
-      } else {
-        rhs = -(r[v] + 0.0);
-      }
-      r[v] = rhs;
-      x[v] = 0.0;
-      const double a = fabs(rhs);
-      sum[v] += a * a;
-      if (a > mx[v]) {
-        mx[v] = a;
-        idx[v] = i;
-      }
-    }
-  }
-
-  for (int v = 0; v < nVar; ++v) {
-    sSum[v][threadIdx.x] = sum[v];
-    sMax[v][threadIdx.x] = mx[v];
-    sIdx[v][threadIdx.x] = idx[v];
-  }
-  ReduceNorms<nVar>(sSum, sMax, sIdx, partialSum, partialMax, partialIdx);
-}
-
-/*--- Explicit update with the inverse preconditioner (CIncEulerSolver::Explicit_Iteration), the norms are those of the
- *    preconditioned residual. ---*/
-template <int nDim, bool kTrunc>
-__global__ void IncExplicitUpdateKernel(GeomRef g, size_t nPointDomain, const double* deltaTime, double alpha,
-                                        const double* primitives, bool variableDensity, bool energy, double* solution,
-                                        const double* solutionOld, const double* residual, const double* truncError,
-                                        double* partialSum, double* partialMax, unsigned long* partialIdx) {
-  constexpr int nVar = nDim + 2;
-  constexpr int nPrim = nDim + 10;
-  __shared__ double sSum[nVar][REDUCE_BLOCK];
-  __shared__ double sMax[nVar][REDUCE_BLOCK];
-  __shared__ unsigned long sIdx[nVar][REDUCE_BLOCK];
-
-  double sum[nVar], mx[nVar];
-  unsigned long idx[nVar];
-  for (int v = 0; v < nVar; ++v) {
-    sum[v] = 0.0;
-    mx[v] = 0.0;
-    idx[v] = NO_POINT;
-  }
-
-  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < nPointDomain;
-       i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    const double vol = g.volume[i] + g.periodicVolume[i];
-    const double delta = deltaTime[i] / vol;
-    const double* r = residual + i * nVar;
-    const double* uo = solutionOld + i * nVar;
-    double* u = solution + i * nVar;
-
+  template <int nDim>
+  __device__ void Add(size_t i, double vol, double dt, su2mixedfloat* d) const {
+    constexpr int nVar = nDim + 2;
     double p[nVar][nVar];
-    IncPreconditioner<nDim>(primitives + i * nPrim, variableDensity, energy, false, 1.0, p);
+    IncPreconditioner<nDim>(primitives + i * (nDim + 10), variableDensity, energy, true, vol / dt, p);
+    for (int v = 0; v < nVar; ++v)
+      for (int w = 0; w < nVar; ++w) d[v * nVar + w] += static_cast<su2mixedfloat>(p[v][w]);
+  }
+};
+
+/*--- The residual times the inverse preconditioner (CIncEulerSolver::Explicit_Iteration). ---*/
+struct PreconditionedResidual {
+  const double* primitives;
+  bool variableDensity, energy;
+
+  template <int nDim, bool kTrunc>
+  __device__ void Get(size_t i, const double* r, const double* truncError, double (&res)[nDim + 2]) const {
+    constexpr int nVar = nDim + 2;
+    double p[nVar][nVar];
+    IncPreconditioner<nDim>(primitives + i * (nDim + 10), variableDensity, energy, false, 1.0, p);
 
     for (int v = 0; v < nVar; ++v) {
-      double res = 0.0;
+      double sum = 0.0;
       for (int w = 0; w < nVar; ++w) {
         double rw;
         if constexpr (kTrunc) {
@@ -516,25 +359,12 @@ __global__ void IncExplicitUpdateKernel(GeomRef g, size_t nPointDomain, const do
         } else {
           rw = r[w] + 0.0;
         }
-        res += p[v][w] * rw;
+        sum += p[v][w] * rw;
       }
-      u[v] = uo[v] + (-res * delta * alpha);
-      const double a = fabs(res);
-      sum[v] += a * a;
-      if (a > mx[v]) {
-        mx[v] = a;
-        idx[v] = i;
-      }
+      res[v] = sum;
     }
   }
-
-  for (int v = 0; v < nVar; ++v) {
-    sSum[v][threadIdx.x] = sum[v];
-    sMax[v][threadIdx.x] = mx[v];
-    sIdx[v][threadIdx.x] = idx[v];
-  }
-  ReduceNorms<nVar>(sSum, sMax, sIdx, partialSum, partialMax, partialIdx);
-}
+};
 
 /*--- CVariable::AddSolution with an under-relaxation of 1. ---*/
 __global__ void IncUpdateKernel(size_t n, double* solution, const double* solutionOld, const double* increment) {
@@ -574,14 +404,7 @@ void MinMax(CFlowStateDevice::Impl& s, const double* data, size_t stride, size_t
   MinMaxKernel<<<REDUCE_GRID, REDUCE_BLOCK>>>(s.nPoint, data, stride, offset, lo, hi, s.partialA.get(),
                                               s.partialB.get());
   gpuErrChk(cudaGetLastError());
-  std::vector<double> partialMin(REDUCE_GRID), partialMax(REDUCE_GRID);
-  gpuErrChk(cudaMemcpy(partialMin.data(), s.partialA.get(), REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
-  gpuErrChk(cudaMemcpy(partialMax.data(), s.partialB.get(), REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
-  s.counters.scalarsDown += 2 * REDUCE_GRID * sizeof(double);
-  for (int b = 0; b < REDUCE_GRID; ++b) {
-    lo = (partialMin[b] < lo) ? partialMin[b] : lo;
-    hi = (partialMax[b] > hi) ? partialMax[b] : hi;
-  }
+  s.CombineMinMax(lo, hi);
 }
 
 void RequireIncompressible(const CFlowStateDevice::Impl& s) {
@@ -645,60 +468,9 @@ unsigned long ComputePrimitives(CFlowStateDevice::Impl& s, double* solution, con
   return count;
 }
 
-void LaunchTimeStepRadius(CFlowStateDevice::Impl& s, const double* primitives) {
-  const GeomRef g = s.Geom();
-  const bool viscous = s.setup.viscous, energy = s.setup.inc.energy;
-  double* lambdaInv = s.lambdaInv.get();
-  double* lambdaVisc = s.lambdaVisc.get();
-  if (s.nPointDomain > 0) {
-    if (s.nDim == 2) {
-      IncTimeStepEdgesKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, viscous, energy,
-                                                                        lambdaInv, lambdaVisc);
-    } else {
-      IncTimeStepEdgesKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, viscous, energy,
-                                                                        lambdaInv, lambdaVisc);
-    }
-    gpuErrChk(cudaGetLastError());
-  }
-  for (size_t iMarker = 0; iMarker < s.geometry.GetnMarker(); ++iMarker) {
-    const auto marker = s.geometry.GetMarker(iMarker);
-    if (!MarkerContributesToSpectralRadius(marker.kindBC) || marker.nVertex == 0) continue;
-    if (s.nDim == 2) {
-      IncTimeStepBoundaryKernel<2><<<Blocks(marker.nVertex), BLOCK_SIZE>>>(
-          marker.nVertex, marker.node, marker.normal, s.geometry.GetDomain(), primitives, viscous, energy, lambdaInv,
-          lambdaVisc);
-    } else {
-      IncTimeStepBoundaryKernel<3><<<Blocks(marker.nVertex), BLOCK_SIZE>>>(
-          marker.nVertex, marker.node, marker.normal, s.geometry.GetDomain(), primitives, viscous, energy, lambdaInv,
-          lambdaVisc);
-    }
-    gpuErrChk(cudaGetLastError());
-  }
-}
-
-void LaunchSpectralRadius(CFlowStateDevice::Impl& s, const double* primitives) {
-  const GeomRef g = s.Geom();
-  double* lambda = s.lambda.get();
-  if (s.nPointDomain > 0) {
-    if (s.nDim == 2) {
-      IncLambdaEdgesKernel<2><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, lambda);
-    } else {
-      IncLambdaEdgesKernel<3><<<Blocks(s.nPointDomain), BLOCK_SIZE>>>(g, s.nPointDomain, primitives, lambda);
-    }
-    gpuErrChk(cudaGetLastError());
-  }
-  for (size_t iMarker = 0; iMarker < s.geometry.GetnMarker(); ++iMarker) {
-    const auto marker = s.geometry.GetMarker(iMarker);
-    if (!MarkerContributesToSpectralRadius(marker.kindBC) || marker.nVertex == 0) continue;
-    if (s.nDim == 2) {
-      IncLambdaBoundaryKernel<2><<<Blocks(marker.nVertex), BLOCK_SIZE>>>(marker.nVertex, marker.node, marker.normal,
-                                                                         s.geometry.GetDomain(), primitives, lambda);
-    } else {
-      IncLambdaBoundaryKernel<3><<<Blocks(marker.nVertex), BLOCK_SIZE>>>(marker.nVertex, marker.node, marker.normal,
-                                                                         s.geometry.GetDomain(), primitives, lambda);
-    }
-    gpuErrChk(cudaGetLastError());
-  }
+void LaunchSpectralRadius(CFlowStateDevice::Impl& s, const double* primitives, bool viscous, double* lambdaInv,
+                          double* lambdaVisc) {
+  LaunchSpectral(s, IncompressibleSpectral{s.setup.inc.energy}, nullptr, primitives, viscous, lambdaInv, lambdaVisc);
 }
 
 void LaunchSensor(CFlowStateDevice::Impl& s, const double* primitives) {
@@ -729,36 +501,14 @@ void LaunchLaplacian(CFlowStateDevice::Impl& s, const double* solution) {
 
 void LaunchPrepareSystem(CFlowStateDevice::Impl& s, su2mixedfloat* diagonal, double* residual, double* increment,
                          double* truncError, const double* primitives) {
-  const GeomRef g = s.Geom();
-#define SU2_INC_PREPARE_LAUNCH(DIM, TRUNC)                                                                   \
-  IncPrepareSystemKernel<DIM, TRUNC><<<REDUCE_GRID, REDUCE_BLOCK>>>(                                         \
-      g, s.nPoint, s.nPointDomain, s.deltaTime.get(), primitives, s.setup.inc.variableDensity,               \
-      s.setup.inc.energy, diagonal, residual, increment, truncError, s.partialA.get(), s.partialB.get(),     \
-      s.partialIdx.get())
-  if (s.nDim == 2) {
-    if (truncError != nullptr) SU2_INC_PREPARE_LAUNCH(2, true); else SU2_INC_PREPARE_LAUNCH(2, false);
-  } else {
-    if (truncError != nullptr) SU2_INC_PREPARE_LAUNCH(3, true); else SU2_INC_PREPARE_LAUNCH(3, false);
-  }
-#undef SU2_INC_PREPARE_LAUNCH
-  gpuErrChk(cudaGetLastError());
+  const PreconditionedTimeTerm timeTerm{primitives, s.setup.inc.variableDensity, s.setup.inc.energy};
+  LaunchPrepare(s, timeTerm, diagonal, residual, increment, truncError);
 }
 
 void LaunchExplicitUpdate(CFlowStateDevice::Impl& s, double* solution, const double* solutionOld,
                           const double* residual, double alpha, const double* truncError, const double* primitives) {
-  const GeomRef g = s.Geom();
-#define SU2_INC_EXPLICIT_LAUNCH(DIM, TRUNC)                                                                  \
-  IncExplicitUpdateKernel<DIM, TRUNC><<<REDUCE_GRID, REDUCE_BLOCK>>>(                                        \
-      g, s.nPointDomain, s.deltaTime.get(), alpha, primitives, s.setup.inc.variableDensity,                  \
-      s.setup.inc.energy, solution, solutionOld, residual, truncError, s.partialA.get(), s.partialB.get(),   \
-      s.partialIdx.get())
-  if (s.nDim == 2) {
-    if (truncError != nullptr) SU2_INC_EXPLICIT_LAUNCH(2, true); else SU2_INC_EXPLICIT_LAUNCH(2, false);
-  } else {
-    if (truncError != nullptr) SU2_INC_EXPLICIT_LAUNCH(3, true); else SU2_INC_EXPLICIT_LAUNCH(3, false);
-  }
-#undef SU2_INC_EXPLICIT_LAUNCH
-  gpuErrChk(cudaGetLastError());
+  const PreconditionedResidual explicitResidual{primitives, s.setup.inc.variableDensity, s.setup.inc.energy};
+  LaunchExplicit(s, explicitResidual, solution, solutionOld, residual, alpha, truncError);
 }
 
 void LaunchUpdate(CFlowStateDevice::Impl& s, double* solution, const double* solutionOld, const double* increment) {
