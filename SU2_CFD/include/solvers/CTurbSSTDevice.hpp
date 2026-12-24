@@ -59,10 +59,7 @@ using turb_gpu::EdgeInputs;
 using turb_gpu::FlowInputs;
 
 /*! \brief What the kernels need to know of the model and the problem (the configuration, as data). */
-struct Setup {
-  unsigned nDim = 3;              /*!< \brief 2 or 3. */
-  bool incompressible = false;    /*!< \brief Layout of the primitives of the flow (compressible or incompressible). */
-  bool axisymmetric = false;      /*!< \brief Adds the hoop strain to the strain rate (the source has no kernel for it). */
+struct Setup : turb_gpu::BaseParams {
   bool v1994 = false;             /*!< \brief SST_OPTIONS= V1994m (the vorticity in the eddy viscosity, no limit on the
                                    *   production of omega). */
   bool sustaining = false;        /*!< \brief SST_OPTIONS= SUSTAINING. */

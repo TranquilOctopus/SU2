@@ -41,89 +41,30 @@
 #include <string>
 #include <type_traits>
 
-#include "../../include/gradients/greenGaussPoint.hpp"
 #include "../../include/numerics/flow/vorticity_strain.hpp"
 #include "../../include/numerics/turbulent/turb_sa_eddy_viscosity.hpp"
 #include "../../include/numerics/turbulent/turb_sources.hpp"
-#include "../../include/variables/CEulerVariable.hpp"
-#include "../../include/variables/CIncEulerVariable.hpp"
 #include "CScalarTurbDeviceImpl.cuh"
 
 static_assert(std::is_same<su2double, double>::value, "The kernels of the device need su2double to be double.");
 
 namespace sa_gpu {
+
+/*! \brief The flux of SA, for the edge and ghost boundary kernels of the base class. */
+struct SAFluxModel {
+  sgpu::SAEdgeParams sa;
+  template <size_t nDim, class Indices>
+  __device__ auto MakeFlux(const sf::ScalarFluxParams& params, const Indices& idx) const {
+    return sgpu::CScalarFlux_SA<double, Indices, nDim, 1>(params, idx, sa);
+  }
+};
+
 namespace {
 
 using turb_gpu::detail::BLOCK_SIZE;
 using turb_gpu::detail::NumBlocks;
 using turb_gpu::detail::PrimIdx;
 using turb_gpu::detail::VelGrad;
-
-/*============================================================================================================
- * Edge flux.
- *============================================================================================================*/
-
-struct EdgeArgs {
-  ScalarFluxOptions opt;
-  sf::ScalarFluxParams params;
-  sgpu::SAEdgeParams sa;
-  ef::MatrixView<su2double> normal, coord, gridVel;
-  sf::ScalarNodesView scalar;
-  sf::FlowNodesView flow;
-  const double* massFlux;
-  const unsigned long* node0;
-  const unsigned long* node1;
-  const uint32_t* edgeToLower;
-  double* residual;
-  su2mixedfloat* diagonal;
-  su2mixedfloat* lower;
-  su2mixedfloat* upper;
-};
-
-/*
- * One thread per edge of a colour: the flux and the four Jacobians (the function shared with the CPU), then the update of
- * the residual and the matrix, the same as CSysVector::AddBlock and CSysMatrix::SetBlocks (four independent blocks) do
- * for the colouring update. Two edges of a colour never share a point, so there are no races.
- */
-template <size_t nDim, class Indices>
-__global__ void EdgeKernel(EdgeArgs a, const uint32_t* __restrict__ colorEdges, size_t nColorEdges) {
-  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= nColorEdges) return;
-  const size_t iEdge = colorEdges[k];
-
-  using Scheme = sgpu::CScalarFlux_SA<double, Indices, nDim, 1>;
-  const Indices idx(nDim, 0);
-  const Scheme flux(a.params, idx, a.sa);
-
-  /*--- Both ends of the edge read the same data, as in the interior edge loop of the solver. ---*/
-  const sgpu::EdgeSide<sf::ScalarNodesView> side{a.scalar, &a.flow, a.coord, a.gridVel};
-
-  const unsigned long iPoint = a.node0[iEdge], jPoint = a.node1[iEdge];
-  const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(iEdge), a.normal);
-  const double massFlux = a.opt.boundedScalar ? a.massFlux[iEdge] : 0.0;
-
-  const auto res = flux.template ComputeFlux<gg::NoPreacc>(a.opt, iPoint, side, jPoint, side, normal, massFlux);
-
-  a.residual[iPoint] += res.flux_i(0);
-  a.residual[jPoint] += res.flux_j(0);
-
-  if (a.opt.implicit) {
-    a.diagonal[iPoint] += static_cast<su2mixedfloat>(res.jac_ii(0, 0));
-    a.diagonal[jPoint] += static_cast<su2mixedfloat>(res.jac_jj(0, 0));
-    a.upper[iEdge] = static_cast<su2mixedfloat>(res.jac_ij(0, 0));
-    a.lower[a.edgeToLower[iEdge]] = static_cast<su2mixedfloat>(res.jac_ji(0, 0));
-  }
-
-  /*--- Bounded scalar: divergence correction of the edge, as CScalarSolver::EdgeFluxResidual. ---*/
-  if (a.opt.boundedScalar) {
-    a.residual[iPoint] += a.scalar.solution(iPoint, 0) * (-massFlux);
-    a.residual[jPoint] += a.scalar.solution(jPoint, 0) * massFlux;
-    if (a.opt.implicit) {
-      a.diagonal[iPoint] += static_cast<su2mixedfloat>(-massFlux);
-      a.diagonal[jPoint] += static_cast<su2mixedfloat>(massFlux);
-    }
-  }
-}
 
 /*============================================================================================================
  * Source.
@@ -204,81 +145,6 @@ __global__ void EddyViscosityKernel(bool negativeSA, size_t nPoint, PrimIdx idx,
 }
 
 /*============================================================================================================
- * Boundary conditions.
- *============================================================================================================*/
-
-struct GhostArgs {
-  ScalarFluxOptions opt;
-  sf::ScalarFluxParams params;
-  sgpu::SAEdgeParams sa;
-  GhostKind kind;
-  size_t nVertex, nPrim;
-  const unsigned long* point;
-  const double* normal;      /*!< \brief nDim per vertex, outward. */
-  const double* ghostPrim;   /*!< \brief nPrim per vertex. */
-  const double* ghostSol;    /*!< \brief One per vertex (far field, inlet). */
-  sf::ScalarNodesView scalar;
-  sf::FlowNodesView flow;
-  ef::MatrixView<su2double> coord, gridVel;
-  double* residual;
-  su2mixedfloat* diagonal;
-};
-
-/*
- * One thread per vertex of a marker: the flux between the interior point and a ghost state (the flat views of one row
- * each: the ghost has no row in the matrix), the function of CScalarSolver::BoundaryFluxResidual. A point is once in a
- * marker, so there are no races, and the markers are launched in the order of the CPU loop (a corner point of two
- * markers receives the contributions in the same order).
- */
-template <size_t nDim, class Indices>
-__global__ void GhostKernel(GhostArgs a) {
-  const size_t v = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (v >= a.nVertex) return;
-  const unsigned long iPoint = a.point[v];
-
-  using Scheme = sgpu::CScalarFlux_SA<double, Indices, nDim, 1>;
-  const Indices idx(nDim, 0);
-  const Scheme flux(a.params, idx, a.sa);
-
-  /*--- The ghost state: a single row. An outlet copies nu tilde of the interior point (Neumann). ---*/
-  double nuGhost = (a.kind == GhostKind::OUTLET) ? a.scalar.solution(iPoint, 0) : a.ghostSol[v];
-  sf::ScalarNodesView ghostScalar;
-  ghostScalar.solution = {&nuGhost, 1};
-  sf::FlowNodesView ghostFlow;
-  ghostFlow.primitives = {a.ghostPrim + v * a.nPrim, a.nPrim};
-
-  const sgpu::EdgeSide<sf::ScalarNodesView> side_i{a.scalar, &a.flow, a.coord, a.gridVel};
-  const sgpu::EdgeSide<sf::ScalarNodesView> side_j{ghostScalar, &ghostFlow, a.coord, a.gridVel};
-
-  const ef::MatrixView<su2double> normals{a.normal, nDim};
-  const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(v), normals);
-
-  /*--- Bounded scalar: mass flux of the boundary (CScalarSolver::BoundedScalarBCFlux), added to the residual and the
-   *    diagonal before the flux. ---*/
-  double massFlux = 0.0;
-  if (a.opt.boundedScalar) {
-    const double density = a.flow.primitives(iPoint, idx.Density());
-    double dotProduct = 0.0;
-    for (size_t iDim = 0; iDim < nDim; ++iDim) dotProduct += ghostFlow.primitives(0, idx.Velocity() + iDim) * normal(iDim);
-    massFlux = density * dotProduct;
-    a.residual[iPoint] += a.scalar.solution(iPoint, 0) * (-massFlux);
-    if (a.opt.implicit) a.diagonal[iPoint] += static_cast<su2mixedfloat>(-massFlux);
-  }
-
-  const auto res = flux.template ComputeFlux<gg::NoPreacc>(a.opt, iPoint, side_i, 0ul, side_j, normal, massFlux);
-
-  a.residual[iPoint] += res.flux_i(0);
-  if (a.opt.implicit) a.diagonal[iPoint] += static_cast<su2mixedfloat>(res.jac_ii(0, 0));
-}
-
-template <size_t nDim, class Indices>
-void LaunchGhost(const GhostArgs& a) {
-  if (a.nVertex == 0) return;
-  GhostKernel<nDim, Indices><<<NumBlocks(a.nVertex), BLOCK_SIZE>>>(a);
-  gpuErrChk(cudaGetLastError());
-}
-
-/*============================================================================================================
  * Hybrid RANS/LES.
  *============================================================================================================*/
 
@@ -349,21 +215,11 @@ struct CTurbSADevice::SAImpl {
   CDeviceBuffer<double> maxLength, lengthScale, lesMode, prevLengthScale, prevLesMode, vortexTilting, zeroRoughness;
 };
 
-namespace {
-turb_gpu::BaseParams MakeBaseParams(const Setup& setup) {
-  turb_gpu::BaseParams p;
-  p.nDim = setup.nDim;
-  p.incompressible = setup.incompressible;
-  p.axisymmetric = setup.axisymmetric;
-  return p;
-}
-}  // namespace
-
 CTurbSADevice::CTurbSADevice(const CGeometryDevice& geometry, const Setup& setup, size_t nEdge,
                              const unsigned long* node0, const unsigned long* node1, const uint32_t* edgeToLower,
                              const std::vector<ef_device::EdgeColor>& colors, const double* wallDistance,
                              const double* roughness, bool separateReconGradient)
-    : Base(geometry, MakeBaseParams(setup), nEdge, node0, node1, edgeToLower, colors, wallDistance,
+    : Base(geometry, setup, nEdge, node0, node1, edgeToLower, colors, wallDistance,
            separateReconGradient),
       sa(new SAImpl) {
   sa->setup = setup;
@@ -472,50 +328,7 @@ size_t CTurbSADevice::AddGhostMarker(GhostKind kind, size_t nVertex, const unsig
 
 bool CTurbSADevice::ComputeEdgeResidual(const FlowInputs& flow, const EdgeInputs& edge,
                                         const ef_device::AssemblyTargets& targets, ef_device::ClearMode clear) {
-  auto& s = *impl;
-  if (edge.opt.dynamicGrid) return false;
-  s.PrepareSweep(edge, targets, clear, flow, "CTurbSADevice");
-  if (s.nEdge == 0) return true;
-
-  const auto geom = s.geometry.GetGeomView();
-  EdgeArgs a;
-  a.opt = edge.opt;
-  a.params = edge.params;
-  a.sa = sa->setup.sa;
-  a.normal = {geom.normal, geom.normalLd};
-  a.coord = {geom.coord, geom.coordLd};
-  a.gridVel = {};
-  a.scalar.solution = {s.solution.get(), 1};
-  a.scalar.gradient = {s.gradient.get(), s.nDim, s.nDim};
-  a.scalar.gradRecon = {s.separateRecon ? s.gradRecon.get() : s.gradient.get(), s.nDim, s.nDim};
-  a.scalar.limiter = {s.limiter.get(), 1};
-  a.flow = s.FlowView(flow);
-  a.massFlux = flow.edgeMassFlux;
-  a.node0 = s.node0.get();
-  a.node1 = s.node1.get();
-  a.edgeToLower = s.edgeToLower.get();
-  a.residual = targets.residual;
-  a.diagonal = targets.diagonal;
-  a.lower = targets.lower;
-  a.upper = targets.upper;
-
-  const bool inc = sa->setup.incompressible;
-  s.SweepColors([&](const uint32_t* edges, size_t n) {
-    if (s.nDim == 2) {
-      if (inc) {
-        EdgeKernel<2, CIncEulerVariable::CIndices<unsigned short>><<<NumBlocks(n), BLOCK_SIZE>>>(a, edges, n);
-      } else {
-        EdgeKernel<2, CEulerVariable::CIndices<unsigned short>><<<NumBlocks(n), BLOCK_SIZE>>>(a, edges, n);
-      }
-    } else {
-      if (inc) {
-        EdgeKernel<3, CIncEulerVariable::CIndices<unsigned short>><<<NumBlocks(n), BLOCK_SIZE>>>(a, edges, n);
-      } else {
-        EdgeKernel<3, CEulerVariable::CIndices<unsigned short>><<<NumBlocks(n), BLOCK_SIZE>>>(a, edges, n);
-      }
-    }
-  });
-  return true;
+  return impl->EdgeResidual(SAFluxModel{sa->setup.sa}, "CTurbSADevice", flow, edge, targets, clear);
 }
 
 void CTurbSADevice::ComputeSourceResidual(const FlowInputs& flow, bool implicit,
@@ -550,46 +363,9 @@ void CTurbSADevice::ComputeEddyViscosity(const FlowInputs& flow) {
   gpuErrChk(cudaDeviceSynchronize());
 }
 
-void CTurbSADevice::ApplyGhostFlux(size_t iMarker, const FlowInputs& flow, const EdgeInputs& edge,
+void CTurbSADevice::ApplyGhostFlux(size_t marker, const FlowInputs& flow, const EdgeInputs& edge,
                                    const ef_device::AssemblyTargets& targets) {
-  auto& s = *impl;
-  auto& m = *s.ghosts.at(iMarker);
-  if (m.n == 0) return;
-  if (edge.opt.dynamicGrid) throw std::runtime_error("CTurbSADevice::ApplyGhostFlux: dynamic grids have no kernel.");
-
-  const auto geom = s.geometry.GetGeomView();
-  GhostArgs a;
-  a.opt = edge.opt;
-  a.params = edge.params;
-  a.sa = sa->setup.sa;
-  a.kind = m.kind;
-  a.nVertex = m.n;
-  a.nPrim = m.nPrim;
-  a.point = m.point.get();
-  a.normal = m.normal.get();
-  a.ghostPrim = m.prim.get();
-  a.ghostSol = m.sol.get();
-  a.scalar.solution = {s.solution.get(), 1};
-  a.flow = s.FlowView(flow);
-  a.flow.primitives = flow.primitives;
-  a.coord = {geom.coord, geom.coordLd};
-  a.gridVel = {};
-  a.residual = targets.residual;
-  a.diagonal = targets.diagonal;
-
-  if (s.nDim == 2) {
-    if (sa->setup.incompressible) {
-      LaunchGhost<2, CIncEulerVariable::CIndices<unsigned short>>(a);
-    } else {
-      LaunchGhost<2, CEulerVariable::CIndices<unsigned short>>(a);
-    }
-  } else {
-    if (sa->setup.incompressible) {
-      LaunchGhost<3, CIncEulerVariable::CIndices<unsigned short>>(a);
-    } else {
-      LaunchGhost<3, CEulerVariable::CIndices<unsigned short>>(a);
-    }
-  }
+  impl->GhostFlux(SAFluxModel{sa->setup.sa}, "CTurbSADevice", marker, flow, edge, targets);
 }
 
 }  // namespace sa_gpu

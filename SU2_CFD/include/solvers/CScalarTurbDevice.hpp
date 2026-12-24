@@ -5,8 +5,9 @@
  *        eddy viscosity, the local time step, the ghost and wall markers, the linear system preparation (Vol/dt and the
  *        right hand side), the residual norms and the clipped, under-relaxed update and the transfers.
  * \details CTurbSADevice (nVar = 1, sa_gpu) and CTurbSSTDevice (nVar = 2, sst_gpu) derive from it and add the kernels of
- *          their model (edge flux, source, blending functions, eddy viscosity, boundary fluxes). The data layout is the
- *          one of the host containers: the solution is nPoint x nVar, the gradient nPoint x nVar x nDim, the residual
+ *          their model (source, blending functions, eddy viscosity, wall values). The edge and ghost boundary kernels
+ *          are shared (CScalarTurbDeviceImpl.cuh), each model gives them its flux function. The data layout is the one
+ *          of the host containers: the solution is nPoint x nVar, the gradient nPoint x nVar x nDim, the residual
  *          nPoint x nVar, and the blocks of the matrix are nVar x nVar row major (CSysMatrix::BlockArrays): the diagonal
  *          block of a point, the U block of an edge (index = edge) and the L block of an edge (index =
  *          CSysMatrix::EdgeToLowerMap()[edge]). The edges are assembled colour by colour (no atomics) with the

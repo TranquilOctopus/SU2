@@ -73,10 +73,7 @@ using turb_gpu::TransferCounters;
 enum class Variant { BASELINE, NEGATIVE, EDWARDS };
 
 /*! \brief What the kernels need to know of the model and the problem (the configuration, as data). */
-struct Setup {
-  unsigned nDim = 3;              /*!< \brief 2 or 3. */
-  bool incompressible = false;    /*!< \brief Layout of the primitives of the flow (compressible or incompressible). */
-  bool axisymmetric = false;      /*!< \brief Adds the hoop strain to the strain rate (the source has no kernel for it). */
+struct Setup : turb_gpu::BaseParams {
   Variant variant = Variant::BASELINE;
   bool ft2 = false;               /*!< \brief SA_OPTIONS= WITHFT2. */
   bool rotation = false;          /*!< \brief SA_OPTIONS= ROTATION. */

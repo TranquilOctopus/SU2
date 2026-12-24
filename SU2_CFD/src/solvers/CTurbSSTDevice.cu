@@ -39,15 +39,21 @@
 #include <stdexcept>
 #include <type_traits>
 
-#include "../../include/gradients/greenGaussPoint.hpp"
 #include "../../include/numerics/flow/vorticity_strain.hpp"
-#include "../../include/variables/CEulerVariable.hpp"
-#include "../../include/variables/CIncEulerVariable.hpp"
 #include "CScalarTurbDeviceImpl.cuh"
 
 static_assert(std::is_same<su2double, double>::value, "The kernels of the device need su2double to be double.");
 
 namespace sst_gpu {
+
+/*! \brief The flux of SST, for the edge and ghost boundary kernels of the base class. */
+struct SSTFluxModel {
+  template <size_t nDim, class Indices>
+  __device__ auto MakeFlux(const sf::ScalarFluxParams& params, const Indices& idx) const {
+    return sgpu::CScalarFlux_SST<double, Indices, nDim, 2>(params, idx);
+  }
+};
+
 namespace {
 
 using turb_gpu::detail::BLOCK_SIZE;
@@ -102,171 +108,8 @@ __global__ void EddyViscosityKernel(bool v1994, double a1, size_t nPoint, PrimId
 }
 
 /*============================================================================================================
- * Edge flux.
+ * Wall boundary condition.
  *============================================================================================================*/
-
-struct EdgeArgs {
-  ScalarFluxOptions opt;
-  sf::ScalarFluxParams params;
-  ef::MatrixView<su2double> normal, coord, gridVel;
-  sf::ScalarNodesView scalar;
-  sf::FlowNodesView flow;
-  const double* massFlux;
-  const unsigned long* node0;
-  const unsigned long* node1;
-  const uint32_t* edgeToLower;
-  double* residual;
-  su2mixedfloat* diagonal;
-  su2mixedfloat* lower;
-  su2mixedfloat* upper;
-};
-
-/*
- * One thread per edge of a colour: the flux and the four 2 x 2 Jacobians (the function shared with the CPU), then the
- * update of the residual and the matrix, the same as CSysVector::AddBlock and CSysMatrix::SetBlocks (four independent
- * blocks) do for the colouring update. Two edges of a colour never share a point, so there are no races.
- */
-template <size_t nDim, class Indices>
-__global__ void EdgeKernel(EdgeArgs a, const uint32_t* __restrict__ colorEdges, size_t nColorEdges) {
-  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= nColorEdges) return;
-  const size_t iEdge = colorEdges[k];
-
-  using Scheme = sgpu::CScalarFlux_SST<double, Indices, nDim, NVAR>;
-  const Indices idx(nDim, 0);
-  const Scheme flux(a.params, idx);
-
-  /*--- Both ends of the edge read the same data, as in the interior edge loop of the solver. ---*/
-  const sgpu::EdgeSide<sf::ScalarNodesView> side{a.scalar, &a.flow, a.coord, a.gridVel};
-
-  const unsigned long iPoint = a.node0[iEdge], jPoint = a.node1[iEdge];
-  const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(iEdge), a.normal);
-  const double massFlux = a.opt.boundedScalar ? a.massFlux[iEdge] : 0.0;
-
-  const auto res = flux.template ComputeFlux<gg::NoPreacc>(a.opt, iPoint, side, jPoint, side, normal, massFlux);
-
-  for (unsigned v = 0; v < NVAR; ++v) {
-    a.residual[iPoint * NVAR + v] += res.flux_i(v);
-    a.residual[jPoint * NVAR + v] += res.flux_j(v);
-  }
-
-  if (a.opt.implicit) {
-    su2mixedfloat* dii = a.diagonal + iPoint * NVAR * NVAR;
-    su2mixedfloat* djj = a.diagonal + jPoint * NVAR * NVAR;
-    su2mixedfloat* bij = a.upper + iEdge * NVAR * NVAR;
-    su2mixedfloat* bji = a.lower + static_cast<size_t>(a.edgeToLower[iEdge]) * NVAR * NVAR;
-    for (unsigned r = 0; r < NVAR; ++r) {
-      for (unsigned c = 0; c < NVAR; ++c) {
-        dii[r * NVAR + c] += static_cast<su2mixedfloat>(res.jac_ii(r, c));
-        djj[r * NVAR + c] += static_cast<su2mixedfloat>(res.jac_jj(r, c));
-        bij[r * NVAR + c] = static_cast<su2mixedfloat>(res.jac_ij(r, c));
-        bji[r * NVAR + c] = static_cast<su2mixedfloat>(res.jac_ji(r, c));
-      }
-    }
-  }
-
-  /*--- Bounded scalar: divergence correction of the edge, as CScalarSolver::EdgeFluxResidual. ---*/
-  if (a.opt.boundedScalar) {
-    for (unsigned v = 0; v < NVAR; ++v) {
-      a.residual[iPoint * NVAR + v] += a.scalar.solution(iPoint, v) * (-massFlux);
-      a.residual[jPoint * NVAR + v] += a.scalar.solution(jPoint, v) * massFlux;
-    }
-    if (a.opt.implicit) {
-      for (unsigned v = 0; v < NVAR; ++v) {
-        a.diagonal[iPoint * NVAR * NVAR + v * (NVAR + 1)] += static_cast<su2mixedfloat>(-massFlux);
-        a.diagonal[jPoint * NVAR * NVAR + v * (NVAR + 1)] += static_cast<su2mixedfloat>(massFlux);
-      }
-    }
-  }
-}
-
-/*============================================================================================================
- * Boundary conditions.
- *============================================================================================================*/
-
-struct GhostArgs {
-  ScalarFluxOptions opt;
-  sf::ScalarFluxParams params;
-  turb_gpu::GhostKind kind;
-  size_t nVertex, nPrim;
-  const unsigned long* point;
-  const double* normal;      /*!< \brief nDim per vertex, outward. */
-  const double* ghostPrim;   /*!< \brief nPrim per vertex. */
-  const double* ghostSol;    /*!< \brief NVAR per vertex (far field, inlet). */
-  sf::ScalarNodesView scalar;
-  sf::FlowNodesView flow;
-  ef::MatrixView<su2double> coord, gridVel;
-  double* residual;
-  su2mixedfloat* diagonal;
-};
-
-/*
- * One thread per vertex of a marker: the flux between the interior point and a ghost state (the flat views of one row
- * each: the ghost has no row in the matrix), the function of CScalarSolver::BoundaryFluxResidual. A point is once in a
- * marker, so there are no races, and the markers are launched in the order of the CPU loop (a corner point of two
- * markers receives the contributions in the same order). The convective flux alone is evaluated, which reads neither
- * the blending function nor the gradient.
- */
-template <size_t nDim, class Indices>
-__global__ void GhostKernel(GhostArgs a) {
-  const size_t v = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (v >= a.nVertex) return;
-  const unsigned long iPoint = a.point[v];
-
-  using Scheme = sgpu::CScalarFlux_SST<double, Indices, nDim, NVAR>;
-  const Indices idx(nDim, 0);
-  const Scheme flux(a.params, idx);
-
-  /*--- The ghost state: a single row. An outlet copies k and omega of the interior point (Neumann). ---*/
-  double ghostValue[NVAR];
-  for (unsigned k = 0; k < NVAR; ++k) {
-    ghostValue[k] = (a.kind == turb_gpu::GhostKind::OUTLET) ? a.scalar.solution(iPoint, k) : a.ghostSol[v * NVAR + k];
-  }
-  sf::ScalarNodesView ghostScalar;
-  ghostScalar.solution = {ghostValue, NVAR};
-  sf::FlowNodesView ghostFlow;
-  ghostFlow.primitives = {a.ghostPrim + v * a.nPrim, a.nPrim};
-
-  const sgpu::EdgeSide<sf::ScalarNodesView> side_i{a.scalar, &a.flow, a.coord, a.gridVel};
-  const sgpu::EdgeSide<sf::ScalarNodesView> side_j{ghostScalar, &ghostFlow, a.coord, a.gridVel};
-
-  const ef::MatrixView<su2double> normals{a.normal, nDim};
-  const auto normal = gatherVariables<nDim>(static_cast<unsigned long>(v), normals);
-
-  /*--- Bounded scalar: mass flux of the boundary (CScalarSolver::BoundedScalarBCFlux), added to the residual and the
-   *    diagonal before the flux. ---*/
-  double massFlux = 0.0;
-  if (a.opt.boundedScalar) {
-    const double density = a.flow.primitives(iPoint, idx.Density());
-    double dotProduct = 0.0;
-    for (size_t iDim = 0; iDim < nDim; ++iDim) dotProduct += ghostFlow.primitives(0, idx.Velocity() + iDim) * normal(iDim);
-    massFlux = density * dotProduct;
-    for (unsigned k = 0; k < NVAR; ++k) a.residual[iPoint * NVAR + k] += a.scalar.solution(iPoint, k) * (-massFlux);
-    if (a.opt.implicit) {
-      for (unsigned k = 0; k < NVAR; ++k) {
-        a.diagonal[iPoint * NVAR * NVAR + k * (NVAR + 1)] += static_cast<su2mixedfloat>(-massFlux);
-      }
-    }
-  }
-
-  const auto res = flux.template ComputeFlux<gg::NoPreacc>(a.opt, iPoint, side_i, 0ul, side_j, normal, massFlux);
-
-  for (unsigned k = 0; k < NVAR; ++k) a.residual[iPoint * NVAR + k] += res.flux_i(k);
-  if (a.opt.implicit) {
-    for (unsigned r = 0; r < NVAR; ++r) {
-      for (unsigned c = 0; c < NVAR; ++c) {
-        a.diagonal[iPoint * NVAR * NVAR + r * NVAR + c] += static_cast<su2mixedfloat>(res.jac_ii(r, c));
-      }
-    }
-  }
-}
-
-template <size_t nDim, class Indices>
-void LaunchGhost(const GhostArgs& a) {
-  if (a.nVertex == 0) return;
-  GhostKernel<nDim, Indices><<<NumBlocks(a.nVertex), BLOCK_SIZE>>>(a);
-  gpuErrChk(cudaGetLastError());
-}
 
 /*--- The values of the strong smooth wall condition: k = 0, omega = 60 mu / (rho beta_1 d^2) in the solution and in the
  *    old solution (the expression of CTurbSSTSolver::BC_HeatFlux_Wall, pow(d, 2) is d * d). ---*/
@@ -341,21 +184,11 @@ struct CTurbSSTDevice::SSTImpl {
   std::vector<std::unique_ptr<CDeviceBuffer<double>>> wallNearest;
 };
 
-namespace {
-turb_gpu::BaseParams MakeBaseParams(const Setup& setup) {
-  turb_gpu::BaseParams p;
-  p.nDim = setup.nDim;
-  p.incompressible = setup.incompressible;
-  p.axisymmetric = setup.axisymmetric;
-  return p;
-}
-}  // namespace
-
 CTurbSSTDevice::CTurbSSTDevice(const CGeometryDevice& geometry, const Setup& setup, size_t nEdge,
                                const unsigned long* node0, const unsigned long* node1, const uint32_t* edgeToLower,
                                const std::vector<ef_device::EdgeColor>& colors, const double* wallDistance,
                                bool separateReconGradient)
-    : Base(geometry, MakeBaseParams(setup), nEdge, node0, node1, edgeToLower, colors, wallDistance,
+    : Base(geometry, setup, nEdge, node0, node1, edgeToLower, colors, wallDistance,
            separateReconGradient),
       sst(new SSTImpl) {
   sst->setup = setup;
@@ -402,50 +235,7 @@ void CTurbSSTDevice::ComputeEddyViscosity(const FlowInputs& flow) {
 
 bool CTurbSSTDevice::ComputeEdgeResidual(const FlowInputs& flow, const EdgeInputs& edge,
                                          const ef_device::AssemblyTargets& targets, ef_device::ClearMode clear) {
-  auto& s = *impl;
-  if (edge.opt.dynamicGrid) return false;
-  s.PrepareSweep(edge, targets, clear, flow, "CTurbSSTDevice");
-  if (s.nEdge == 0) return true;
-
-  const auto geom = s.geometry.GetGeomView();
-  EdgeArgs a;
-  a.opt = edge.opt;
-  a.params = edge.params;
-  a.normal = {geom.normal, geom.normalLd};
-  a.coord = {geom.coord, geom.coordLd};
-  a.gridVel = {};
-  a.scalar.solution = {s.solution.get(), NVAR};
-  a.scalar.gradient = {s.gradient.get(), NVAR * s.nDim, s.nDim};
-  a.scalar.gradRecon = {s.separateRecon ? s.gradRecon.get() : s.gradient.get(), NVAR * s.nDim, s.nDim};
-  a.scalar.limiter = {s.limiter.get(), NVAR};
-  a.scalar.f1 = {sst->F1.get()};
-  a.flow = s.FlowView(flow);
-  a.massFlux = flow.edgeMassFlux;
-  a.node0 = s.node0.get();
-  a.node1 = s.node1.get();
-  a.edgeToLower = s.edgeToLower.get();
-  a.residual = targets.residual;
-  a.diagonal = targets.diagonal;
-  a.lower = targets.lower;
-  a.upper = targets.upper;
-
-  const bool inc = sst->setup.incompressible;
-  s.SweepColors([&](const uint32_t* edges, size_t n) {
-    if (s.nDim == 2) {
-      if (inc) {
-        EdgeKernel<2, CIncEulerVariable::CIndices<unsigned short>><<<NumBlocks(n), BLOCK_SIZE>>>(a, edges, n);
-      } else {
-        EdgeKernel<2, CEulerVariable::CIndices<unsigned short>><<<NumBlocks(n), BLOCK_SIZE>>>(a, edges, n);
-      }
-    } else {
-      if (inc) {
-        EdgeKernel<3, CIncEulerVariable::CIndices<unsigned short>><<<NumBlocks(n), BLOCK_SIZE>>>(a, edges, n);
-      } else {
-        EdgeKernel<3, CEulerVariable::CIndices<unsigned short>><<<NumBlocks(n), BLOCK_SIZE>>>(a, edges, n);
-      }
-    }
-  });
-  return true;
+  return impl->EdgeResidual(SSTFluxModel{}, "CTurbSSTDevice", flow, edge, targets, clear, sst->F1.get());
 }
 
 void CTurbSSTDevice::ComputeSourceResidual(const FlowInputs& flow, bool implicit,
@@ -461,46 +251,9 @@ void CTurbSSTDevice::ComputeSourceResidual(const FlowInputs& flow, bool implicit
   gpuErrChk(cudaDeviceSynchronize());
 }
 
-void CTurbSSTDevice::ApplyGhostFlux(size_t iMarker, const FlowInputs& flow, const EdgeInputs& edge,
+void CTurbSSTDevice::ApplyGhostFlux(size_t marker, const FlowInputs& flow, const EdgeInputs& edge,
                                     const ef_device::AssemblyTargets& targets) {
-  auto& s = *impl;
-  auto& m = *s.ghosts.at(iMarker);
-  if (m.n == 0) return;
-  if (edge.opt.dynamicGrid) throw std::runtime_error("CTurbSSTDevice::ApplyGhostFlux: dynamic grids have no kernel.");
-
-  const auto geom = s.geometry.GetGeomView();
-  GhostArgs a;
-  a.opt = edge.opt;
-  a.params = edge.params;
-  a.kind = m.kind;
-  a.nVertex = m.n;
-  a.nPrim = m.nPrim;
-  a.point = m.point.get();
-  a.normal = m.normal.get();
-  a.ghostPrim = m.prim.get();
-  a.ghostSol = m.sol.get();
-  a.scalar.solution = {s.solution.get(), NVAR};
-  a.flow = s.FlowView(flow);
-  a.flow.primitives = flow.primitives;
-  a.coord = {geom.coord, geom.coordLd};
-  a.gridVel = {};
-  a.residual = targets.residual;
-  a.diagonal = targets.diagonal;
-
-  const bool inc = sst->setup.incompressible;
-  if (s.nDim == 2) {
-    if (inc) {
-      LaunchGhost<2, CIncEulerVariable::CIndices<unsigned short>>(a);
-    } else {
-      LaunchGhost<2, CEulerVariable::CIndices<unsigned short>>(a);
-    }
-  } else {
-    if (inc) {
-      LaunchGhost<3, CIncEulerVariable::CIndices<unsigned short>>(a);
-    } else {
-      LaunchGhost<3, CEulerVariable::CIndices<unsigned short>>(a);
-    }
-  }
+  impl->GhostFlux(SSTFluxModel{}, "CTurbSSTDevice", marker, flow, edge, targets);
 }
 
 size_t CTurbSSTDevice::AddSSTWallMarker(size_t nPoint, const unsigned long* point, const double* nearestDistance) {
