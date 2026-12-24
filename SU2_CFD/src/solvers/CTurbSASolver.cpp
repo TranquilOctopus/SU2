@@ -287,9 +287,9 @@ void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_contain
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the eddy viscosity on the device, from the new solution and the density and
    *    laminar viscosity of the flow; the flow state reads it there at its next preprocessing (the same lag as on the
    *    CPU), the host gets it when the multigrid restriction or the output ask. ---*/
-  if (deviceRun && deviceSA) {
+  if (deviceRun && turbDevice) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      deviceSA->ComputeEddyViscosity(deviceFlow);
+      turbDevice->ComputeEddyViscosity(deviceFlow);
       deviceMuTValid = true;
       hostSolutionStale = true;
     }
@@ -390,9 +390,7 @@ void CTurbSASolver::Upwind_Residual(CGeometry* geometry, CSolver** solver_contai
    *    the off-diagonal blocks are overwritten by the edges. ---*/
   if (deviceRun) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      if (!deviceSA->ComputeEdgeResidual(deviceFlow, deviceEdge, DeviceTargets(), ef_device::ClearMode::DIAGONAL)) {
-        SU2_MPI::Error("CUDA_OFFLOAD= (TURBULENCE): the edge loop of this problem has no GPU kernel.", CURRENT_FUNCTION);
-      }
+      DeviceUpwindResidual();
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;
@@ -422,7 +420,7 @@ void CTurbSASolver::BC_Far_Field(CGeometry *geometry, CSolver **solver_container
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   if (deviceRun) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      DeviceGhostBoundary(geometry, solver_container, config, val_marker, sa_gpu::GhostKind::FAR_FIELD);
+      DeviceGhostBoundary(geometry, solver_container, config, val_marker, turb_gpu::GhostKind::FAR_FIELD);
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;
@@ -452,7 +450,7 @@ void CTurbSASolver::Source_Residual(CGeometry *geometry, CSolver **solver_contai
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the source term on the device. ---*/
   if (deviceRun) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      deviceSA->ComputeSourceResidual(deviceFlow, config->GetKind_TimeIntScheme() == EULER_IMPLICIT, DeviceTargets());
+      DeviceSourceResidual(config);
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;
@@ -700,7 +698,7 @@ void CTurbSASolver::BC_Inlet(CGeometry *geometry, CSolver **solver_container, CN
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   if (deviceRun) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      DeviceGhostBoundary(geometry, solver_container, config, val_marker, sa_gpu::GhostKind::INLET);
+      DeviceGhostBoundary(geometry, solver_container, config, val_marker, turb_gpu::GhostKind::INLET);
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;
@@ -757,7 +755,7 @@ void CTurbSASolver::BC_Outlet(CGeometry *geometry, CSolver **solver_container, C
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   if (deviceRun) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      DeviceGhostBoundary(geometry, solver_container, config, val_marker, sa_gpu::GhostKind::OUTLET);
+      DeviceGhostBoundary(geometry, solver_container, config, val_marker, turb_gpu::GhostKind::OUTLET);
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;

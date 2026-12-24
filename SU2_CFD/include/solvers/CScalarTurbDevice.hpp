@@ -45,6 +45,7 @@
 /*--- Only exists in builds with CUDA that are not AD builds, the header is empty otherwise. ---*/
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -144,12 +145,70 @@ struct UpdateOptions {
 void DownloadArray(void* host, const void* device, size_t bytes);
 
 /*!
+ * \class CTurbDeviceInterface
+ * \brief What the code that the turbulence solvers share (CTurbSolverDevice.cpp) calls on the device object of a model,
+ *        without knowing its number of equations. See CScalarTurbDevice (and the classes of the models) for each method.
+ */
+class CTurbDeviceInterface {
+ public:
+  virtual ~CTurbDeviceInterface() = default;
+
+  virtual size_t NumColors() const = 0;
+  virtual bool ColoringRebuilt() const = 0;
+
+  virtual double* Solution() = 0;
+  virtual double* Gradient() = 0;
+  virtual double* GradRecon() = 0;
+  virtual double* Limiter() = 0;
+  virtual double* EddyViscosityData() = 0;
+  virtual const double* UnderRelaxation() const = 0;
+  virtual double* LocalCFLData() = 0;
+  virtual double* FlowLocalCFLData() = 0;
+
+  virtual void UploadSolution(const double* host) = 0;
+  virtual void DownloadSolution(double* host) = 0;
+  virtual void DownloadEddyViscosity(double* host) = 0;
+  virtual void DownloadVorticityStrain(double* vorticity, double* strain) = 0;
+  virtual void DownloadLocalCFL(double* host) = 0;
+  virtual void DownloadDeltaTime(double* host) = 0;
+  virtual const TransferCounters& Transfers() const = 0;
+
+  virtual void SetOldSolution() = 0;
+  virtual void SetLocalCFL(const double* turb, const double* flow) = 0;
+  virtual void LocalCFLModifiedOnHost() = 0;
+  virtual void ComputeVorticityStrain(const FlowInputs& flow) = 0;
+  virtual void ComputeTimeStep(const FlowInputs& flow) = 0;
+
+  virtual void TimeLevelsModifiedOnHost() = 0;
+  virtual void PreviousSolutionsModifiedOnHost() = 0;
+  virtual bool TimeLevelsCurrent() const = 0;
+  virtual void UploadTimeLevels(const double* solutionN, const double* solutionN1) = 0;
+  virtual void AddDualTimeSource(const DualTimeInputs& inputs, const ef_device::AssemblyTargets& targets) = 0;
+
+  virtual size_t AddGhostMarker(GhostKind kind, size_t nVertex, const unsigned long* point,
+                                const double* outwardNormal, size_t nPrim, const double* constantSolution) = 0;
+  virtual void SetGhostState(size_t marker, const double* primitives, const double* solution) = 0;
+  virtual void ApplyGhostFlux(size_t marker, const FlowInputs& flow, const EdgeInputs& edge,
+                              const ef_device::AssemblyTargets& targets) = 0;
+
+  virtual bool ComputeEdgeResidual(const FlowInputs& flow, const EdgeInputs& edge,
+                                   const ef_device::AssemblyTargets& targets, ef_device::ClearMode clear) = 0;
+  virtual void ComputeSourceResidual(const FlowInputs& flow, bool implicit,
+                                     const ef_device::AssemblyTargets& targets) = 0;
+  virtual void ComputeEddyViscosity(const FlowInputs& flow) = 0;
+
+  /*! \brief CScalarTurbDevice::PrepareImplicitSystem, the norms of the equations written to norms. */
+  virtual void PrepareSystemAndNorms(su2mixedfloat* diagonal, double* residual, double* increment,
+                                     ResidualNorm* norms) = 0;
+};
+
+/*!
  * \class CScalarTurbDevice
  * \brief See the description of the file. One object per finest grid and rank. Not thread safe: call from one thread.
  * \tparam nVar - Number of equations of the model (1 for SA, 2 for SST).
  */
 template <unsigned nVar>
-class CScalarTurbDevice {
+class CScalarTurbDevice : public CTurbDeviceInterface {
  public:
   /*! \brief Device state, defined in the sources of the device (CScalarTurbDeviceImpl.cuh). */
   struct Impl;
@@ -174,16 +233,16 @@ class CScalarTurbDevice {
   CScalarTurbDevice(const CScalarTurbDevice&) = delete;
   CScalarTurbDevice& operator=(const CScalarTurbDevice&) = delete;
 
-  size_t NumColors() const;
-  bool ColoringRebuilt() const;
+  size_t NumColors() const override;
+  bool ColoringRebuilt() const override;
 
   /*--- Device arrays of the state (nPoint rows, all the points): the solution (point, variable), its gradient (point,
    *    variable, dimension) and the one used for reconstruction (the same array unless it is separate), the limiter
    *    (point, variable), and the results of the kernels. ---*/
-  double* Solution();
-  double* Gradient();
-  double* GradRecon();
-  double* Limiter();
+  double* Solution() override;
+  double* Gradient() override;
+  double* GradRecon() override;
+  double* Limiter() override;
   const double* Vorticity() const;      /*!< \brief 3 values per point. */
   const double* StrainMag() const;
   const double* EddyViscosity() const;
@@ -191,7 +250,7 @@ class CScalarTurbDevice {
   const double* WallDistance() const;
 
   /*! \brief Copy of nPoint rows of the host solution to the device. */
-  void UploadSolution(const double* host);
+  void UploadSolution(const double* host) override;
 
   /*!
    * \brief Declares the points whose solution rows the host reads every iteration (the boundary points: the boundary
@@ -203,34 +262,34 @@ class CScalarTurbDevice {
   void DownloadHostRows(double* compact);
 
   /*! \brief Copy of nPoint rows of the solution, of nPoint values of the eddy viscosity of the device, to the host. */
-  void DownloadSolution(double* host);
-  void DownloadEddyViscosity(double* host);
+  void DownloadSolution(double* host) override;
+  void DownloadEddyViscosity(double* host) override;
 
   /*! \brief Vorticity (3 values per point) and strain rate (1) of all the points to the host. */
-  void DownloadVorticityStrain(double* vorticity, double* strain);
+  void DownloadVorticityStrain(double* vorticity, double* strain) override;
 
   /*! \brief Old solution (the one the update is relative to), device array of nPoint rows. */
   double* SolutionOld();
 
   /*! \brief The old solution is the current one (CVariable::Set_OldSolution). */
-  void SetOldSolution();
+  void SetOldSolution() override;
 
   /*!
    * \brief Local CFL numbers of the turbulence equations and of the flow (host, nPoint values each), copied to the
    *        device (only if they differ from the ones copied before).
    */
-  void SetLocalCFL(const double* turb, const double* flow);
+  void SetLocalCFL(const double* turb, const double* flow) override;
 
   /*! \brief Device arrays of the local CFL numbers of the turbulence equations and of the flow (nPoint values), for
    *         the CFL adaption on the device, which writes them. */
-  double* LocalCFLData();
-  double* FlowLocalCFLData();
+  double* LocalCFLData() override;
+  double* FlowLocalCFLData() override;
 
   /*! \brief Copy of the local CFL numbers of the turbulence equations (nPoint values) to the host. */
-  void DownloadLocalCFL(double* host);
+  void DownloadLocalCFL(double* host) override;
 
   /*! \brief Copy of the local time step of the domain points (see ComputeTimeStep) to the host. */
-  void DownloadDeltaTime(double* host);
+  void DownloadDeltaTime(double* host) override;
 
   /*!
    * \brief Declares a boundary marker whose flux is evaluated against a ghost state (see GhostKind), once.
@@ -244,13 +303,13 @@ class CScalarTurbDevice {
    * \return The index of the marker for the other calls.
    */
   size_t AddGhostMarker(GhostKind kind, size_t nVertex, const unsigned long* point, const double* outwardNormal,
-                        size_t nPrim, const double* constantSolution);
+                        size_t nPrim, const double* constantSolution) override;
 
   /*!
    * \brief The ghost state of the vertices of a marker for this iteration: the flow primitives (nVertex x nPrim) and,
    *        for an inlet, the solution (nVertex x nVar, null otherwise). Copied only if they changed since the last call.
    */
-  void SetGhostState(size_t marker, const double* primitives, const double* solution);
+  void SetGhostState(size_t marker, const double* primitives, const double* solution) override;
 
   /*! \brief Declares the domain points of a no-slip wall marker (isothermal or heat flux), returns its index. */
   size_t AddWallMarker(size_t nPoint, const unsigned long* point);
@@ -280,53 +339,59 @@ class CScalarTurbDevice {
    */
   void UpdateSolution(const double* increment, const UpdateOptions<nVar>& options);
 
+  void PrepareSystemAndNorms(su2mixedfloat* diagonal, double* residual, double* increment,
+                             ResidualNorm* norms) override {
+    const auto result = PrepareImplicitSystem(diagonal, residual, increment);
+    std::copy(result.begin(), result.end(), norms);
+  }
+
   /*! \brief Under-relaxation factors of the last update (domain points). */
-  const double* UnderRelaxation() const;
+  const double* UnderRelaxation() const override;
 
   /*! \brief Eddy viscosity of all the points (device array), for the flow state to read. */
-  double* EddyViscosityData();
+  double* EddyViscosityData() override;
 
   /*! \brief Bytes by kind, see TransferCounters. */
-  const TransferCounters& Transfers() const;
+  const TransferCounters& Transfers() const override;
 
   /*! \brief Bytes copied host to device and device to host since the creation (of the state of this class). */
   size_t BytesUploaded() const;
   size_t BytesDownloaded() const;
 
   /*! \brief Vorticity (3 values) and strain rate magnitude of all the points from the velocity gradient of the flow. */
-  void ComputeVorticityStrain(const FlowInputs& flow);
+  void ComputeVorticityStrain(const FlowInputs& flow) override;
 
   /*! \brief Local time step of the domain points: local CFL of the model / that of the flow * flow time step. */
-  void ComputeTimeStep(const FlowInputs& flow);
+  void ComputeTimeStep(const FlowInputs& flow) override;
 
   /*!
    * \brief The host wrote the time levels of the dual time stepping: the device copies are stale, the under-relaxation
    *        is 1.
    */
-  void TimeLevelsModifiedOnHost();
+  void TimeLevelsModifiedOnHost() override;
 
   /*! \brief The host wrote values of the time levels within a time step: only they are copied again. */
-  void PreviousSolutionsModifiedOnHost();
+  void PreviousSolutionsModifiedOnHost() override;
 
   /*! \brief The host wrote all the local CFL numbers: the next SetLocalCFL copies them, whatever they are. */
-  void LocalCFLModifiedOnHost();
+  void LocalCFLModifiedOnHost() override;
 
   /*! \brief Whether the device copies of the time levels are the current ones. */
-  bool TimeLevelsCurrent() const;
+  bool TimeLevelsCurrent() const override;
 
   /*!
    * \brief Copy of the solution at the previous time levels (host, nPoint rows) to the device.
    * \param[in] solutionN - Time n.
    * \param[in] solutionN1 - Time n-1, nullptr for the 1st order scheme (the 2nd order one is used otherwise).
    */
-  void UploadTimeLevels(const double* solutionN, const double* solutionN1);
+  void UploadTimeLevels(const double* solutionN, const double* solutionN1) override;
 
   /*!
    * \brief The physical time derivative of the dual time stepping of the domain points
    *        (CScalarSolver::SetResidual_DualTime on a static mesh): residual and, unless the diagonal of the targets is
    *        null, the diagonal blocks.
    */
-  void AddDualTimeSource(const DualTimeInputs& inputs, const ef_device::AssemblyTargets& targets);
+  void AddDualTimeSource(const DualTimeInputs& inputs, const ef_device::AssemblyTargets& targets) override;
 
  protected:
   /*! \brief The state, for the derived classes (they include CScalarTurbDeviceImpl.cuh). */

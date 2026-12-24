@@ -124,13 +124,13 @@ class CTurbSSTDevice : public turb_gpu::CScalarTurbDevice<2> {
    * \return False, without doing anything, for what has no kernel (dynamic grid).
    */
   bool ComputeEdgeResidual(const FlowInputs& flow, const EdgeInputs& edge, const ef_device::AssemblyTargets& targets,
-                           ef_device::ClearMode clear);
+                           ef_device::ClearMode clear) override;
 
   /*!
    * \brief Source terms of the domain points: residual -= source, diagonal -= d source / d (k, omega) (if implicit).
    *        Reads F1, the strain rate and the eddy viscosity of the primitives of the flow.
    */
-  void ComputeSourceResidual(const FlowInputs& flow, bool implicit, const ef_device::AssemblyTargets& targets);
+  void ComputeSourceResidual(const FlowInputs& flow, bool implicit, const ef_device::AssemblyTargets& targets) override;
 
   /*!
    * \brief Source and its Jacobian of the domain points alone (zeroed temporaries), returned on the host with the sign
@@ -142,7 +142,7 @@ class CTurbSSTDevice : public turb_gpu::CScalarTurbDevice<2> {
    * \brief Eddy viscosity of all the points from k, omega, F2, the vorticity and the strain rate and the density of the
    *        flow (CTurbSSTSolver::Postprocessing).
    */
-  void ComputeEddyViscosity(const FlowInputs& flow);
+  void ComputeEddyViscosity(const FlowInputs& flow) override;
 
   /*!
    * \brief The flux of the vertices of a marker (AddGhostMarker) against the ghost state, added to the residual and to
@@ -152,7 +152,7 @@ class CTurbSSTDevice : public turb_gpu::CScalarTurbDevice<2> {
    * \param[in] edge - Options and constants of the flux (ScalarFluxOptions::BoundaryConvective).
    */
   void ApplyGhostFlux(size_t marker, const FlowInputs& flow, const EdgeInputs& edge,
-                      const ef_device::AssemblyTargets& targets);
+                      const ef_device::AssemblyTargets& targets) override;
 
   /*!
    * \brief Declares the domain points of a smooth no-slip wall marker (isothermal or heat flux), once.

@@ -237,7 +237,7 @@ void CTurbSSTSolver::Postprocessing(CGeometry *geometry, CSolver **solver_contai
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the gradient of the new solution, the blending functions and the eddy viscosity
    *    on the device; the flow state reads the eddy viscosity there at its next preprocessing (the same lag as on the
    *    CPU), the host gets it when the multigrid restriction or the output ask. ---*/
-  if (deviceRun && deviceSST) {
+  if (deviceRun && turbDevice) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
       DevicePostprocessing(geometry, config);
     }
@@ -337,9 +337,7 @@ void CTurbSSTSolver::Upwind_Residual(CGeometry* geometry, CSolver** solver_conta
    *    the off-diagonal blocks are overwritten by the edges. ---*/
   if (deviceRun) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      if (!deviceSST->ComputeEdgeResidual(deviceFlow, deviceEdge, DeviceTargets(), ef_device::ClearMode::DIAGONAL)) {
-        SU2_MPI::Error("CUDA_OFFLOAD= (TURBULENCE): the edge loop of this problem has no GPU kernel.", CURRENT_FUNCTION);
-      }
+      DeviceUpwindResidual();
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;
@@ -369,7 +367,7 @@ void CTurbSSTSolver::Source_Residual(CGeometry *geometry, CSolver **solver_conta
   /*--- CUDA_OFFLOAD= (..., TURBULENCE): the source term on the device. ---*/
   if (deviceRun) {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      deviceSST->ComputeSourceResidual(deviceFlow, config->GetKind_TimeIntScheme() == EULER_IMPLICIT, DeviceTargets());
+      DeviceSourceResidual(config);
     }
     END_SU2_OMP_SAFE_GLOBAL_ACCESS
     return;

@@ -1,7 +1,7 @@
 /*!
  * \file CTurbDeviceCommon.hpp
- * \brief What the host side of the turbulence models on the device (CTurbSASolverDevice.cpp,
- *        CTurbSSTSolverDevice.cpp) shares: the views of the flow data that the kernels read.
+ * \brief The views of the flow data that the kernels of the turbulence models read, for the host side of the models
+ *        on the device (CTurbSolverDevice.cpp, CTurbSSTSolverDevice.cpp).
  * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io

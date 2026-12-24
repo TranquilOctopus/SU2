@@ -27,7 +27,12 @@
 
 #pragma once
 
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "CScalarSolver.hpp"
+#include "CScalarTurbDevice.hpp"
 #include "../variables/CTurbVariable.hpp"
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 
@@ -42,7 +47,134 @@ protected:
 
   vector<su2activematrix> Inlet_TurbVars;  /*!< \brief Turbulence variables at inlet profiles */
 
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the iteration of the model on the device (SA and SST, on the finest grid; a model
+   *    without device kernels never calls DecideDeviceRun). The device holds the solution, the old solution, the residual
+   *    and the matrix, the host copies of the solution and of the eddy viscosity are brought back only when something
+   *    reads them (the multigrid restriction, the output). ---*/
+
+  /*!< \brief Kernels and state of the model on the device, created by the first call of StartDeviceRun. The arrays of
+   *         the host that it mirrors are not page-locked, so there is no order of destruction to keep. */
+  std::unique_ptr<turb_gpu::CTurbDeviceInterface> turbDevice;
+  bool deviceRun = false;              /*!< \brief Whether this solver runs its iteration on the device. */
+  bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
+  bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
+  bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
+  bool hostLimiterStale = false;       /*!< \brief The device limiter of the solution is newer than the host one. */
+  bool hostGradientStale = false;      /*!< \brief The device gradient of the solution is newer than the host one. */
+  /*! \brief The host wrote the solution (Python interface), the device has not read it yet. Mutable: the getter of
+   *        the turbulent kinetic energy copies it. */
+  mutable bool hostSolutionModified = false;
+  bool hostResidualStale = false;      /*!< \brief The device residual (right hand side of the last system) is newer. */
+  bool hostLocalCFLStale = false;      /*!< \brief The device local CFL numbers are newer (CFL adaption). */
+  bool hostDeltaTimeStale = false;     /*!< \brief The device local time step is newer. */
+  CSolver* deviceFlowSolver = nullptr; /*!< \brief The flow solver of the finest grid (for the output sync). */
+  turb_gpu::FlowInputs deviceFlow;     /*!< \brief Flow data of the iteration that is running (device views). */
+  turb_gpu::EdgeInputs deviceEdge;     /*!< \brief Constants of the interior edge flux of the iteration. */
+  std::vector<long> deviceGhostSlot;   /*!< \brief Per marker: its ghost marker of the device (-1 if none). */
+  std::vector<long> deviceWallSlot;    /*!< \brief Per marker: its wall marker of the device (-1 if none). */
+  std::vector<std::vector<unsigned long>> deviceGhostVertex; /*!< \brief Per marker: the vertices that contribute. */
+  std::vector<double> ghostPrimStage, ghostSolStage; /*!< \brief Host staging of the ghost states. */
+  std::vector<size_t> reportedKindUp, reportedKindDown; /*!< \brief Totals at the last report, by kind. */
+
+  /*--- What is particular to a model. ---*/
+
+  /*! \brief What of the model the kernels of the device do not have, empty if they have everything. */
+  virtual std::string DeviceUnsupportedByModel(const CConfig* config) const { return ""; }
+
+  /*! \brief A new device object of the model (turbDevice), the arguments are those of CScalarTurbDevice. */
+  virtual std::unique_ptr<turb_gpu::CTurbDeviceInterface> CreateDevice(
+      const CGeometry* geometry, const CConfig* config, const std::vector<ef_device::EdgeColor>& colors,
+      const uint32_t* edgeToLower, const std::vector<double>& wallDistance) { return nullptr; }
+
+  /*! \brief What the model copies to a new device object besides the solution. */
+  virtual void UploadInitialModelState(const CGeometry* geometry, const CConfig* config) {}
+
+  /*! \brief The constants of the edge flux of the model. */
+  virtual sf::ScalarFluxParams DeviceFluxParams(const CConfig* config) const { return {}; }
+
+  /*! \brief The nVar turbulence variables of the ghost state of an inlet vertex, from its flow primitives. */
+  virtual void DeviceInletValues(CFluidModel* fluidModel, const CConfig* config, unsigned short val_marker,
+                                 unsigned long iVertex, const su2double* V_inlet, double* values) {}
+
+  /*! \brief The clipped, under-relaxed update of the solution from the increment of the linear system. */
+  virtual void DeviceUpdateSolution(const CConfig* config, const double* increment) {}
+
+  /*--- What the models share. ---*/
+
+  /*! \brief Decides, once, whether the iteration runs on the device (CUDA_OFFLOAD= TURBULENCE, finest grid), and
+   *         ends the run if the problem is not one the device can solve. One thread. */
+  void DecideDeviceRun(CGeometry* geometry, CConfig* config);
+
+  /*! \brief Targets of the assembly: the device residual and matrix of the linear system. */
+  ef_device::AssemblyTargets DeviceTargets();
+
+  /*! \brief Creates the device state and uploads the host state (first time). One thread. */
+  void StartDeviceRun(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! \brief Preprocessing on the device: gradients, limiter, flow data, local CFL, vorticity. */
+  virtual void DevicePreprocessing(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+
+  /*! \brief The edge loop on the device. The residual and the diagonal are cleared there, the off-diagonal blocks are
+   *         overwritten by the edges. One thread. */
+  void DeviceUpwindResidual();
+
+  /*! \brief The source term on the device. One thread. */
+  void DeviceSourceResidual(const CConfig* config);
+
+  /*! \brief Far field, inlet and outlet: the flux against the ghost state, as BoundaryFluxResidual does. */
+  void DeviceGhostBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short val_marker,
+                           turb_gpu::GhostKind kind);
+
+  /*! \brief Copies to the device a solution that the host wrote since the device last read it. One thread when there
+   *         is one to copy (only between iterations). */
+  void UploadModifiedSolution() const {
+    if (!hostSolutionModified) return;
+    turbDevice->UploadSolution(nodes->GetSolution().data());
+    hostSolutionModified = false;
+  }
+
+ private:
+  /*! \brief Whether the kernels of the device can run this problem, and if not why (what the kernels do not have). */
+  bool DeviceSupported(const CGeometry* geometry, const CConfig* config, std::string& why) const;
+
+  /*! \brief CScalarSolver::ImplicitEuler_Iteration on the device: system, norms, linear solve, update. */
+  void DeviceImplicitIteration(CGeometry* geometry, CSolver** solver_container, CConfig* config);
+#endif
+
 public:
+#ifdef SU2_ENABLE_GEOMETRY_DEVICE
+  void SetResidual_DualTime(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iRKStep,
+                            unsigned short iMesh, unsigned short RunTime_EqSystem) override;
+  void TimeLevelsModifiedOnHost() override;
+  void PreviousSolutionsModifiedOnHost() override;
+  void SolutionModifiedOnHost() override;
+  void Set_OldSolution() override;
+
+  /*! \brief Brings the gradient of the solution to the host, if the one of the device is newer. */
+  void SyncHostGradient() override;
+  void LocalCFLModifiedOnHost() override;
+  void SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iMesh,
+                    unsigned long Iteration) override;
+  void ImplicitEuler_Iteration(CGeometry* geometry, CSolver** solver_container, CConfig* config) override;
+
+  /*! \brief Arrays of the CFL adaption on the device, see CSolver. */
+  bool GetDeviceCFLArraysForWrite(DeviceCFLArrays& arrays) override;
+
+  /*! \brief Brings what the output reads (solution, limiter, residual, ...) to the host, if it is stale. */
+  void SyncHostFlowState(const CConfig* config) override;
+
+  /*! \brief Brings the solution and the eddy viscosity to the host (the multigrid restriction), if they are stale. */
+  void SyncHostSolution() override;
+
+  const double* GetEddyViscosityDevice() const override {
+    return (deviceRun && deviceMuTValid && turbDevice) ? turbDevice->EddyViscosityData() : nullptr;
+  }
+
+  /*! \brief CUDA_OFFLOAD_VERBOSE: the bytes of the model that crossed the bus, by kind. */
+  void ReportDeviceTransfers(const CConfig* config, unsigned long iter) override;
+#endif
+
   /*!
    * \brief Destructor of the class.
    */

@@ -45,83 +45,34 @@ private:
   SST_ParsedOptions sstParsedOptions;
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*!< \brief Kernels and state of the SST model on the device (finest grid), created by the first call of
-   * StartDeviceRun. */
-  std::unique_ptr<sst_gpu::CTurbSSTDevice> deviceSST;
+  /*! \brief The device object of the model. */
+  sst_gpu::CTurbSSTDevice& DeviceSST() const { return *static_cast<sst_gpu::CTurbSSTDevice*>(turbDevice.get()); }
 
-  /*!
-   * \brief Whether the kernels of the device can run this problem, and if not why (what the kernels do not have).
-   */
-  bool DeviceSupported(const CGeometry* geometry, const CConfig* config, std::string& why) const;
+  std::string DeviceUnsupportedByModel(const CConfig* config) const override;
+  std::unique_ptr<turb_gpu::CTurbDeviceInterface> CreateDevice(const CGeometry* geometry, const CConfig* config,
+                                                               const std::vector<ef_device::EdgeColor>& colors,
+                                                               const uint32_t* edgeToLower,
+                                                               const std::vector<double>& wallDistance) override;
+  void UploadInitialModelState(const CGeometry* geometry, const CConfig* config) override;
+  sf::ScalarFluxParams DeviceFluxParams(const CConfig* config) const override;
+  void DeviceInletValues(CFluidModel* fluidModel, const CConfig* config, unsigned short val_marker,
+                         unsigned long iVertex, const su2double* V_inlet, double* values) override;
+  void DeviceUpdateSolution(const CConfig* config, const double* increment) override;
 
-  /*! \brief Creates deviceSST (maps, colours, geometry arrays), once. */
-  void InitDeviceSST(const CGeometry* geometry, const CConfig* config);
-
-  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the iteration of the model on the device. The device holds the solution, the
-   *    old solution, the residual and the matrix, the host copies of the solution and of the eddy viscosity are
-   *    brought back only when something reads them (the multigrid restriction, the output), except the solution
-   *    rows of the boundary points, which the boundary conditions of the flow read (turbulent kinetic energy). ---*/
-
-  bool deviceRun = false;              /*!< \brief Whether this solver runs its iteration on the device. */
-  bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
-  bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
-  bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
-  bool hostLimiterStale = false;       /*!< \brief The device limiter of the solution is newer than the host one. */
-  bool hostGradientStale = false;      /*!< \brief The device gradient of the solution is newer than the host one. */
-  /*! \brief The host wrote the solution (Python interface), the device has not read it yet. Mutable: the getter of
-   *        the turbulent kinetic energy copies it. */
-  mutable bool hostSolutionModified = false;
-  bool hostResidualStale = false;      /*!< \brief The device residual (right hand side of the last system) is newer. */
-  bool hostLocalCFLStale = false;      /*!< \brief The device local CFL numbers are newer (CFL adaption). */
-  bool hostDeltaTimeStale = false;     /*!< \brief The device local time step is newer. */
-  CSolver* deviceFlowSolver = nullptr; /*!< \brief The flow solver of the finest grid (for the output sync). */
-  turb_gpu::FlowInputs deviceFlow;     /*!< \brief Flow data of the iteration that is running (device views). */
-  turb_gpu::EdgeInputs deviceEdge;     /*!< \brief Constants of the interior edge flux of the iteration. */
-  std::vector<long> deviceGhostSlot;   /*!< \brief Per marker: its ghost marker of the device (-1 if none). */
-  std::vector<long> deviceWallSlot;    /*!< \brief Per marker: its wall marker of the device (-1 if none). */
-  std::vector<std::vector<unsigned long>> deviceGhostVertex; /*!< \brief Per marker: the vertices that contribute. */
-  std::vector<double> ghostPrimStage, ghostSolStage; /*!< \brief Host staging of the ghost states. */
-  std::vector<size_t> reportedKindUp, reportedKindDown; /*!< \brief Totals at the last report, by kind. */
+  /*--- The solution rows of the boundary points come back every iteration: the boundary conditions of the flow read
+   *    the turbulent kinetic energy there. ---*/
   std::vector<unsigned long> hostRowPoints; /*!< \brief The boundary points whose solution the host keeps current. */
   std::vector<double> hostRowStage;    /*!< \brief Host staging of their solution rows. */
-
-  /*! \brief Decides, once, whether the iteration runs on the device (CUDA_OFFLOAD= TURBULENCE, finest grid), and
-   *         ends the run if the problem is not one the device can solve. One thread. */
-  void DecideDeviceRun(CGeometry* geometry, CConfig* config);
-
-  /*! \brief Targets of the assembly: the device residual and matrix of the linear system. */
-  ef_device::AssemblyTargets DeviceTargets();
-
-  /*! \brief Creates the device state, uploads the host solution and blending function (first time). One thread. */
-  void StartDeviceRun(CGeometry* geometry, CSolver** solver_container, CConfig* config);
-
-  /*! \brief CTurbSSTSolver::Preprocessing on the device: gradients, limiter, flow data, local CFL, vorticity. */
-  void DevicePreprocessing(CGeometry* geometry, CSolver** solver_container, CConfig* config);
 
   /*! \brief CTurbSSTSolver::Postprocessing on the device: gradient of the new solution, blending functions, eddy
    *         viscosity. */
   void DevicePostprocessing(CGeometry* geometry, CConfig* config);
 
-  /*! \brief Far field, inlet and outlet: the flux against the ghost state, as BoundaryFluxResidual does. */
-  void DeviceGhostBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short val_marker,
-                           turb_gpu::GhostKind kind);
-
   /*! \brief The strong boundary condition of the smooth walls. */
   void DeviceWallBoundary(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short val_marker);
 
-  /*! \brief CScalarSolver::ImplicitEuler_Iteration on the device: system, norms, linear solve, update. */
-  void DeviceImplicitIteration(CGeometry* geometry, CSolver** solver_container, CConfig* config);
-
   /*! \brief The solution rows of the boundary points to the host (the boundary conditions of the flow read them). */
   void SyncHostBoundaryRows();
-
-  /*! \brief Copies to the device a solution that the host wrote since the device last read it. One thread when there
-   *         is one to copy (only between iterations). */
-  void UploadModifiedSolution() const {
-    if (!hostSolutionModified) return;
-    deviceSST->UploadSolution(nodes->GetSolution().data());
-    hostSolutionModified = false;
-  }
 #endif
 
   /*!
@@ -168,45 +119,14 @@ public:
   ~CTurbSSTSolver() = default;
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the steps of the iteration that differ from the CPU solver. ---*/
-  void Set_OldSolution() override;
-  void SetResidual_DualTime(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iRKStep,
-                            unsigned short iMesh, unsigned short RunTime_EqSystem) override;
-  void TimeLevelsModifiedOnHost() override;
-  void PreviousSolutionsModifiedOnHost() override;
-  void SolutionModifiedOnHost() override;
-
-  /*! \brief Brings the gradient of the solution to the host, if the one of the device is newer. */
-  void SyncHostGradient() override;
-  void LocalCFLModifiedOnHost() override;
-  void SetTime_Step(CGeometry* geometry, CSolver** solver_container, CConfig* config, unsigned short iMesh,
-                    unsigned long Iteration) override;
-  void ImplicitEuler_Iteration(CGeometry* geometry, CSolver** solver_container, CConfig* config) override;
-
-  /*! \brief Arrays of the CFL adaption on the device, see CSolver. */
-  bool GetDeviceCFLArraysForWrite(DeviceCFLArrays& arrays) override;
-
-  /*! \brief Brings the solution, the eddy viscosity (and the vorticity and strain rate of the flow) to the host. */
-  void SyncHostFlowState(const CConfig* config) override;
-
-  /*! \brief Brings the solution and the eddy viscosity to the host (the multigrid restriction), if they are stale. */
-  void SyncHostSolution() override;
-
-  const double* GetEddyViscosityDevice() const override {
-    return (deviceRun && deviceMuTValid && deviceSST) ? deviceSST->EddyViscosityData() : nullptr;
-  }
-
   /*! \brief The turbulent kinetic energy is the first of the two variables of the solution on the device. */
   const double* GetKineticEnergyDevice(size_t& stride) const override {
     stride = 2;
-    if (!(deviceRun && deviceMuTValid && deviceSST)) return nullptr;
+    if (!(deviceRun && deviceMuTValid && turbDevice)) return nullptr;
     /*--- The flow reads k before the preprocessing of this solver. ---*/
     UploadModifiedSolution();
-    return deviceSST->Solution();
+    return turbDevice->Solution();
   }
-
-  /*! \brief CUDA_OFFLOAD_VERBOSE: the bytes of the model that crossed the bus in this iteration, by kind. */
-  void ReportDeviceTransfers(const CConfig* config, unsigned long iter) override;
 #endif
 
   /*!

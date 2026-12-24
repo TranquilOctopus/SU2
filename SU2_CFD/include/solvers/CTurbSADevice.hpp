@@ -120,6 +120,7 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
    */
   size_t AddGhostMarker(GhostKind kind, size_t nVertex, const unsigned long* point, const double* outwardNormal,
                         size_t nPrim, double constantSolution);
+  using Base::AddGhostMarker;
 
   /*!
    * \brief The flux of the vertices of a marker against the ghost state, added to the residual and to the diagonal of
@@ -129,7 +130,7 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
    * \param[in] edge - Options and constants of the flux (ScalarFluxOptions::BoundaryConvective).
    */
   void ApplyGhostFlux(size_t marker, const FlowInputs& flow, const EdgeInputs& edge,
-                      const ef_device::AssemblyTargets& targets);
+                      const ef_device::AssemblyTargets& targets) override;
 
   /*! \brief Residual norm of the right hand side of the system, see CScalarTurbDevice::PrepareImplicitSystem. */
   ResidualNorm PrepareImplicitSystem(su2mixedfloat* diagonal, double* residual, double* increment);
@@ -156,7 +157,7 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
    * \return False, without doing anything, for what has no kernel (dynamic grid).
    */
   bool ComputeEdgeResidual(const FlowInputs& flow, const EdgeInputs& edge, const ef_device::AssemblyTargets& targets,
-                           ef_device::ClearMode clear);
+                           ef_device::ClearMode clear) override;
 
   /*!
    * \brief Hybrid RANS/LES (HYBRID_RANSLES): from this call on the distance of the source is the length scale of
@@ -189,10 +190,10 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
   const double* VortexTilting() const; /*!< \brief Null unless SA_EDDES. */
 
   /*! \brief Source term of the domain points: residual -= source, diagonal -= d source / d nu tilde (if implicit). */
-  void ComputeSourceResidual(const FlowInputs& flow, bool implicit, const ef_device::AssemblyTargets& targets);
+  void ComputeSourceResidual(const FlowInputs& flow, bool implicit, const ef_device::AssemblyTargets& targets) override;
 
   /*! \brief Eddy viscosity of all the points from the solution and the density and laminar viscosity of the flow. */
-  void ComputeEddyViscosity(const FlowInputs& flow);
+  void ComputeEddyViscosity(const FlowInputs& flow) override;
 
  private:
   struct SAImpl;
