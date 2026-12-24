@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "../../../Common/include/containers/CDeviceBuffer.hpp"
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
 namespace mg_gpu {
@@ -43,35 +44,6 @@ constexpr int BLOCK_SIZE = 128;
 constexpr int MAXV = 8;  // most variables of a row (compressible flow has nDim + 2 <= 5)
 
 inline unsigned Blocks(size_t n) { return static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE); }
-
-template <class T>
-class DevArray {
-  T* ptr_ = nullptr;
-  size_t n_ = 0;
-
- public:
-  DevArray() = default;
-  ~DevArray() { cudaFree(ptr_); }
-  DevArray(const DevArray&) = delete;
-  DevArray& operator=(const DevArray&) = delete;
-
-  void Resize(size_t n) {
-    if (n == n_) return;
-    cudaFree(ptr_);
-    ptr_ = nullptr;
-    n_ = n;
-    if (n_ > 0) gpuErrChk(cudaMalloc(&ptr_, n_ * sizeof(T)));
-  }
-  void Upload(const T* host, size_t n) {
-    Resize(n);
-    if (n > 0) gpuErrChk(cudaMemcpy(ptr_, host, n * sizeof(T), cudaMemcpyHostToDevice));
-  }
-  void Download(T* host, size_t n) const {
-    if (n > 0) gpuErrChk(cudaMemcpy(host, ptr_, n * sizeof(T), cudaMemcpyDeviceToHost));
-  }
-  T* get() const { return ptr_; }
-  size_t size() const { return n_; }
-};
 
 /*--- Kernels. One thread per point, the sums over the children and the neighbours run in the order of the host. ---*/
 
@@ -262,15 +234,15 @@ struct CTransitionDevice::Impl {
   size_t bytes = 0;
   bool haloOk = false;
 
-  DevArray<unsigned long> childOuter, childIdx, parent, fineBoundary;
-  DevArray<uint8_t> wall;
+  CDeviceBuffer<unsigned long> childOuter, childIdx, parent, fineBoundary;
+  CDeviceBuffer<uint8_t> wall;
   struct EulerWall {
     size_t n = 0;
-    DevArray<unsigned long> node;
-    DevArray<double> un;
+    CDeviceBuffer<unsigned long> node;
+    CDeviceBuffer<double> un;
   };
   std::vector<std::unique_ptr<EulerWall>> euler;
-  DevArray<double> smoothOld, smoothSum;           // scratch of the smoother (fine rows)
+  CDeviceBuffer<double> smoothOld, smoothSum;           // scratch of the smoother (fine rows)
 
   Impl(const TransitionHostData& d, const CGeometryDevice& fine, const CGeometryDevice& coarse)
       : fineGeo(fine),

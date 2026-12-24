@@ -601,7 +601,7 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
   /*--- The memory of the non-physical reconstructions, see Compute. ---*/
   if (counter && h.nonPhysCounter != nullptr) {
     if (s.resident && s.counterReady) {
-      v.nonPhysCounter = s.counter.Get<int8_t>();
+      v.nonPhysCounter = s.counter.get();
     } else {
       v.nonPhysCounter = s.counter.Upload(h.nonPhysCounter, nEdge);
       s.counterReady = true;
@@ -618,9 +618,9 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
     }
     if (h.nNeighbor != nullptr) {
       if (s.resident && s.neighborsReady) {
-        v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Get<unsigned short>();
+        v.nNeighbor = s.nNeighbor.get();
       } else {
-        v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Upload(h.nNeighbor, nPoint);
+        v.nNeighbor = s.nNeighbor.Upload(h.nNeighbor, nPoint);
         s.neighborsReady = true;
       }
     }
@@ -632,8 +632,8 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
 
   double* dMassFlux = nullptr;
   if (edgeMassFlux != nullptr) {
-    s.massFlux.Reserve(nEdge * sizeof(double));
-    dMassFlux = s.massFlux.Get<double>();
+    s.massFlux.Reserve(nEdge);
+    dMassFlux = s.massFlux.get();
   }
 
   if (clear != ClearMode::NONE) {
@@ -647,12 +647,12 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
     }
   }
 
-  IncKernelArgs args{setup, v, umusclRamp, implicit, s.node0.Get<unsigned long>(), s.node1.Get<unsigned long>(),
-                     s.edgeToLower.Get<uint32_t>(), targets.residual, targets.diagonal, targets.lower, targets.upper,
+  IncKernelArgs args{setup, v, umusclRamp, implicit, s.node0.get(), s.node1.get(),
+                     s.edgeToLower.get(), targets.residual, targets.diagonal, targets.lower, targets.upper,
                      dMassFlux};
 
   const size_t nColor = NumColors();
-  const uint32_t* colorEdges = s.colorEdges.Get<uint32_t>();
+  const uint32_t* colorEdges = s.colorEdges.get();
   if (setup.scheme == ef::IncFluxScheme::FDS) {
     if (setup.nDim == 2) LaunchIncColors<2, false>(args, colorEdges, s.colorBegin);
     else LaunchIncColors<3, false>(args, colorEdges, s.colorBegin);
@@ -663,7 +663,7 @@ bool CEdgeFluxDevice::ComputeInc(const ef::IncEdgeSetup& setup, bool implicit, d
 
   /*--- Results to the host. The copies wait for the kernels (same stream). ---*/
   if (counter && h.nonPhysCounter != nullptr && !s.resident) {
-    gpuErrChk(cudaMemcpy(h.nonPhysCounter, s.counter.Get<int8_t>(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
+    gpuErrChk(cudaMemcpy(h.nonPhysCounter, s.counter.get(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
     s.bytesDown += nEdge * sizeof(int8_t);
   }
   if (edgeMassFlux != nullptr && !s.resident) {

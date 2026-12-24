@@ -727,7 +727,7 @@ size_t CFlowStateDevice::NumStateRows() const { return impl->stateRows.rows.size
 
 void CFlowStateDevice::SetTurbulenceInputs(const double* muT, const double* kineticEnergy) {
   auto& s = *impl;
-  auto sync = [&](DevArray<double>& dev, std::vector<double>& shadow, const double* host) {
+  auto sync = [&](CDeviceBuffer<double>& dev, std::vector<double>& shadow, const double* host) {
     if (host == nullptr || dev.size() == 0) return;
     if (shadow.size() == s.nPoint && std::memcmp(shadow.data(), host, s.nPoint * sizeof(double)) == 0) return;
     dev.Upload(host, s.nPoint);

@@ -325,13 +325,13 @@ __global__ void CountPositiveKernel(const int8_t* counter, size_t n, unsigned lo
 unsigned long CEdgeFluxDevice::CountNonPhysicalEdges() {
   auto& s = *impl;
   if (!s.counterReady || s.nEdge == 0) return 0;
-  s.countResult.Reserve(sizeof(unsigned long long));
-  gpuErrChk(cudaMemset(s.countResult.Get<unsigned long long>(), 0, sizeof(unsigned long long)));
-  CountPositiveKernel<<<static_cast<unsigned>((s.nEdge + 255) / 256), 256>>>(s.counter.Get<int8_t>(), s.nEdge,
-                                                                            s.countResult.Get<unsigned long long>());
+  s.countResult.Reserve(1);
+  gpuErrChk(cudaMemset(s.countResult.get(), 0, sizeof(unsigned long long)));
+  CountPositiveKernel<<<static_cast<unsigned>((s.nEdge + 255) / 256), 256>>>(s.counter.get(), s.nEdge,
+                                                                            s.countResult.get());
   gpuErrChk(cudaGetLastError());
   unsigned long long count = 0;
-  gpuErrChk(cudaMemcpy(&count, s.countResult.Get<unsigned long long>(), sizeof(count), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(&count, s.countResult.get(), sizeof(count), cudaMemcpyDeviceToHost));
   s.bytesDown += sizeof(count);
   return count;
 }
@@ -339,12 +339,12 @@ unsigned long CEdgeFluxDevice::CountNonPhysicalEdges() {
 void CEdgeFluxDevice::DownloadMassFlux(double* host) {
   auto& s = *impl;
   if (s.nEdge == 0) return;
-  gpuErrChk(cudaMemcpy(host, s.massFlux.Get<double>(), s.nEdge * sizeof(double), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(host, s.massFlux.get(), s.nEdge * sizeof(double), cudaMemcpyDeviceToHost));
   s.bytesDown += s.nEdge * sizeof(double);
 }
 
 const double* CEdgeFluxDevice::MassFluxDevice() const {
-  return impl->nEdge == 0 ? nullptr : impl->massFlux.Get<double>();
+  return impl->nEdge == 0 ? nullptr : impl->massFlux.get();
 }
 
 size_t CEdgeFluxDevice::BytesUploaded() const { return impl->BytesUp(); }
@@ -417,17 +417,17 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
   if (use.wallShear) vector(v.tauWall, h.tauWall, SLOT_TAU_WALL);
   if (use.numNeighbors && h.nNeighbor != nullptr) {
     if (s.resident && s.neighborsReady) {
-      v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Get<unsigned short>();
+      v.nNeighbor = s.nNeighbor.get();
     } else {
-      v.nNeighbor = s.staging[SLOT_N_NEIGHBOR].Upload(h.nNeighbor, nPoint);
+      v.nNeighbor = s.nNeighbor.Upload(h.nNeighbor, nPoint);
       s.neighborsReady = true;
     }
   }
   if (use.outlierAndCounter && h.outlier != nullptr) {
     if (s.resident && s.outliersReady) {
-      v.outlier = s.staging[SLOT_OUTLIER].Get<uint8_t>();
+      v.outlier = s.outlier.get();
     } else {
-      v.outlier = s.staging[SLOT_OUTLIER].Upload(h.outlier, nPoint);
+      v.outlier = s.outlier.Upload(h.outlier, nPoint);
       s.outliersReady = true;
     }
   }
@@ -436,19 +436,19 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
    *    mode it lives on the device after the first call). ---*/
   if (use.outlierAndCounter && h.nonPhysCounter != nullptr) {
     if (s.resident && s.counterReady) {
-      v.nonPhysCounter = s.counter.Get<int8_t>();
+      v.nonPhysCounter = s.counter.get();
     } else {
       v.nonPhysCounter = s.counter.Upload(h.nonPhysCounter, nEdge);
       s.counterReady = true;
     }
   }
-  v.edgeNodes[0] = s.node0.Get<unsigned long>();
-  v.edgeNodes[1] = s.node1.Get<unsigned long>();
+  v.edgeNodes[0] = s.node0.get();
+  v.edgeNodes[1] = s.node1.get();
 
   double* dMassFlux = nullptr;
   if (edgeMassFlux != nullptr) {
-    s.massFlux.Reserve(nEdge * sizeof(double));
-    dMassFlux = s.massFlux.Get<double>();
+    s.massFlux.Reserve(nEdge);
+    dMassFlux = s.massFlux.get();
   }
 
   /*--- Clear. ---*/
@@ -463,21 +463,21 @@ bool CEdgeFluxDevice::Compute(const ef::EdgeKernelSetup& setup, bool implicit, d
     }
   }
 
-  KernelArgs args{setup.params, v, umusclRamp, implicit, s.node0.Get<unsigned long>(), s.node1.Get<unsigned long>(),
-                  s.edgeToLower.Get<uint32_t>(), targets.residual, targets.diagonal, targets.lower, targets.upper,
+  KernelArgs args{setup.params, v, umusclRamp, implicit, s.node0.get(), s.node1.get(),
+                  s.edgeToLower.get(), targets.residual, targets.diagonal, targets.lower, targets.upper,
                   dMassFlux};
 
   /*--- Launch, one kernel per colour. ---*/
   const size_t nColor = NumColors();
   if (setup.nDim == 2) {
-    Dispatch<2>(setup, args, s.colorEdges.Get<uint32_t>(), s.colorBegin);
+    Dispatch<2>(setup, args, s.colorEdges.get(), s.colorBegin);
   } else {
-    Dispatch<3>(setup, args, s.colorEdges.Get<uint32_t>(), s.colorBegin);
+    Dispatch<3>(setup, args, s.colorEdges.get(), s.colorBegin);
   }
 
   /*--- Results to the host. The copies wait for the kernels (same stream). ---*/
   if (use.outlierAndCounter && h.nonPhysCounter != nullptr && !s.resident) {
-    gpuErrChk(cudaMemcpy(h.nonPhysCounter, s.counter.Get<int8_t>(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
+    gpuErrChk(cudaMemcpy(h.nonPhysCounter, s.counter.get(), nEdge * sizeof(int8_t), cudaMemcpyDeviceToHost));
     s.bytesDown += nEdge * sizeof(int8_t);
   }
   if (edgeMassFlux != nullptr && !s.resident) {

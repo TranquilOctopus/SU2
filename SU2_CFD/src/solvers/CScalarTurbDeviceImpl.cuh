@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "../../../Common/include/containers/CDeviceBuffer.hpp"
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
 namespace turb_gpu {
@@ -46,41 +47,6 @@ namespace detail {
 constexpr int BLOCK_SIZE = 128;
 
 inline unsigned NumBlocks(size_t n) { return static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE); }
-
-/*--- Owned device array. ---*/
-template <class T>
-class DevBuf {
-  T* ptr_ = nullptr;
-  size_t n_ = 0;
-  size_t uploaded_ = 0;
-
- public:
-  DevBuf() = default;
-  ~DevBuf() { cudaFree(ptr_); }
-  DevBuf(const DevBuf&) = delete;
-  DevBuf& operator=(const DevBuf&) = delete;
-
-  /*--- Only grows, the contents are not kept. ---*/
-  void Reserve(size_t n) {
-    if (n <= n_) return;
-    cudaFree(ptr_);
-    ptr_ = nullptr;
-    n_ = 0;
-    gpuErrChk(cudaMalloc(&ptr_, n * sizeof(T)));
-    n_ = n;
-  }
-  void Zero() {
-    if (n_ > 0) gpuErrChk(cudaMemset(ptr_, 0, n_ * sizeof(T)));
-  }
-  T* Upload(const T* host, size_t n) {
-    Reserve(n);
-    if (n > 0) gpuErrChk(cudaMemcpy(ptr_, host, n * sizeof(T), cudaMemcpyHostToDevice));
-    uploaded_ += n * sizeof(T);
-    return ptr_;
-  }
-  T* Get() const { return ptr_; }
-  size_t Uploaded() const { return uploaded_; }
-};
 
 /*--- Gradient of the velocity of a point as the functions of the numerics read it: [i][j] and (i, j). ---*/
 struct VelGrad {
@@ -114,36 +80,36 @@ struct CScalarTurbDevice<nVar>::Impl {
   size_t nPoint = 0, nPointDomain = 0, nEdge = 0, nDim = 0;
   bool separateRecon = false;
 
-  detail::DevBuf<unsigned long> node0, node1;
-  detail::DevBuf<uint32_t> edgeToLower, colorEdges;
+  CDeviceBuffer<unsigned long> node0, node1;
+  CDeviceBuffer<uint32_t> edgeToLower, colorEdges;
   std::vector<size_t> colorBegin;
   bool rebuilt = false;
 
-  detail::DevBuf<double> wallDist;
-  detail::DevBuf<double> solution, gradient, gradRecon, limiter;
-  detail::DevBuf<double> vorticity, strain, muT, dt, cflTurb, cflFlow;
+  CDeviceBuffer<double> wallDist;
+  CDeviceBuffer<double> solution, gradient, gradRecon, limiter;
+  CDeviceBuffer<double> vorticity, strain, muT, dt, cflTurb, cflFlow;
 
-  detail::DevBuf<double> solutionOld, underRelax;
-  detail::DevBuf<double> solutionTimeN, solutionTimeN1; /*!< \brief Dual time stepping, reserved on first upload. */
+  CDeviceBuffer<double> solutionOld, underRelax;
+  CDeviceBuffer<double> solutionTimeN, solutionTimeN1; /*!< \brief Dual time stepping, reserved on first upload. */
   bool timeLevelsCurrent = false, secondOrder = false;
-  detail::DevBuf<double> partialSum, partialMax;
-  detail::DevBuf<unsigned long> partialIdx;
+  CDeviceBuffer<double> partialSum, partialMax;
+  CDeviceBuffer<unsigned long> partialIdx;
   std::vector<double> shadowCflTurb, shadowCflFlow;
-  detail::DevBuf<unsigned long> rowPoint;   /*!< Points whose solution rows the host reads (SetHostRows). */
-  detail::DevBuf<double> rowBuffer;
+  CDeviceBuffer<unsigned long> rowPoint;   /*!< Points whose solution rows the host reads (SetHostRows). */
+  CDeviceBuffer<double> rowBuffer;
   size_t nRows = 0;
   TransferCounters counters;
 
   struct GhostMarker {
     GhostKind kind = GhostKind::FAR_FIELD;
     size_t n = 0, nPrim = 0;
-    detail::DevBuf<unsigned long> point;
-    detail::DevBuf<double> normal, prim, sol;
+    CDeviceBuffer<unsigned long> point;
+    CDeviceBuffer<double> normal, prim, sol;
     std::vector<double> shadowPrim, shadowSol;
   };
   struct WallMarker {
     size_t n = 0;
-    detail::DevBuf<unsigned long> point;
+    CDeviceBuffer<unsigned long> point;
   };
   std::vector<std::unique_ptr<GhostMarker>> ghosts;
   std::vector<std::unique_ptr<WallMarker>> walls;
@@ -197,7 +163,7 @@ struct CScalarTurbDevice<nVar>::Impl {
   template <class Launch>
   void SweepColors(Launch&& launch) {
     const size_t nColor = colorBegin.size() - 1;
-    const uint32_t* edges = colorEdges.Get();
+    const uint32_t* edges = colorEdges.get();
     for (size_t iColor = 0; iColor < nColor; ++iColor) {
       const size_t n = colorBegin[iColor + 1] - colorBegin[iColor];
       if (n > 0) launch(edges + colorBegin[iColor], n);

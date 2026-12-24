@@ -385,39 +385,39 @@ bool CScalarTurbDevice<nVar>::ColoringRebuilt() const {
 
 template <unsigned nVar>
 double* CScalarTurbDevice<nVar>::Solution() {
-  return impl->solution.Get();
+  return impl->solution.get();
 }
 template <unsigned nVar>
 double* CScalarTurbDevice<nVar>::Gradient() {
-  return impl->gradient.Get();
+  return impl->gradient.get();
 }
 template <unsigned nVar>
 double* CScalarTurbDevice<nVar>::GradRecon() {
-  return impl->separateRecon ? impl->gradRecon.Get() : impl->gradient.Get();
+  return impl->separateRecon ? impl->gradRecon.get() : impl->gradient.get();
 }
 template <unsigned nVar>
 double* CScalarTurbDevice<nVar>::Limiter() {
-  return impl->limiter.Get();
+  return impl->limiter.get();
 }
 template <unsigned nVar>
 const double* CScalarTurbDevice<nVar>::Vorticity() const {
-  return impl->vorticity.Get();
+  return impl->vorticity.get();
 }
 template <unsigned nVar>
 const double* CScalarTurbDevice<nVar>::StrainMag() const {
-  return impl->strain.Get();
+  return impl->strain.get();
 }
 template <unsigned nVar>
 const double* CScalarTurbDevice<nVar>::EddyViscosity() const {
-  return impl->muT.Get();
+  return impl->muT.get();
 }
 template <unsigned nVar>
 const double* CScalarTurbDevice<nVar>::DeltaTime() const {
-  return impl->dt.Get();
+  return impl->dt.get();
 }
 template <unsigned nVar>
 const double* CScalarTurbDevice<nVar>::WallDistance() const {
-  return impl->wallDist.Get();
+  return impl->wallDist.get();
 }
 
 template <unsigned nVar>
@@ -428,34 +428,34 @@ void CScalarTurbDevice<nVar>::UploadSolution(const double* host) {
 
 template <unsigned nVar>
 void CScalarTurbDevice<nVar>::DownloadSolution(double* host) {
-  DownloadArray(host, impl->solution.Get(), impl->nPoint * nVar * sizeof(double));
+  DownloadArray(host, impl->solution.get(), impl->nPoint * nVar * sizeof(double));
   impl->counters.solutionDown += impl->nPoint * nVar * sizeof(double);
   impl->bytesDown += impl->nPoint * nVar * sizeof(double);
 }
 
 template <unsigned nVar>
 void CScalarTurbDevice<nVar>::DownloadEddyViscosity(double* host) {
-  DownloadArray(host, impl->muT.Get(), impl->nPoint * sizeof(double));
+  DownloadArray(host, impl->muT.get(), impl->nPoint * sizeof(double));
   impl->counters.eddyViscosityDown += impl->nPoint * sizeof(double);
   impl->bytesDown += impl->nPoint * sizeof(double);
 }
 
 template <unsigned nVar>
 void CScalarTurbDevice<nVar>::DownloadVorticityStrain(double* vorticity, double* strain) {
-  DownloadArray(vorticity, impl->vorticity.Get(), 3 * impl->nPoint * sizeof(double));
-  DownloadArray(strain, impl->strain.Get(), impl->nPoint * sizeof(double));
+  DownloadArray(vorticity, impl->vorticity.get(), 3 * impl->nPoint * sizeof(double));
+  DownloadArray(strain, impl->strain.get(), impl->nPoint * sizeof(double));
   impl->counters.vorticityDown += 4 * impl->nPoint * sizeof(double);
   impl->bytesDown += 4 * impl->nPoint * sizeof(double);
 }
 
 template <unsigned nVar>
 double* CScalarTurbDevice<nVar>::SolutionOld() {
-  return impl->solutionOld.Get();
+  return impl->solutionOld.get();
 }
 
 template <unsigned nVar>
 void CScalarTurbDevice<nVar>::SetOldSolution() {
-  gpuErrChk(cudaMemcpy(impl->solutionOld.Get(), impl->solution.Get(), impl->nPoint * nVar * sizeof(double),
+  gpuErrChk(cudaMemcpy(impl->solutionOld.get(), impl->solution.get(), impl->nPoint * nVar * sizeof(double),
                        cudaMemcpyDeviceToDevice));
 }
 
@@ -463,7 +463,7 @@ template <unsigned nVar>
 void CScalarTurbDevice<nVar>::SetLocalCFL(const double* turb, const double* flow) {
   auto& s = *impl;
   const size_t bytes = s.nPoint * sizeof(double);
-  auto sync = [&](detail::DevBuf<double>& dev, std::vector<double>& shadow, const double* host) {
+  auto sync = [&](CDeviceBuffer<double>& dev, std::vector<double>& shadow, const double* host) {
     if (shadow.size() == s.nPoint && std::memcmp(shadow.data(), host, bytes) == 0) return;
     dev.Upload(host, s.nPoint);
     shadow.assign(host, host + s.nPoint);
@@ -475,25 +475,25 @@ void CScalarTurbDevice<nVar>::SetLocalCFL(const double* turb, const double* flow
 
 template <unsigned nVar>
 double* CScalarTurbDevice<nVar>::LocalCFLData() {
-  return impl->cflTurb.Get();
+  return impl->cflTurb.get();
 }
 
 template <unsigned nVar>
 double* CScalarTurbDevice<nVar>::FlowLocalCFLData() {
-  return impl->cflFlow.Get();
+  return impl->cflFlow.get();
 }
 
 template <unsigned nVar>
 void CScalarTurbDevice<nVar>::DownloadLocalCFL(double* host) {
   auto& s = *impl;
-  DownloadArray(host, s.cflTurb.Get(), s.nPoint * sizeof(double));
+  DownloadArray(host, s.cflTurb.get(), s.nPoint * sizeof(double));
   s.shadowCflTurb.assign(host, host + s.nPoint);
   s.counters.cflDown += s.nPoint * sizeof(double);
 }
 
 template <unsigned nVar>
 void CScalarTurbDevice<nVar>::DownloadDeltaTime(double* host) {
-  DownloadArray(host, impl->dt.Get(), impl->nPointDomain * sizeof(double));
+  DownloadArray(host, impl->dt.get(), impl->nPointDomain * sizeof(double));
   impl->counters.deltaTimeDown += impl->nPointDomain * sizeof(double);
   impl->bytesDown += impl->nPointDomain * sizeof(double);
 }
@@ -504,11 +504,11 @@ const TransferCounters& CScalarTurbDevice<nVar>::Transfers() const {
 }
 template <unsigned nVar>
 double* CScalarTurbDevice<nVar>::EddyViscosityData() {
-  return impl->muT.Get();
+  return impl->muT.get();
 }
 template <unsigned nVar>
 const double* CScalarTurbDevice<nVar>::UnderRelaxation() const {
-  return impl->underRelax.Get();
+  return impl->underRelax.get();
 }
 
 template <unsigned nVar>
@@ -527,7 +527,7 @@ void CScalarTurbDevice<nVar>::ComputeVorticityStrain(const FlowInputs& flow) {
   const auto geom = s.geometry.GetGeomView();
   VorticityArgs a{static_cast<unsigned short>(s.nDim), s.params.axisymmetric, s.nPoint, flow.gradPrim.ptr,
                   flow.gradPrim.ld, s.idx, flow.primitives.ptr, flow.primitives.ld, geom.coord, geom.coordLd,
-                  s.vorticity.Get(), s.strain.Get()};
+                  s.vorticity.get(), s.strain.get()};
   VorticityStrainKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(a);
   gpuErrChk(cudaGetLastError());
   gpuErrChk(cudaDeviceSynchronize());
@@ -537,8 +537,8 @@ template <unsigned nVar>
 void CScalarTurbDevice<nVar>::ComputeTimeStep(const FlowInputs& flow) {
   auto& s = *impl;
   if (s.nPointDomain == 0) return;
-  TimeStepKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, s.cflTurb.Get(), s.cflFlow.Get(),
-                                                            flow.deltaTime, s.dt.Get());
+  TimeStepKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(s.nPointDomain, s.cflTurb.get(), s.cflFlow.get(),
+                                                            flow.deltaTime, s.dt.get());
   gpuErrChk(cudaGetLastError());
   gpuErrChk(cudaDeviceSynchronize());
 }
@@ -584,8 +584,8 @@ void CScalarTurbDevice<nVar>::AddDualTimeSource(const DualTimeInputs& inputs,
   if (!s.timeLevelsCurrent) throw std::logic_error("CScalarTurbDevice: the time levels were not uploaded.");
   if (s.nPointDomain == 0) return;
   DualTimeKernel<nVar><<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(
-      s.nPointDomain, inputs, s.secondOrder, s.geometry.GetGeomView().volume, s.solution.Get(), s.solutionTimeN.Get(),
-      s.solutionTimeN1.Get(), targets.residual, targets.diagonal);
+      s.nPointDomain, inputs, s.secondOrder, s.geometry.GetGeomView().volume, s.solution.get(), s.solutionTimeN.get(),
+      s.solutionTimeN1.get(), targets.residual, targets.diagonal);
   gpuErrChk(cudaGetLastError());
 }
 
@@ -622,7 +622,7 @@ void CScalarTurbDevice<nVar>::SetGhostState(size_t iMarker, const double* primit
   auto& s = *impl;
   auto& m = *s.ghosts.at(iMarker);
   if (m.n == 0) return;
-  auto sync = [&](detail::DevBuf<double>& dev, std::vector<double>& shadow, const double* host, size_t n) {
+  auto sync = [&](CDeviceBuffer<double>& dev, std::vector<double>& shadow, const double* host, size_t n) {
     if (shadow.size() == n && std::memcmp(shadow.data(), host, n * sizeof(double)) == 0) return;
     dev.Upload(host, n);
     shadow.assign(host, host + n);
@@ -652,18 +652,18 @@ void CScalarTurbDevice<nVar>::ApplyWall(size_t iMarker, const ef_device::Assembl
   }
   const auto geom = s.geometry.GetGeomView();
   WallArgs a{m.n,
-             m.point.Get(),
+             m.point.get(),
              implicit,
              zeroOldSolution,
-             s.solutionOld.Get(),
+             s.solutionOld.get(),
              targets.residual,
              targets.diagonal,
              targets.lower,
              targets.upper,
              geom.nbrOuter,
              geom.edgeIdx,
-             s.node0.Get(),
-             s.edgeToLower.Get()};
+             s.node0.get(),
+             s.edgeToLower.get()};
   WallKernel<nVar><<<NumBlocks(m.n), BLOCK_SIZE>>>(a);
   gpuErrChk(cudaGetLastError());
 }
@@ -673,17 +673,17 @@ std::array<ResidualNorm, nVar> CScalarTurbDevice<nVar>::PrepareImplicitSystem(su
                                                                               double* increment) {
   auto& s = *impl;
   const auto geom = s.geometry.GetGeomView();
-  PrepareSystemKernel<nVar><<<REDUCE_GRID, REDUCE_BLOCK>>>(s.nPoint, s.nPointDomain, s.dt.Get(), geom.volume,
+  PrepareSystemKernel<nVar><<<REDUCE_GRID, REDUCE_BLOCK>>>(s.nPoint, s.nPointDomain, s.dt.get(), geom.volume,
                                                            geom.periodicVolume, diagonal, residual, increment,
-                                                           s.partialSum.Get(), s.partialMax.Get(),
-                                                           s.partialIdx.Get());
+                                                           s.partialSum.get(), s.partialMax.get(),
+                                                           s.partialIdx.get());
   gpuErrChk(cudaGetLastError());
 
   std::vector<double> sum(nVar * REDUCE_GRID), mx(nVar * REDUCE_GRID);
   std::vector<unsigned long> idx(nVar * REDUCE_GRID);
-  gpuErrChk(cudaMemcpy(sum.data(), s.partialSum.Get(), nVar * REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
-  gpuErrChk(cudaMemcpy(mx.data(), s.partialMax.Get(), nVar * REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
-  gpuErrChk(cudaMemcpy(idx.data(), s.partialIdx.Get(), nVar * REDUCE_GRID * sizeof(unsigned long),
+  gpuErrChk(cudaMemcpy(sum.data(), s.partialSum.get(), nVar * REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(mx.data(), s.partialMax.get(), nVar * REDUCE_GRID * sizeof(double), cudaMemcpyDeviceToHost));
+  gpuErrChk(cudaMemcpy(idx.data(), s.partialIdx.get(), nVar * REDUCE_GRID * sizeof(unsigned long),
                        cudaMemcpyDeviceToHost));
   s.counters.scalarsDown += nVar * REDUCE_GRID * (2 * sizeof(double) + sizeof(unsigned long));
   s.bytesDown += nVar * REDUCE_GRID * (2 * sizeof(double) + sizeof(unsigned long));
@@ -718,17 +718,17 @@ void CScalarTurbDevice<nVar>::UpdateSolution(const double* increment, const Upda
     const unsigned blocks = NumBlocks(s.nPointDomain);
     if (options.density != nullptr) {
       UpdateKernel<nVar, true><<<blocks, BLOCK_SIZE>>>(s.nPointDomain, options.underRelaxation, options.allowableRatio,
-                                                       EPS, limits, options.density, s.solution.Get(),
-                                                       s.solutionOld.Get(), increment, s.underRelax.Get(),
+                                                       EPS, limits, options.density, s.solution.get(),
+                                                       s.solutionOld.get(), increment, s.underRelax.get(),
                                                        options.densityStride);
     } else {
       UpdateKernel<nVar, false><<<blocks, BLOCK_SIZE>>>(s.nPointDomain, options.underRelaxation, options.allowableRatio,
-                                                        EPS, limits, nullptr, s.solution.Get(), s.solutionOld.Get(),
-                                                        increment, s.underRelax.Get(), 1);
+                                                        EPS, limits, nullptr, s.solution.get(), s.solutionOld.get(),
+                                                        increment, s.underRelax.get(), 1);
     }
     gpuErrChk(cudaGetLastError());
   }
-  s.geometry.GetHalo().Exchange(s.solution.Get(), nVar, nVar);
+  s.geometry.GetHalo().Exchange(s.solution.get(), nVar, nVar);
 }
 
 template <unsigned nVar>
@@ -744,10 +744,10 @@ template <unsigned nVar>
 void CScalarTurbDevice<nVar>::DownloadHostRows(double* compact) {
   auto& s = *impl;
   if (s.nRows == 0) return;
-  GatherRowsKernel<nVar><<<NumBlocks(s.nRows), BLOCK_SIZE>>>(s.nRows, s.rowPoint.Get(), s.solution.Get(),
-                                                             s.rowBuffer.Get());
+  GatherRowsKernel<nVar><<<NumBlocks(s.nRows), BLOCK_SIZE>>>(s.nRows, s.rowPoint.get(), s.solution.get(),
+                                                             s.rowBuffer.get());
   gpuErrChk(cudaGetLastError());
-  DownloadArray(compact, s.rowBuffer.Get(), s.nRows * nVar * sizeof(double));
+  DownloadArray(compact, s.rowBuffer.get(), s.nRows * nVar * sizeof(double));
   s.counters.rowsDown += s.nRows * nVar * sizeof(double);
   s.bytesDown += s.nRows * nVar * sizeof(double);
 }

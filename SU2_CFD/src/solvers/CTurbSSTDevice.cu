@@ -51,7 +51,6 @@ namespace sst_gpu {
 namespace {
 
 using turb_gpu::detail::BLOCK_SIZE;
-using turb_gpu::detail::DevBuf;
 using turb_gpu::detail::NumBlocks;
 using turb_gpu::detail::PrimIdx;
 
@@ -337,9 +336,9 @@ __global__ void SourceKernel(SourceArgs a) {
 
 struct CTurbSSTDevice::SSTImpl {
   Setup setup;
-  DevBuf<double> F1, F2, CDkw;
+  CDeviceBuffer<double> F1, F2, CDkw;
   /*--- Per wall marker (the index of the base class): the nearest neighbour distance of its points. ---*/
-  std::vector<std::unique_ptr<DevBuf<double>>> wallNearest;
+  std::vector<std::unique_ptr<CDeviceBuffer<double>>> wallNearest;
 };
 
 namespace {
@@ -372,19 +371,19 @@ CTurbSSTDevice::CTurbSSTDevice(const CGeometryDevice& geometry, const Setup& set
 CTurbSSTDevice::~CTurbSSTDevice() = default;
 
 const Setup& CTurbSSTDevice::GetSetup() const { return sst->setup; }
-double* CTurbSSTDevice::F1() { return sst->F1.Get(); }
-const double* CTurbSSTDevice::F2() const { return sst->F2.Get(); }
-const double* CTurbSSTDevice::CrossDiffusion() const { return sst->CDkw.Get(); }
+double* CTurbSSTDevice::F1() { return sst->F1.get(); }
+const double* CTurbSSTDevice::F2() const { return sst->F2.get(); }
+const double* CTurbSSTDevice::CrossDiffusion() const { return sst->CDkw.get(); }
 
 void CTurbSSTDevice::UploadF1(const double* host) { sst->F1.Upload(host, impl->nPoint); }
 
 void CTurbSSTDevice::ComputeBlending(const FlowInputs& flow) {
   auto& s = *impl;
   if (s.nPoint == 0) return;
-  BlendingArgs a{static_cast<unsigned short>(s.nDim), s.nPoint, s.idx, s.solution.Get(), s.gradient.Get(),
-                 flow.primitives.ptr, flow.primitives.ld, s.wallDist.Get(), sst->setup.sigma_om2,
-                 sst->setup.source.beta_star, sst->setup.source.prod_lim_const, sst->F1.Get(), sst->F2.Get(),
-                 sst->CDkw.Get()};
+  BlendingArgs a{static_cast<unsigned short>(s.nDim), s.nPoint, s.idx, s.solution.get(), s.gradient.get(),
+                 flow.primitives.ptr, flow.primitives.ld, s.wallDist.get(), sst->setup.sigma_om2,
+                 sst->setup.source.beta_star, sst->setup.source.prod_lim_const, sst->F1.get(), sst->F2.get(),
+                 sst->CDkw.get()};
   BlendingKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(a);
   gpuErrChk(cudaGetLastError());
   gpuErrChk(cudaDeviceSynchronize());
@@ -394,9 +393,9 @@ void CTurbSSTDevice::ComputeEddyViscosity(const FlowInputs& flow) {
   auto& s = *impl;
   if (s.nPoint == 0) return;
   EddyViscosityKernel<<<NumBlocks(s.nPoint), BLOCK_SIZE>>>(sst->setup.v1994, sst->setup.source.a1, s.nPoint, s.idx,
-                                                           flow.primitives.ptr, flow.primitives.ld, s.solution.Get(),
-                                                           s.vorticity.Get(), s.strain.Get(), sst->F2.Get(),
-                                                           s.muT.Get());
+                                                           flow.primitives.ptr, flow.primitives.ld, s.solution.get(),
+                                                           s.vorticity.get(), s.strain.get(), sst->F2.get(),
+                                                           s.muT.get());
   gpuErrChk(cudaGetLastError());
   gpuErrChk(cudaDeviceSynchronize());
 }
@@ -415,16 +414,16 @@ bool CTurbSSTDevice::ComputeEdgeResidual(const FlowInputs& flow, const EdgeInput
   a.normal = {geom.normal, geom.normalLd};
   a.coord = {geom.coord, geom.coordLd};
   a.gridVel = {};
-  a.scalar.solution = {s.solution.Get(), NVAR};
-  a.scalar.gradient = {s.gradient.Get(), NVAR * s.nDim, s.nDim};
-  a.scalar.gradRecon = {s.separateRecon ? s.gradRecon.Get() : s.gradient.Get(), NVAR * s.nDim, s.nDim};
-  a.scalar.limiter = {s.limiter.Get(), NVAR};
-  a.scalar.f1 = {sst->F1.Get()};
+  a.scalar.solution = {s.solution.get(), NVAR};
+  a.scalar.gradient = {s.gradient.get(), NVAR * s.nDim, s.nDim};
+  a.scalar.gradRecon = {s.separateRecon ? s.gradRecon.get() : s.gradient.get(), NVAR * s.nDim, s.nDim};
+  a.scalar.limiter = {s.limiter.get(), NVAR};
+  a.scalar.f1 = {sst->F1.get()};
   a.flow = s.FlowView(flow);
   a.massFlux = flow.edgeMassFlux;
-  a.node0 = s.node0.Get();
-  a.node1 = s.node1.Get();
-  a.edgeToLower = s.edgeToLower.Get();
+  a.node0 = s.node0.get();
+  a.node1 = s.node1.get();
+  a.edgeToLower = s.edgeToLower.get();
   a.residual = targets.residual;
   a.diagonal = targets.diagonal;
   a.lower = targets.lower;
@@ -455,8 +454,8 @@ void CTurbSSTDevice::ComputeSourceResidual(const FlowInputs& flow, bool implicit
   if (s.nPointDomain == 0) return;
   const auto geom = s.geometry.GetGeomView();
   SourceArgs a{sst->setup.source, sst->setup.v1994, sst->setup.sustaining, implicit, s.nPointDomain, s.idx,
-               s.solution.Get(), flow.primitives.ptr, flow.primitives.ld, s.wallDist.Get(), s.strain.Get(),
-               sst->F1.Get(), geom.volume, targets.residual, targets.diagonal};
+               s.solution.get(), flow.primitives.ptr, flow.primitives.ld, s.wallDist.get(), s.strain.get(),
+               sst->F1.get(), geom.volume, targets.residual, targets.diagonal};
   SourceKernel<<<NumBlocks(s.nPointDomain), BLOCK_SIZE>>>(a);
   gpuErrChk(cudaGetLastError());
   gpuErrChk(cudaDeviceSynchronize());
@@ -476,11 +475,11 @@ void CTurbSSTDevice::ApplyGhostFlux(size_t iMarker, const FlowInputs& flow, cons
   a.kind = m.kind;
   a.nVertex = m.n;
   a.nPrim = m.nPrim;
-  a.point = m.point.Get();
-  a.normal = m.normal.Get();
-  a.ghostPrim = m.prim.Get();
-  a.ghostSol = m.sol.Get();
-  a.scalar.solution = {s.solution.Get(), NVAR};
+  a.point = m.point.get();
+  a.normal = m.normal.get();
+  a.ghostPrim = m.prim.get();
+  a.ghostSol = m.sol.get();
+  a.scalar.solution = {s.solution.get(), NVAR};
   a.flow = s.FlowView(flow);
   a.flow.primitives = flow.primitives;
   a.coord = {geom.coord, geom.coordLd};
@@ -507,7 +506,7 @@ void CTurbSSTDevice::ApplyGhostFlux(size_t iMarker, const FlowInputs& flow, cons
 size_t CTurbSSTDevice::AddSSTWallMarker(size_t nPoint, const unsigned long* point, const double* nearestDistance) {
   const size_t index = Base::AddWallMarker(nPoint, point);
   if (sst->wallNearest.size() <= index) sst->wallNearest.resize(index + 1);
-  sst->wallNearest[index].reset(new DevBuf<double>);
+  sst->wallNearest[index].reset(new CDeviceBuffer<double>);
   if (nPoint > 0) sst->wallNearest[index]->Upload(nearestDistance, nPoint);
   return index;
 }
@@ -517,9 +516,9 @@ void CTurbSSTDevice::ApplySSTWall(size_t iMarker, const FlowInputs& flow, const 
   auto& s = *impl;
   const size_t n = s.walls.at(iMarker)->n;
   if (n == 0) return;
-  WallValuesKernel<<<NumBlocks(n), BLOCK_SIZE>>>(n, s.walls[iMarker]->point.Get(), sst->wallNearest.at(iMarker)->Get(),
+  WallValuesKernel<<<NumBlocks(n), BLOCK_SIZE>>>(n, s.walls[iMarker]->point.get(), sst->wallNearest.at(iMarker)->get(),
                                                  s.idx, flow.primitives.ptr, flow.primitives.ld,
-                                                 sst->setup.source.beta_1, s.solution.Get(), s.solutionOld.Get());
+                                                 sst->setup.source.beta_1, s.solution.get(), s.solutionOld.get());
   gpuErrChk(cudaGetLastError());
   /*--- The residual of the points is zero and the two rows of the matrix are deleted. ---*/
   Base::ApplyWall(iMarker, targets, implicit, false);
@@ -533,20 +532,20 @@ void CTurbSSTDevice::ComputeSourceOnly(const FlowInputs& flow, std::vector<doubl
   if (s.nPointDomain == 0) return;
 
   /*--- The kernel subtracts the source from the targets: from zero, the results are minus the source. ---*/
-  DevBuf<double> res;
-  DevBuf<su2mixedfloat> jac;
+  CDeviceBuffer<double> res;
+  CDeviceBuffer<su2mixedfloat> jac;
   res.Reserve(NVAR * s.nPoint);
   jac.Reserve(NVAR * NVAR * s.nPoint);
   res.Zero();
   jac.Zero();
   ef_device::AssemblyTargets targets;
-  targets.residual = res.Get();
-  targets.diagonal = jac.Get();
+  targets.residual = res.get();
+  targets.diagonal = jac.get();
   ComputeSourceResidual(flow, true, targets);
 
-  turb_gpu::DownloadArray(residual.data(), res.Get(), residual.size() * sizeof(double));
+  turb_gpu::DownloadArray(residual.data(), res.get(), residual.size() * sizeof(double));
   std::vector<su2mixedfloat> blocks(jacobian.size());
-  turb_gpu::DownloadArray(blocks.data(), jac.Get(), blocks.size() * sizeof(su2mixedfloat));
+  turb_gpu::DownloadArray(blocks.data(), jac.get(), blocks.size() * sizeof(su2mixedfloat));
   std::copy(blocks.begin(), blocks.end(), jacobian.begin());
   for (auto& value : residual) value = 0.0 - value;
   for (auto& value : jacobian) value = 0.0 - value;

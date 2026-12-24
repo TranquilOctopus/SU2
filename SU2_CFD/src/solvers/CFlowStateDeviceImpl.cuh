@@ -31,6 +31,7 @@
 #include <limits>
 #include <vector>
 
+#include "../../../Common/include/containers/CDeviceBuffer.hpp"
 #include "../../include/solvers/CFlowStateDevice.hpp"
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
@@ -47,60 +48,6 @@ constexpr unsigned long NO_POINT = std::numeric_limits<unsigned long>::max();
 inline unsigned Blocks(size_t n, int blockSize = BLOCK_SIZE) {
   return static_cast<unsigned>((n + blockSize - 1) / blockSize);
 }
-
-/*--- Owned device array. ---*/
-template <class T>
-class DevArray {
-  T* ptr_ = nullptr;
-  size_t n_ = 0;
-
- public:
-  DevArray() = default;
-  ~DevArray() { cudaFree(ptr_); }
-  DevArray(const DevArray&) = delete;
-  DevArray& operator=(const DevArray&) = delete;
-
-  void Resize(size_t n) {
-    if (n == n_) return;
-    cudaFree(ptr_);
-    ptr_ = nullptr;
-    n_ = n;
-    if (n_ > 0) gpuErrChk(cudaMalloc(&ptr_, n_ * sizeof(T)));
-  }
-  void Zero() {
-    if (n_ > 0) gpuErrChk(cudaMemset(ptr_, 0, n_ * sizeof(T)));
-  }
-  void Upload(const T* host, size_t n) {
-    Resize(n);
-    if (n > 0) gpuErrChk(cudaMemcpy(ptr_, host, n * sizeof(T), cudaMemcpyHostToDevice));
-  }
-  T* get() const { return ptr_; }
-  size_t size() const { return n_; }
-};
-
-/*--- Owned page-locked host array (staging buffers). ---*/
-template <class T>
-class PinnedArray {
-  T* ptr_ = nullptr;
-  size_t n_ = 0;
-
- public:
-  PinnedArray() = default;
-  ~PinnedArray() {
-    if (ptr_ != nullptr) cudaFreeHost(ptr_);
-  }
-  PinnedArray(const PinnedArray&) = delete;
-  PinnedArray& operator=(const PinnedArray&) = delete;
-
-  void Resize(size_t n) {
-    if (n == n_) return;
-    if (ptr_ != nullptr) cudaFreeHost(ptr_);
-    ptr_ = nullptr;
-    n_ = n;
-    if (n_ > 0) gpuErrChk(cudaMallocHost(&ptr_, n_ * sizeof(T)));
-  }
-  T* get() const { return ptr_; }
-};
 
 /*--- Geometry as the kernels read it. ---*/
 struct GeomRef {
@@ -145,9 +92,9 @@ __device__ void ReduceNorms(double (&sSum)[nVar][REDUCE_BLOCK], double (&sMax)[n
 /*--- Rows of an array that are exchanged with the host. ---*/
 struct RowSet {
   std::vector<unsigned long> rows;
-  DevArray<unsigned long> deviceRows;
-  DevArray<double> devicePack;
-  PinnedArray<double> hostPack;
+  CDeviceBuffer<unsigned long> deviceRows;
+  CDeviceBuffer<double> devicePack;
+  CPinnedBuffer<double> hostPack;
 
   void Setup(std::vector<unsigned long> points, size_t maxColumns) {
     std::sort(points.begin(), points.end());
@@ -169,24 +116,24 @@ struct CFlowStateDevice::Impl {
   size_t nPoint, nPointDomain, nDim, nVar, nPrim;
   TransferCounters counters;
 
-  DevArray<uint8_t> physBoundary;
-  DevArray<double> lambdaInv, lambdaVisc, deltaTime, localCFL, underRelaxation;
-  DevArray<double> turbRelaxation;  // of a turbulence model of the host (CFL adaption), allocated on first use
+  CDeviceBuffer<uint8_t> physBoundary;
+  CDeviceBuffer<double> lambdaInv, lambdaVisc, deltaTime, localCFL, underRelaxation;
+  CDeviceBuffer<double> turbRelaxation;  // of a turbulence model of the host (CFL adaption), allocated on first use
   bool localCFLAdapted = false;     // the device CFL numbers are newer than the host ones (CFL adaption)
-  DevArray<double> lambda, sensor, laplacian;
+  CDeviceBuffer<double> lambda, sensor, laplacian;
   /*--- Low dissipation Roe schemes. ---*/
   ENUM_ROELOWDISS roeKind = NO_ROELOWDISS;
   double roeConstDES = 0.0, roeInvTimeScale = 0.0;
-  DevArray<double> roeDissipation, roeWallDist, roeMaxLength, vorticity, strain;
+  CDeviceBuffer<double> roeDissipation, roeWallDist, roeMaxLength, vorticity, strain;
   /*--- Time levels of the dual time stepping, allocated by the first upload. ---*/
-  DevArray<double> solutionTimeN, solutionTimeN1, densityTimeN, densityTimeN1;
+  CDeviceBuffer<double> solutionTimeN, solutionTimeN1, densityTimeN, densityTimeN1;
   bool timeLevelsCurrent = false;
-  DevArray<double> truncError;  // multigrid forcing term of the coarse grids, allocated on first use
-  DevArray<double> muT, kineticEnergy;
-  DevArray<unsigned int> nonPhysical;
-  DevArray<double> partialA, partialB, partialC;
-  DevArray<unsigned long> partialIdx;
-  DevArray<unsigned long> wallPoints;
+  CDeviceBuffer<double> truncError;  // multigrid forcing term of the coarse grids, allocated on first use
+  CDeviceBuffer<double> muT, kineticEnergy;
+  CDeviceBuffer<unsigned int> nonPhysical;
+  CDeviceBuffer<double> partialA, partialB, partialC;
+  CDeviceBuffer<unsigned long> partialIdx;
+  CDeviceBuffer<unsigned long> wallPoints;
   size_t nWall = 0;
   std::vector<double> cflShadow, muTShadow, keShadow;
   RowSet stateRows, residualRows, oldRows;

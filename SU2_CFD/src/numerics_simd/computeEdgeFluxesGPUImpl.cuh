@@ -30,68 +30,39 @@
 #include <vector>
 
 #include "../../include/numerics_simd/device/computeEdgeFluxesGPU.hpp"
+#include "../../../Common/include/containers/CDeviceBuffer.hpp"
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
 namespace ef_device {
 
 constexpr int BLOCK_SIZE = 128;
 
-/*--- Device buffer that only grows. ---*/
-class DeviceBuffer {
-  void* ptr_ = nullptr;
-  size_t bytes_ = 0;
-  size_t uploaded_ = 0;
-
- public:
-  /*--- Bytes copied to the buffer by Upload since it was created. ---*/
-  size_t Uploaded() const { return uploaded_; }
-
-  DeviceBuffer() = default;
-  ~DeviceBuffer() { cudaFree(ptr_); }
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-
-  void Reserve(size_t bytes) {
-    if (bytes <= bytes_) return;
-    cudaFree(ptr_);
-    ptr_ = nullptr;
-    bytes_ = 0;
-    gpuErrChk(cudaMalloc(&ptr_, bytes));
-    bytes_ = bytes;
-  }
-  template <class T>
-  T* Get() const {
-    return static_cast<T*>(ptr_);
-  }
-  template <class T>
-  T* Upload(const T* host, size_t n) {
-    Reserve(n * sizeof(T));
-    if (n > 0) gpuErrChk(cudaMemcpy(ptr_, host, n * sizeof(T), cudaMemcpyHostToDevice));
-    uploaded_ += n * sizeof(T);
-    return Get<T>();
-  }
-};
-
 /*--- Slots of the staging buffers of the data that comes from the host. ---*/
 enum Slot {
   SLOT_NORMAL, SLOT_COORD, SLOT_PRIMITIVES, SLOT_GRAD_RECON, SLOT_GRAD_PRIM, SLOT_LIMITER, SLOT_LAMBDA, SLOT_SENSOR, SLOT_LAPLACIAN, SLOT_ROE_DISSIP, SLOT_GRID_VEL,
-  SLOT_TAU_WALL, SLOT_N_NEIGHBOR, SLOT_OUTLIER, SLOT_NUM_SLOTS
+  SLOT_TAU_WALL, SLOT_NUM_SLOTS
 };
 
 struct CEdgeFluxDevice::Impl {
   size_t nPoint = 0, nEdge = 0;
-  DeviceBuffer node0, node1, edgeToLower, colorEdges;
+  CDeviceBuffer<unsigned long> node0, node1;
+  CDeviceBuffer<uint32_t> edgeToLower, colorEdges;
   std::vector<size_t> colorBegin;
   bool rebuilt = false;
 
-  std::array<DeviceBuffer, SLOT_NUM_SLOTS> staging;
-  DeviceBuffer counter, massFlux, countResult;
+  /*--- Staging copies of the host data: the fields of doubles by slot, the two of other types. ---*/
+  std::array<CDeviceBuffer<double>, SLOT_NUM_SLOTS> staging;
+  CDeviceBuffer<unsigned short> nNeighbor;
+  CDeviceBuffer<uint8_t> outlier;
+  CDeviceBuffer<int8_t> counter;
+  CDeviceBuffer<double> massFlux;
+  CDeviceBuffer<unsigned long long> countResult;
   bool resident = false, counterReady = false, neighborsReady = false, outliersReady = false;
   size_t bytesDown = 0;
 
   size_t BytesUp() const {
     size_t total = node0.Uploaded() + node1.Uploaded() + edgeToLower.Uploaded() + colorEdges.Uploaded() +
-                   counter.Uploaded() + massFlux.Uploaded();
+                   nNeighbor.Uploaded() + outlier.Uploaded() + counter.Uploaded() + massFlux.Uploaded();
     for (const auto& buffer : staging) total += buffer.Uploaded();
     return total;
   }
