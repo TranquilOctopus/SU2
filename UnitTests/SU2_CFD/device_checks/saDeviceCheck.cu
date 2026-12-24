@@ -3,7 +3,7 @@
  * \brief Kernels that run the Spalart-Allmaras numerics (edge flux, source, eddy viscosity, vorticity and strain rate)
  *        on the device, one thread per edge or per point.
  * \note This is the proof that the SA numerics compile for the device, for the scalar type double, and the means of
- * testing them (UnitTests/SU2_CFD/numerics_sa_gpu.cpp), they do not take part in the solver yet. The kernels call the
+ * testing them (UnitTests/SU2_CFD/numerics_sa_gpu.cpp), the solver does not use them. The kernels call the
  * same functions as the classes of the host: CScalarFlux_SA (its ComputeFlux, the update of the linear system stays on
  * the host), SASourceResidual and the policies of CSourceBase_TurbSA, SAEddyViscosity and the vorticity and strain
  * functions of numerics/flow/vorticity_strain.hpp, whose arguments are only data.

@@ -481,7 +481,7 @@ class CFVMFlowSolverBase : public CSolver {
   void DeviceUpdateSolution();
 
   /*!
-   * \brief Whether the flow state of this solver is on the device (CUDA_OFFLOAD= FLUXES, finest grid).
+   * \brief Whether the flow state of this solver is on the device (on the levels of UseDeviceEdgeLoop).
    */
   bool UseDeviceState(const CConfig* config) const { return UseDeviceEdgeLoop(config); }
 
@@ -1336,7 +1336,8 @@ class CFVMFlowSolverBase : public CSolver {
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*!
    * \brief Green-Gauss gradient of the primitive variables on the GPU (CUDA_OFFLOAD= (GRADIENTS), finest grid).
-   * \note Kept out of SetPrimitive_Gradient_GG so that the CPU implementation is compiled as it was without the offload.
+   * \note Kept out of SetPrimitive_Gradient_GG so that the CPU implementation is compiled as it was without the
+   *        offload.
    */
   void SetPrimitive_Gradient_GG_Device(CGeometry* geometry, const CConfig* config, bool reconstruction,
                                        MPI_QUANTITIES comm, PERIODIC_QUANTITIES commPer);
@@ -1354,7 +1355,8 @@ class CFVMFlowSolverBase : public CSolver {
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
   /*!
    * \brief Least-squares gradient of the primitive variables on the GPU (CUDA_OFFLOAD= (GRADIENTS), finest grid).
-   * \note Kept out of SetPrimitive_Gradient_LS so that the CPU implementation is compiled as it was without the offload.
+   * \note Kept out of SetPrimitive_Gradient_LS so that the CPU implementation is compiled as it was without the
+   *        offload.
    */
   void SetPrimitive_Gradient_LS_Device(CGeometry* geometry, const CConfig* config, bool reconstruction,
                                        bool weighted, MPI_QUANTITIES comm);

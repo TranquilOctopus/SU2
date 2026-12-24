@@ -73,7 +73,8 @@ PrimIdx MakePrimIdx(unsigned nDim) {
 }
 
 constexpr int REDUCE_BLOCK = 256;
-constexpr int REDUCE_GRID = 64;  /*!< Blocks of the reductions: a fixed partition, independent of the number of points. */
+constexpr int REDUCE_GRID = 64;  /*!< Blocks of the reductions: a fixed partition, independent of the number of
+                                  *  points. */
 
 /*============================================================================================================
  * Edge flux and boundary fluxes. The flux of a model is that of Model::MakeFlux<nDim, Indices>(params, idx), the
@@ -353,7 +354,8 @@ struct CScalarTurbDevice<nVar>::Impl {
     gpuErrChk(cudaDeviceSynchronize());
     gpuErrChk(cudaGetLastError());
   }
-  /*--- ComputeEdgeResidual of the models: one EdgeKernel launch per colour. f1 is the first blending function of SST. ---*/
+  /*--- ComputeEdgeResidual of the models: one EdgeKernel launch per colour. f1 is the first blending function of
+   *    SST. ---*/
   template <class Model>
   bool EdgeResidual(const Model& model, const char* who, const FlowInputs& flow, const EdgeInputs& edge,
                     const ef_device::AssemblyTargets& targets, ef_device::ClearMode clear, const double* f1 = nullptr) {

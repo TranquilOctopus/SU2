@@ -1,7 +1,7 @@
 /*!
  * @file greenGaussPoint.hpp
  * @brief Per-point body of the Green-Gauss gradient (volume/edge contribution), shared by the CPU
- *        implementation (computeGradientsGreenGauss.hpp) and, in a later step, a CUDA kernel.
+ *        implementation (computeGradientsGreenGauss.hpp) and the CUDA kernel (computeGradientsGreenGaussGPU.cu).
  * @note The function is a gather: it only writes the gradient of the point it is given, and it visits the
  *       neighbors in storage order, so the summation order (and therefore the result) is the same on
  *       every backend. Do not reassociate, hoist or change the types of the expressions in it.

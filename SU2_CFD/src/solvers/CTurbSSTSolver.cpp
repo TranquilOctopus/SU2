@@ -282,7 +282,10 @@ void CTurbSSTSolver::Postprocessing(CGeometry *geometry, CSolver **solver_contai
     const su2double kine = nodes->GetSolution(iPoint,0);
     const su2double omega = nodes->GetSolution(iPoint,1);
 
-    /*--- Eddy viscosity: the CPU code is the upstream one, verbatim: the function that the device shares (same operations in the same order) is not called here, because moving the body into another function changes how the compiler (-ffast-math) contracts and reassociates the sums, and the CPU results must be bit-for-bit those of upstream SU2. ---*/
+    /*--- Eddy viscosity: the CPU code is the upstream one, verbatim: the function that the device shares (same
+     *    operations in the same order) is not called here, because moving the body into another function changes how
+     *    the compiler (-ffast-math) contracts and reassociates the sums, and the CPU results must be bit-for-bit those
+     *    of upstream SU2. ---*/
     const auto& eddy_visc_var = sstParsedOptions.version == SST_OPTIONS::V1994 ? VorticityMag : StrainMag;
     const su2double muT = max(0.0, rho * a1 * kine / max(a1 * omega, eddy_visc_var * F2));
 

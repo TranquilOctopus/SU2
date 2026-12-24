@@ -937,7 +937,7 @@ TEST_CASE("FGMRES with the Jacobi ILU triangular solves converges", "[LinearAlge
 }
 
 /*--- Configuration errors of the Jacobi options. SU2_MPI::Error aborts, so these are hidden tests, each launched on
- * its own (see the script of step 4.3): every one must end in the abort with the message named in its comment. ---*/
+ * its own: every one must end in the abort with the message named in its comment. ---*/
 
 TEST_CASE("Config error: LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS= 0", "[.config-error]") {
   /*--- "LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS must be at least 1" ---*/

@@ -2,8 +2,8 @@
  * \file edgeFluxDeviceCheck.cu
  * \brief Kernels that compute the compressible flow edge fluxes and Jacobians, one thread per edge.
  * \note This is the proof that the code of the SIMD numerics (numerics_simd/device) compiles for the device,
- * for the scalar type double, and the means of testing it (UnitTests/SU2_CFD/numerics_simd_gpu.cpp), it does not
- * take part in the solver yet. The kernels call the same functions as the numerics classes of the host,
+ * for the scalar type double, and the means of testing it (UnitTests/SU2_CFD/numerics_simd_gpu.cpp), the solver does
+ * not use it. The kernels call the same functions as the numerics classes of the host,
  * ef::upwindEdgeFlux and ef::centeredEdgeFlux, whose arguments are only data (ef::FlowParams and ef::FlowView).
  * \author P. Gomes
  * \version 8.6.0 "Harrier"

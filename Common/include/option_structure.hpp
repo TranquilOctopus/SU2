@@ -1280,11 +1280,12 @@ static const MapType<std::string, ROUGHSST_MODEL> RoughSST_Model_Map = {
 enum class CUDA_OFFLOAD {
   GRADIENTS, /*!< \brief Gradients (Green-Gauss, least squares) of the primitive variables of the flow solvers. */
   LIMITERS,  /*!< \brief Slope limiters of the primitive variables of the flow solvers (needs GRADIENTS). */
-  FLUXES,    /*!< \brief Flux and Jacobian of the edges of the compressible flow solvers, assembled on the GPU
-                         (needs GRADIENTS and the LIMITERS if the scheme uses them, and ENABLE_CUDA= YES). */
-  TURBULENCE, /*!< \brief The SA turbulence model of the compressible RANS solver on the finest grid, device
-                          resident: gradients, edge fluxes, source, boundary conditions, linear system and update
-                          (needs FLUXES). */
+  FLUXES,    /*!< \brief Flux and Jacobian of the edges of the compressible and incompressible flow solvers, assembled
+                         on the GPU, with the flow state resident there (needs GRADIENTS, and LIMITERS if the scheme
+                         uses a slope limiter). */
+  TURBULENCE, /*!< \brief The SA or SST model of the compressible and incompressible RANS solvers on the finest grid,
+                          device resident: gradients, edge fluxes, source, boundary conditions, linear system and
+                          update (needs FLUXES). */
 };
 static const MapType<std::string, CUDA_OFFLOAD> CUDA_Offload_Map = {
   MakePair("GRADIENTS", CUDA_OFFLOAD::GRADIENTS)

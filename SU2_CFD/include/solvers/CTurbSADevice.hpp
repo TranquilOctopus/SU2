@@ -5,18 +5,18 @@
  *        and its Jacobian, the eddy viscosity, the local time step and the Vol/dt diagonal of the implicit system.
  * \details Every kernel does what the CPU code of CFVMFlowSolverBase::ComputeVorticityAndStrainMag,
  *          CScalarSolver::EdgeFluxResidual (CScalarFlux_SA::ComputeFlux), CTurbSASolver::Source_Residual,
- *          CTurbSASolver::Postprocessing, CScalarSolver::SetTime_Step and CScalarSolver::PrepareImplicitIteration do, with
- *          the same functions (see numerics/scalar, numerics/turbulent), one edge (or point) per thread. The edges are
- *          assembled colour by colour (one launch per colour, no atomics) into the device residual and the device blocks
- *          (1 x 1) of the matrix of the SA solver: the diagonal of a point, the U block of an edge (index = edge) and
- *          the L block of an edge (index = CSysMatrix::EdgeToLowerMap()[edge]), with the convention of the CPU update
- *          (CSysMatrix::SetBlocks with four independent blocks): D(i) += jac_ii, D(j) += jac_jj, U(edge) = jac_ij,
- *          L(edge) = jac_ji. The gradient of nu tilde and its limiter use the kernels of the flow (ls_gpu::
+ *          CTurbSASolver::Postprocessing, CScalarSolver::SetTime_Step and CScalarSolver::PrepareImplicitIteration do,
+ *          with the same functions (see numerics/scalar, numerics/turbulent), one edge (or point) per thread. The edges
+ *          are assembled colour by colour (one launch per colour, no atomics) into the device residual and the device
+ *          blocks (1 x 1) of the matrix of the SA solver: the diagonal of a point, the U block of an edge (index =
+ *          edge) and the L block of an edge (index = CSysMatrix::EdgeToLowerMap()[edge]), with the convention of the
+ *          CPU update (CSysMatrix::SetBlocks with four independent blocks): D(i) += jac_ii, D(j) += jac_jj, U(edge) =
+ *          jac_ij, L(edge) = jac_ji. The gradient of nu tilde and its limiter use the kernels of the flow (ls_gpu::
  *          ComputeFieldGradient, lim_gpu::ComputeFieldLimiter, which work on any field), the arrays are owned here.
- *          With CUDA_OFFLOAD= (..., TURBULENCE) CTurbSASolver drives the whole iteration of the model through this class
- *          (device resident: the solution, the old solution, the boundary conditions, the right hand side and norms
- *          of the linear system, the clipped and under-relaxed update, the halo exchange and the eddy viscosity). It is
- *          also used by the unit tests.
+ *          With CUDA_OFFLOAD= (..., TURBULENCE) CTurbSASolver drives the whole iteration of the model through this
+ *          class (device resident: the solution, the old solution, the boundary conditions, the right hand side and
+ *          norms of the linear system, the clipped and under-relaxed update, the halo exchange and the eddy viscosity).
+ *          It is also used by the unit tests.
  *
  *          The model independent part (state, system, update, transfers) is turb_gpu::CScalarTurbDevice<1>, which the
  *          SST model (sst_gpu::CTurbSSTDevice, two equations) shares.
@@ -61,7 +61,8 @@
 
 namespace sa_gpu {
 
-/*--- The types that the model independent part defines (the names that the solver and the tests have always used). ---*/
+/*--- The types that the model independent part defines (the names that the solver and the tests have always
+ *    used). ---*/
 using turb_gpu::DownloadArray;
 using turb_gpu::EdgeInputs;
 using turb_gpu::FlowInputs;
@@ -135,7 +136,8 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
   /*!
    * \brief The update of the solution of the domain points (CScalarSolver::CompleteImplicitIteration with
    *        CTurbSASolver::ComputeUnderRelaxationFactor): the under-relaxation factor (if underRelaxation, the SA
-   *        variants without negative values), solution = clip(old solution + factor * increment), then the halo exchange.
+   *        variants without negative values), solution = clip(old solution + factor * increment), then the halo
+   *        exchange.
    * \param[in] allowableRatio - CConfig::GetMaxUpdateFractionSA.
    * \param[in] lower - Lower limit of nu tilde (EPS, or the lowest double for negative SA).
    */
@@ -145,7 +147,8 @@ class CTurbSADevice : public turb_gpu::CScalarTurbDevice<1> {
   size_t BytesUploaded() const;
 
   /*!
-   * \brief Flux and Jacobians of every edge, assembled into the residual and the matrix (see the description of the file).
+   * \brief Flux and Jacobians of every edge, assembled into the residual and the matrix (see the description of the
+   *        file).
    * \param[in] flow - Flow data (device).
    * \param[in] edge - Flags and constants of the flux.
    * \param[in] targets - Device residual and blocks of the matrix (the matrix only if edge.opt.implicit).

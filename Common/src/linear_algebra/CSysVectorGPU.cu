@@ -98,8 +98,8 @@ __device__ __forceinline__ ScalarType BlockSum(ScalarType val) {
 }
 
 /*!
- * \brief The end of a single dot product: the block stores its partial sum, the last block adds them in the order of the
- *        blocks into result[0].
+ * \brief The end of a single dot product: the block stores its partial sum, the last block adds them in the order of
+ *        the blocks into result[0].
  */
 template <class ScalarType>
 __device__ __forceinline__ void FinishDot(ScalarType threadSum, ScalarType* __restrict__ partial,
@@ -608,7 +608,8 @@ __global__ void FgmresControlKernel(unsigned int i, const double* __restrict__ h
   status[i].ok = 1.0;
 }
 
-/*! \brief v /= norm (correctly rounded division, as the device vector expression), unless the orthogonalization failed. */
+/*! \brief v /= norm (correctly rounded division, as the device vector expression), unless the orthogonalization
+ *        failed. */
 __global__ void FgmresScaleKernel(double* v, unsigned long nSize, const double* __restrict__ scal) {
   if (scal[1] == 0.0) return;
   const unsigned long k = static_cast<unsigned long>(blockIdx.x) * blockDim.x + threadIdx.x;

@@ -4,14 +4,14 @@
  *        old solution of nVar equations, the gradients and the limiter, the vorticity and strain rate of the flow, the
  *        eddy viscosity, the local time step, the ghost and wall markers, the linear system preparation (Vol/dt and the
  *        right hand side), the residual norms and the clipped, under-relaxed update and the transfers.
- * \details CTurbSADevice (nVar = 1, sa_gpu) and CTurbSSTDevice (nVar = 2, sst_gpu) derive from it and add the kernels of
- *          their model (source, blending functions, eddy viscosity, wall values). The edge and ghost boundary kernels
- *          are shared (CScalarTurbDeviceImpl.cuh), each model gives them its flux function. The data layout is the one
- *          of the host containers: the solution is nPoint x nVar, the gradient nPoint x nVar x nDim, the residual
- *          nPoint x nVar, and the blocks of the matrix are nVar x nVar row major (CSysMatrix::BlockArrays): the diagonal
- *          block of a point, the U block of an edge (index = edge) and the L block of an edge (index =
- *          CSysMatrix::EdgeToLowerMap()[edge]). The edges are assembled colour by colour (no atomics) with the
- *          convention of the CPU update (CSysMatrix::SetBlocks with four independent blocks).
+ * \details CTurbSADevice (nVar = 1, sa_gpu) and CTurbSSTDevice (nVar = 2, sst_gpu) derive from it and add the kernels
+ *        of their model (source, blending functions, eddy viscosity, wall values). The edge and ghost boundary kernels
+ *        are shared (CScalarTurbDeviceImpl.cuh), each model gives them its flux function. The data layout is the one of
+ *        the host containers: the solution is nPoint x nVar, the gradient nPoint x nVar x nDim, the residual nPoint x
+ *        nVar, and the blocks of the matrix are nVar x nVar row major (CSysMatrix::BlockArrays): the diagonal block of
+ *        a point, the U block of an edge (index = edge) and the L block of an edge (index =
+ *        CSysMatrix::EdgeToLowerMap()[edge]). The edges are assembled colour by colour (no atomics) with the convention
+ *        of the CPU update (CSysMatrix::SetBlocks with four independent blocks).
  *
  *          The kernels of this class do what CScalarSolver::PrepareImplicitIteration, CScalarSolver::
  *          CompleteImplicitIteration, CTurbSolver::ComputeUnderRelaxationFactorHelper, CScalarSolver::SetTime_Step,
@@ -68,8 +68,10 @@ namespace turb_gpu {
 struct FlowInputs {
   ef::MatrixView<su2double> primitives;   /*!< \brief Primitive variables of all the points. */
   ef::Matrix3View<su2double> gradPrim;    /*!< \brief Gradient of the primitives (viscous): velocity gradient. */
-  ef::Matrix3View<su2double> gradRecon;   /*!< \brief Reconstruction gradient (only if the velocity is reconstructed). */
-  ef::MatrixView<su2double> limiter;      /*!< \brief Limiter of the primitives (only with a point limiter of the flow). */
+  ef::Matrix3View<su2double> gradRecon;   /*!< \brief Reconstruction gradient (only if the velocity is
+                                           *  reconstructed). */
+  ef::MatrixView<su2double> limiter;      /*!< \brief Limiter of the primitives (only with a point limiter of the
+                                           *  flow). */
   unsigned short nPrimVarGrad = 0;        /*!< \brief Number of primitives that have a gradient. */
   const double* edgeMassFlux = nullptr;   /*!< \brief Mass flux of the edges (only for the bounded scalar). */
   const double* deltaTime = nullptr;      /*!< \brief Time step of the flow (all points). */
@@ -78,7 +80,8 @@ struct FlowInputs {
 /*! \brief Flags and constants of one evaluation of the edge flux (those of the Upwind_Residual of the solvers). */
 struct EdgeInputs {
   ScalarFluxOptions opt;           /*!< \brief Interior options, see ScalarFluxOptions::Interior. */
-  sf::ScalarFluxParams params;     /*!< \brief Discretization (limiter of the scalar already resolved: NONE when frozen). */
+  sf::ScalarFluxParams params;     /*!< \brief Discretization (limiter of the scalar already resolved: NONE when
+                                    *  frozen). */
 };
 
 /*! \brief Boundaries whose flux is that of the interior point against a ghost state (far field, inlet and outlet of the
@@ -103,7 +106,8 @@ struct TransferCounters {
   size_t cflDown = 0;          /*!< \brief Local CFL numbers that the CFL adaption changed on the device. */
   size_t deltaTimeDown = 0;    /*!< \brief Local time step (output). */
   size_t scalarsDown = 0;      /*!< \brief Partial results of the residual norms. */
-  size_t rowsDown = 0;         /*!< \brief Solution rows of the boundary points (host boundary conditions of the flow). */
+  size_t rowsDown = 0;         /*!< \brief Solution rows of the boundary points (host boundary conditions of the
+                                *  flow). */
 };
 
 /*! \brief The dual time stepping term of the scalar equations on a static mesh, see AddDualTimeSource. */
@@ -128,13 +132,15 @@ struct BaseParams {
 /*! \brief Options of the update of the solution (CScalarSolver::CompleteImplicitIteration). */
 template <unsigned nVar>
 struct UpdateOptions {
-  bool underRelaxation = true;    /*!< \brief Under-relaxation factor from the ratio of the increment to the solution. */
+  bool underRelaxation = true;    /*!< \brief Under-relaxation factor from the ratio of the increment to the
+                                   *  solution. */
   double allowableRatio = 1.0;    /*!< \brief CConfig::GetMaxUpdateFractionSA or ...SST. */
   std::array<double, nVar> lower, upper;  /*!< \brief Clipping limits (CScalarSolver::lowerlimit and upperlimit). */
   /*! \brief Density of the points (device array) for the conservative variables (SST: the transported variable is
    *         rho * solution), null for the others. */
   const double* density = nullptr;
-  size_t densityStride = 1;       /*!< \brief Distance between the densities of two points (a column of the primitives). */
+  size_t densityStride = 1;       /*!< \brief Distance between the densities of two points (a column of the
+                                   *  primitives). */
 
   UpdateOptions() {
     lower.fill(std::numeric_limits<double>::lowest());
@@ -148,7 +154,8 @@ void DownloadArray(void* host, const void* device, size_t bytes);
 /*!
  * \class CTurbDeviceInterface
  * \brief What the code that the turbulence solvers share (CTurbSolverDevice.cpp) calls on the device object of a model,
- *        without knowing its number of equations. See CScalarTurbDevice (and the classes of the models) for each method.
+ *        without knowing its number of equations. See CScalarTurbDevice (and the classes of the models) for each
+ *        method.
  */
 class CTurbDeviceInterface {
  public:
@@ -223,8 +230,8 @@ class CScalarTurbDevice : public CTurbDeviceInterface {
    * \param[in] colors - Colouring of the edges (see ef_device::BuildEdgeColoring: it is replaced by a first fit one if
    *            it is not a colouring).
    * \param[in] wallDistance - Host array (nPoint values): the distance to the wall, uploaded once.
-   * \param[in] separateReconGradient - Whether the reconstruction gradient of the solution is a different array from the
-   *            gradient (it is when its method differs, see CConfig::GetReconstructionGradientRequired).
+   * \param[in] separateReconGradient - Whether the reconstruction gradient of the solution is a different array from
+   *        the gradient (it is when its method differs, see CConfig::GetReconstructionGradientRequired).
    */
   CScalarTurbDevice(const CGeometryDevice& geometry, const BaseParams& params, size_t nEdge, const unsigned long* node0,
                     const unsigned long* node1, const uint32_t* edgeToLower,
@@ -308,7 +315,8 @@ class CScalarTurbDevice : public CTurbDeviceInterface {
 
   /*!
    * \brief The ghost state of the vertices of a marker for this iteration: the flow primitives (nVertex x nPrim) and,
-   *        for an inlet, the solution (nVertex x nVar, null otherwise). Copied only if they changed since the last call.
+   *        for an inlet, the solution (nVertex x nVar, null otherwise). Copied only if they changed since the last
+   *        call.
    */
   void SetGhostState(size_t marker, const double* primitives, const double* solution) override;
 
@@ -316,10 +324,10 @@ class CScalarTurbDevice : public CTurbDeviceInterface {
   size_t AddWallMarker(size_t nPoint, const unsigned long* point);
 
   /*!
-   * \brief The strong boundary condition of a smooth wall (BC_HeatFlux_Wall): the residual of the points is zero, the old
-   *        solution is zero if zeroOldSolution (SA; SST sets it to k = 0 and the wall value of omega), and, if implicit,
-   *        the rows of the matrix are deleted (CSysMatrix::DeleteValsRowi of every variable: the diagonal block is the
-   *        identity, the off-diagonal blocks of the row are zero).
+   * \brief The strong boundary condition of a smooth wall (BC_HeatFlux_Wall): the residual of the points is zero, the
+   *        old solution is zero if zeroOldSolution (SA; SST sets it to k = 0 and the wall value of omega), and, if
+   *        implicit, the rows of the matrix are deleted (CSysMatrix::DeleteValsRowi of every variable: the diagonal
+   *        block is the identity, the off-diagonal blocks of the row are zero).
    */
   void ApplyWall(size_t marker, const ef_device::AssemblyTargets& targets, bool implicit, bool zeroOldSolution = true);
 

@@ -65,10 +65,10 @@ struct TransitionHostData {
 
 /*!
  * \class CTransitionDevice
- * \brief Device copy of the agglomeration of one fine to coarse transition of the multigrid (compressible flow, static
- *        grid) and the kernels of the transfer operators of CMultiGridIntegration (restriction of the solution,
- *        forcing term, residual term, prolongation of the correction, smoothing of the correction and the
- *        update of the fine solution).
+ * \brief Device copy of the agglomeration of one fine to coarse transition of the multigrid (compressible or
+ *        incompressible flow, static grid) and the kernels of the transfer operators of CMultiGridIntegration
+ *        (restriction of the solution, forcing term, residual term, prolongation of the correction, smoothing of the
+ *        correction and the update of the fine solution).
  * \details The data is uploaded once (parent of each fine point, children of each coarse point as a CSR pattern, wall
  * flags of the coarse points, unit normals of the coarse Euler wall vertices, boundary points of the fine grid). The
  * volumes, the point adjacency and the halo exchange of the two levels come from the CGeometryDevice of the two grids
@@ -78,7 +78,7 @@ struct TransitionHostData {
  * contracts, the reciprocals that the compiler hoists), written with explicit intrinsics, and gives the same bits.
  *
  *
- * Only the compressible Euler / Navier-Stokes layout is implemented (nDim + 2 variables, momentum from column 1).
+ * The layout is that of the flow solvers: nDim + 2 variables, momentum (incompressible: velocity) from column 1.
  * The device halo exchange is used only if it is complete for the coarse and fine grid (HaloComplete()), otherwise
  * the halo rows are not valid and have to be ignored.
  */

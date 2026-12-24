@@ -149,9 +149,9 @@ struct SourceArgs {
   su2mixedfloat* diagonal;
 };
 
-/*--- One thread per domain point: CSourcePieceWise_TurbSST::ComputeResidual (the shared base model), subtracted from the
- *    residual and the diagonal as CTurbSSTSolver::Source_Residual does. The eddy viscosity is the one of the primitives
- *    of the flow, as on the host. ---*/
+/*--- One thread per domain point: CSourcePieceWise_TurbSST::ComputeResidual (the shared base model), subtracted from
+ *    the residual and the diagonal as CTurbSSTSolver::Source_Residual does. The eddy viscosity is the one of the
+ *    primitives of the flow, as on the host. ---*/
 __global__ void SourceKernel(SourceArgs a) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= a.nPointDomain) return;

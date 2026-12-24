@@ -492,13 +492,13 @@ __global__ void IluBackwardKernel(const su2uint* __restrict__ level_idx, unsigne
  * a whole CUDA block, so one warp holds 32 / (nVar*nVar) rows (32 for nVar=1, 8 for 2, 3 for 3, 2
  * for 4, 1 for 5) and a block holds several warps. The cross-lane exchanges that used shared
  * memory and __syncthreads go through __shfl_sync restricted to the lanes of the row's group, in
- * the same order as the old reductions, so no result changes. Each lane only ever reads and writes
+ * the order of those reductions, so no result changes. Each lane only ever reads and writes
  * its own entry of a block in global memory. nVar > 5 (more than 32 lanes per row) keeps the
- * old kernels. The old kernels also stay as the reference of the
+ * one-block-per-row kernels. These also serve as the reference of the
  * unit tests. ---*/
 
 /*! \brief Product that the compiler may not fuse with a following add, to keep an intermediate
- *         that the old kernels stored to memory before summing it rounded. */
+ *         that the one-block-per-row kernels store to memory before summing it rounded. */
 __device__ FORCEINLINE double MulNoFma(double a, double b) { return __dmul_rn(a, b); }
 __device__ FORCEINLINE float MulNoFma(float a, float b) { return __fmul_rn(a, b); }
 
@@ -540,7 +540,7 @@ struct PackedRowLane {
 /*!
  * \brief Packed version of IluFactorColorKernel, see the comments there for the algorithm.
  * \note Grid: blockDim.x a multiple of 32, ceil(color_size / rowsPerWarp / warpsPerBlock) blocks.
- *       No shared memory. The 2 * nVar*nVar scalars of shared memory of the old kernel (Lij and
+ *       No shared memory. The 2 * nVar*nVar scalars of shared memory of IluFactorColorKernel (Lij and
  *       the inversion buffer) live in registers, a lane holds its own entry and reads the entries
  *       of the other lanes of its row through shuffles.
  */
@@ -692,7 +692,7 @@ __global__ void BuildLevelRecordsKernel(const su2uint* __restrict__ level_idx, u
  * \brief Packed version of IluForwardKernel, (L+I).prod = vec for the rows of one level.
  * \note The loads that do not depend on each other are issued together: the factor blocks of a
  *       chunk of neighbors are read while the column indices are, not after them, and the right
- *       hand side is read at the start. The sums keep the order of the old kernel (neighbors in
+ *       hand side is read at the start. The sums keep the order of the one-block-per-row kernel (neighbors in
  *       increasing k, then j = 0..nVar-1 across the group).
  */
 template <class ScalarType, int NVAR>
@@ -743,7 +743,7 @@ __global__ void IluForwardPackedKernel(const uint4* __restrict__ rec, unsigned l
 
 /*!
  * \brief Packed version of IluBackwardKernel, U.prod = prod for the rows of one level.
- * \note Columns at or beyond nRows (halos) end the row's sum, as the break of the old kernel does.
+ * \note Columns at or beyond nRows (halos) end the row's sum, as the break of the one-block-per-row kernel does.
  */
 template <class ScalarType, int NVAR>
 __global__ void IluBackwardPackedKernel(const uint4* __restrict__ rec, unsigned long level_begin,
@@ -803,7 +803,7 @@ __global__ void IluBackwardPackedKernel(const uint4* __restrict__ rec, unsigned 
   if (jVar == 0) prod[iRow * NVAR + iVar] = out;
 }
 
-/*--- Sync-free triangular solves (step 4.2). Same arithmetic as IluForwardPackedKernel and
+/*--- Sync-free triangular solves. Same arithmetic as IluForwardPackedKernel and
  * IluBackwardPackedKernel, but one launch per direction instead of one per level. A warp claims chunks
  * of the level-ordered row table through a global ticket counter (a chunk holds up to 32 / (nVar*nVar)
  * rows of a single level, so rows of one chunk never depend on each other). Each lane then waits for the
@@ -857,8 +857,8 @@ __device__ FORCEINLINE void StoreValueGpu(float* p, float v) {
   asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(__float_as_uint(v)) : "memory");
 }
 
-/*! \brief Fills n values with the sentinel, those of \p direct or else those of slots[slot]; with \p tickets also zeroes
- *         the two ticket counters. */
+/*! \brief Fills n values with the sentinel, those of \p direct or else those of slots[slot]; with \p tickets also
+ *        zeroes the two ticket counters. */
 template <class ScalarType>
 __global__ void IluSyncFreeFillKernel(ScalarType* const* slots, int slot, ScalarType* direct, unsigned long n,
                                       unsigned* tickets) {
@@ -1039,7 +1039,7 @@ __global__ void __launch_bounds__(128)
   }
 }
 
-/*--- Jacobi-iterated triangular solves (step 4.3, LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI). The exact solves are a
+/*--- Jacobi-iterated triangular solves (LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI). The exact solves are a
  * chain of dependent rows; these replace them by a fixed number n of fully parallel sweeps, one launch each, over all
  * rows at once (no level table, no waiting):
  *   forward  (L+I) y = b:   y0 = b,        y(k+1) = b - L y(k)
@@ -1255,7 +1255,7 @@ inline unsigned PackedWarpsPerBlock(unsigned long rows, unsigned rowsPerWarp) {
  * \brief Rows per warp of a packed launch over \p rows rows, at most \p maxRowsPerWarp. Rows packed into one
  *        warp advance together (a warp waits for its slowest row and diverges where rows differ in length),
  *        so a launch that does not have enough rows to give every SM warpsPerSM warps gets fewer rows per warp
- *        instead, down to one row per warp (the old one-row-per-block behaviour).
+ *        instead, down to one row per warp (one row per block).
  */
 inline unsigned PackedRowsPerWarp(unsigned long rows, unsigned maxRowsPerWarp, unsigned warpsPerSM) {
   static const int nSM = [] {
@@ -1416,7 +1416,8 @@ void LaunchIluSyncFree(cudaStream_t stream, const uint4* rec_l, const uint4* rec
   const unsigned long n = nRows * N;
   const unsigned fillBlocks = static_cast<unsigned>(std::min<unsigned long>((n + 255) / 256, 16ul * std::max(nSM, 1)));
 
-  /*--- The two fills (tmp, then prod behind the device-side slot) are the same kernel, prod is found through the slots. ---*/
+  /*--- The two fills (tmp, then prod behind the device-side slot) are the same kernel, prod is found through the
+   *    slots. ---*/
   IluSyncFreeFillKernel<ScalarType><<<fillBlocks, 256, 0, stream>>>(nullptr, 0, tmp, n, tickets);
   const auto fwd = IluForwardSyncFreeKernel<ScalarType, N>;
   const auto bwd = IluBackwardSyncFreeKernel<ScalarType, N>;
@@ -1448,7 +1449,8 @@ void LaunchIluJacobi(cudaStream_t stream, DeviceLDU<ScalarType> M, ScalarType* c
         nRows, M, slots, bufA, bufB, kJacobiVec, in, out, false);
   }
 
-  /*--- Backward: x(0) = D^-1 y, then the sweeps; step t writes prod when sweeps - t is even, else the free work vector. ---*/
+  /*--- Backward: x(0) = D^-1 y, then the sweeps; step t writes prod when sweeps - t is even, else the free work
+   *    vector. ---*/
   const int y = sweeps % 2 == 1 ? kJacobiA : kJacobiB;
   const int w = sweeps % 2 == 1 ? kJacobiB : kJacobiA;
   for (unsigned t = 0; t <= sweeps; ++t) {
@@ -1656,7 +1658,8 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
   if (aux_stream == nullptr) gpuErrChk(cudaStreamCreate(&aux_stream));
   AllocatePointerSlots(d_precond_ptrs, 3);
 
-  /*--- With the reordered ILU the solves work on two vectors of their own (in the new order), behind a fixed slot. ---*/
+  /*--- With the reordered ILU the solves work on two vectors of their own (in the new order), behind a fixed
+   *    slot. ---*/
   ScalarType** solveSlots = d_precond_ptrs;
   if (ilu_rcm) {
     if (d_ilu_pvec == nullptr) {
@@ -1700,7 +1703,8 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
     }
     /*--- Device buffers of the sync-free solve, allocated outside of the capture. ---*/
     const bool syncFree = !legacy && !jacobi && nVar <= 5 && DeviceSupportsSyncFree();
-    /*--- The Jacobi sweeps need the two work vectors, in one buffer (d_ilu_tmp is not used otherwise in this mode). ---*/
+    /*--- The Jacobi sweeps need the two work vectors, in one buffer (d_ilu_tmp is not used otherwise in this
+     *    mode). ---*/
     if (jacobi && d_ilu_tmp == nullptr) {
       d_ilu_tmp = GPUMemoryAllocation::gpu_alloc<ScalarType>(2 * nPointDomain * nVar * sizeof(ScalarType));
     }

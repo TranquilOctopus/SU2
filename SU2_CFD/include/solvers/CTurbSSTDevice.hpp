@@ -11,9 +11,9 @@
  *          device residual (nPoint x 2) and the 2 x 2 blocks (row major) with the convention of CSysMatrix::SetBlocks:
  *          D(i) += jac_ii, D(j) += jac_jj, U(edge) = jac_ij, L(edge) = jac_ji. Gradients and limiters of k and omega
  *          use the kernels of the flow with two variables. Options with a kernel: V1994m and V2003m, with or without
- *          SUSTAINING (DIMENSIONLESS_LIMIT only changes the clipping limits). Base class: turb_gpu::CScalarTurbDevice<2>.
- *          With CUDA_OFFLOAD= (..., TURBULENCE) CTurbSSTSolver drives the whole iteration of the model through this class;
- *          the unit tests use it too.
+ *          SUSTAINING (DIMENSIONLESS_LIMIT only changes the clipping limits). Base class:
+ *          turb_gpu::CScalarTurbDevice<2>. With CUDA_OFFLOAD= (..., TURBULENCE) CTurbSSTSolver drives the whole
+ *          iteration of the model through this class; the unit tests use it too.
  * \version 8.6.0 "Harrier"
  *
  * SU2 Project Website: https://su2code.github.io
@@ -111,8 +111,8 @@ class CTurbSSTDevice : public turb_gpu::CScalarTurbDevice<2> {
   void ComputeBlending(const FlowInputs& flow);
 
   /*!
-   * \brief Flux and 2 x 2 Jacobians of every edge, assembled into the residual and the matrix (see the description of the
-   *        file). Reads F1 and the eddy viscosity of the primitives of the flow.
+   * \brief Flux and 2 x 2 Jacobians of every edge, assembled into the residual and the matrix (see the description of
+   *        the file). Reads F1 and the eddy viscosity of the primitives of the flow.
    * \param[in] flow - Flow data (device).
    * \param[in] edge - Flags and constants of the flux.
    * \param[in] targets - Device residual and blocks of the matrix (the matrix only if edge.opt.implicit).
@@ -153,7 +153,8 @@ class CTurbSSTDevice : public turb_gpu::CScalarTurbDevice<2> {
 
   /*!
    * \brief Declares the domain points of a smooth no-slip wall marker (isothermal or heat flux), once.
-   * \param[in] nearestDistance - Distance of every point to its nearest neighbour (CVertex::GetNearestNeighborDistance).
+   * \param[in] nearestDistance - Distance of every point to its nearest neighbour
+   *        (CVertex::GetNearestNeighborDistance).
    * \return The index of the marker for ApplyWall.
    */
   size_t AddSSTWallMarker(size_t nPoint, const unsigned long* point, const double* nearestDistance);

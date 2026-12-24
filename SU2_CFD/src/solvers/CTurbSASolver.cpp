@@ -310,7 +310,10 @@ void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_contain
     const su2double rho = solver_container[FLOW_SOL]->GetNodes()->GetDensity(iPoint);
     const su2double mu = solver_container[FLOW_SOL]->GetNodes()->GetLaminarViscosity(iPoint);
 
-    /*--- Eddy viscosity: the CPU code is the upstream one, verbatim: the function that the device shares (same operations in the same order) is not called here, because moving the body into another function changes how the compiler (-ffast-math) contracts and reassociates the sums, and the CPU results must be bit-for-bit those of upstream SU2. ---*/
+    /*--- Eddy viscosity: the CPU code is the upstream one, verbatim: the function that the device shares (same
+     *    operations in the same order) is not called here, because moving the body into another function changes how
+     *    the compiler (-ffast-math) contracts and reassociates the sums, and the CPU results must be bit-for-bit those
+     *    of upstream SU2. ---*/
     const su2double nu = mu/rho;
     const su2double nu_hat = nodes->GetSolution(iPoint,0);
     const su2double roughness = geometry->nodes->GetRoughnessHeight(iPoint);

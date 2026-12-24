@@ -549,7 +549,7 @@ struct PointFixture {
 /*--- Constants of the model as the functions of the host take them. ---*/
 const su2double kSigmaOm2 = 0.856, kBetaStar = 0.09, kA1 = 0.31;
 
-/*--- CTurbSSTVariable::SetBlendingFunc, as it was before the functions were shared. ---*/
+/*--- CTurbSSTVariable::SetBlendingFunc written out, the reference of the shared functions. ---*/
 void ReferenceBlending(unsigned nDim, double prodLimConst, const PointFixture& f, size_t i, double& F1, double& F2,
                        double& CDkw) {
   const double* g = &f.gradient[2 * nDim * i];

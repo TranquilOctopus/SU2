@@ -48,17 +48,18 @@ protected:
   vector<su2activematrix> Inlet_TurbVars;  /*!< \brief Turbulence variables at inlet profiles */
 
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
-  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the iteration of the model on the device (SA and SST, on the finest grid; a model
-   *    without device kernels never calls DecideDeviceRun). The device holds the solution, the old solution, the residual
-   *    and the matrix, the host copies of the solution and of the eddy viscosity are brought back only when something
-   *    reads them (the multigrid restriction, the output). ---*/
+  /*--- CUDA_OFFLOAD= (..., TURBULENCE): the iteration of the model on the device (SA and SST, on the finest grid; a
+   *    model without device kernels never calls DecideDeviceRun). The device holds the solution, the old solution, the
+   *    residual and the matrix, the host copies of the solution and of the eddy viscosity are brought back only when
+   *    something reads them (the multigrid restriction, the output). ---*/
 
   /*!< \brief Kernels and state of the model on the device, created by the first call of StartDeviceRun. The arrays of
    *         the host that it mirrors are not page-locked, so there is no order of destruction to keep. */
   std::unique_ptr<turb_gpu::CTurbDeviceInterface> turbDevice;
   bool deviceRun = false;              /*!< \brief Whether this solver runs its iteration on the device. */
   bool deviceRunInit = false;          /*!< \brief Whether the decision was taken (first Preprocessing). */
-  bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host ones. */
+  bool hostSolutionStale = false;      /*!< \brief The device solution and eddy viscosity are newer than the host
+                                        *  ones. */
   bool deviceMuTValid = false;         /*!< \brief The device eddy viscosity is the current one. */
   bool hostLimiterStale = false;       /*!< \brief The device limiter of the solution is newer than the host one. */
   bool hostGradientStale = false;      /*!< \brief The device gradient of the solution is newer than the host one. */

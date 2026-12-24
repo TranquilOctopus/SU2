@@ -1239,9 +1239,11 @@ void CConfig::SetConfig_Options() {
   addBoolOption("AXISYMMETRIC", Axisymmetric, false);
   /*\brief ENABLE_CUDA \n DESCRIPTION: GPU Acceleration \n DEFAULT: false \ingroup Config */
   addBoolOption("ENABLE_CUDA", Enable_Cuda, false);
-  /*!\brief CUDA_OFFLOAD \n DESCRIPTION: Parts of the solver to run on the GPU (needs ENABLE_CUDA= YES). \n Options: see \link CUDA_Offload_Map \endlink \n DEFAULT: NONE \ingroup Config*/
+  /*!\brief CUDA_OFFLOAD \n DESCRIPTION: Parts of the solver to run on the GPU (needs ENABLE_CUDA= YES). \n Options: see
+   *        \link CUDA_Offload_Map \endlink \n DEFAULT: NONE \ingroup Config*/
   addEnumListOption("CUDA_OFFLOAD", nCUDA_Offload, CUDA_Offload, CUDA_Offload_Map);
-  /*!\brief CUDA_OFFLOAD_VERBOSE \n DESCRIPTION: Print the bytes copied between the CPU and the GPU in every iteration (rank 0, flow solver) \n DEFAULT: false \ingroup Config*/
+  /*!\brief CUDA_OFFLOAD_VERBOSE \n DESCRIPTION: Print the bytes copied between the CPU and the GPU in every iteration
+   *        (rank 0) \n DEFAULT: false \ingroup Config*/
   addBoolOption("CUDA_OFFLOAD_VERBOSE", CUDA_Offload_Verbose, false);
   /* DESCRIPTION: Add the gravity force */
   addBoolOption("GRAVITY_FORCE", GravityForce, false);
@@ -2028,11 +2030,14 @@ void CConfig::SetConfig_Options() {
   addBoolOption("LINEAR_SOLVER_ILU_LEVEL_SCHEDULING", IluOptions.LevelScheduling, false);
   /* DESCRIPTION: Number of colored Gauss-Seidel sweeps used to build the GPU ILU factorization */
   addUnsignedShortOption("LINEAR_SOLVER_ILU_GPU_SWEEPS", IluOptions.GPUSweeps, 2);
-  /* DESCRIPTION: Triangular solves of the GPU ILU preconditioner, exact or Jacobi-iterated. OPTIONS: see \link ILU_GPU_Trisolve_Map \endlink */
+  /* DESCRIPTION: Triangular solves of the GPU ILU preconditioner, exact or Jacobi-iterated. OPTIONS: see \link
+   *        ILU_GPU_Trisolve_Map \endlink */
   addEnumOption("LINEAR_SOLVER_ILU_GPU_TRISOLVE", IluOptions.GPUTrisolve, ILU_GPU_Trisolve_Map, ILU_GPU_TRISOLVE::EXACT);
-  /* DESCRIPTION: Number of Jacobi sweeps of each triangular solve of the GPU ILU (LINEAR_SOLVER_ILU_GPU_TRISOLVE= JACOBI) */
+  /* DESCRIPTION: Number of Jacobi sweeps of each triangular solve of the GPU ILU (LINEAR_SOLVER_ILU_GPU_TRISOLVE=
+   *        JACOBI) */
   addUnsignedShortOption("LINEAR_SOLVER_ILU_GPU_TRISOLVE_SWEEPS", IluOptions.GPUTrisolveSweeps, 3);
-  /* DESCRIPTION: Factorization of the GPU ILU preconditioner, colored sweeps or the exact ILU(0). OPTIONS: see \link ILU_GPU_Factor_Map \endlink */
+  /* DESCRIPTION: Factorization of the GPU ILU preconditioner, colored sweeps or the exact ILU(0). OPTIONS: see \link
+   *        ILU_GPU_Factor_Map \endlink */
   addEnumOption("LINEAR_SOLVER_ILU_GPU_FACTOR", IluOptions.GPUFactor, ILU_GPU_Factor_Map, ILU_GPU_FACTOR::SWEEPS);
   /* DESCRIPTION: Row ordering of the GPU ILU preconditioner. OPTIONS: see \link ILU_GPU_Order_Map \endlink */
   addEnumOption("LINEAR_SOLVER_ILU_GPU_ORDER", IluOptions.GPUOrder, ILU_GPU_Order_Map, ILU_GPU_ORDER::NATURAL);
@@ -5965,8 +5970,8 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                    CURRENT_FUNCTION);
   }
 
-  /*--- Offloading of the gradients (Green-Gauss, least squares, weighted least squares) to the GPU. Every requirement that is not met is an error, there
-   * is no silent fallback to the CPU. ---*/
+  /*--- Offloading of the gradients (Green-Gauss, least squares, weighted least squares) to the GPU. Every requirement
+   * that is not met is an error, there is no silent fallback to the CPU. ---*/
 
   if (GetCUDA_Offload(CUDA_OFFLOAD::GRADIENTS)) {
     string reason;
@@ -6030,14 +6035,13 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
   }
 
   /*--- Offloading of the flux and the Jacobian of the edges of the compressible and density-based incompressible flow
-   * solvers to the GPU. The device
-   * edge loop replaces the CPU one on the finest grid and on the coarse multigrid levels (each level keeps its flow
-   * state on the device, the transfers of the cycle run there too; the environment variable SU2_GPU_MG_HOST=1 keeps
-   * the coarse levels on the CPU), the boundary
-   * conditions, the time step and the other terms stay on the CPU and are joined with the device matrix and residual
-   * (see CFVMFlowSolverBase::EdgeFluxResidual). It writes the residual and the Jacobian into the arrays of the GPU
-   * linear solver, so everything that would make the host read, or write off-diagonal blocks of, the host matrix is
-   * an error: there is no silent fallback to the CPU. ---*/
+   * solvers to the GPU. The device edge loop replaces the CPU one on the finest grid and on the coarse multigrid levels
+   * (each level keeps its flow state on the device, the transfers of the cycle run there too; the environment variable
+   * SU2_GPU_MG_HOST=1 keeps the coarse levels on the CPU). The time step, the primitives and the update of the solution
+   * follow the flow state to the device; the boundary conditions stay on the CPU and their results are joined with the
+   * device matrix and residual (see CFVMFlowSolverBase::EdgeFluxResidual). It writes the residual and the Jacobian into
+   * the arrays of the GPU linear solver, so everything that would make the host read, or write off-diagonal blocks of,
+   * the host matrix is an error: there is no silent fallback to the CPU. ---*/
 
   if (GetCUDA_Offload(CUDA_OFFLOAD::FLUXES)) {
     string reason;
