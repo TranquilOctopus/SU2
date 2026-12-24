@@ -1290,6 +1290,36 @@ inline void AllocatePointerSlots(T**& d_slots, int n) {
   if (d_slots == nullptr) gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d_slots), n * sizeof(T*)));
 }
 
+/*! \brief f(begin, size) for the levels (or colors) of the pointer array that have rows, forward or backward. */
+template <class Index, class F>
+void ForEachLevel(const std::vector<Index>& ptr, F&& f) {
+  for (size_t level = 0; level + 1 < ptr.size(); ++level) {
+    const auto begin = ptr[level];
+    const auto size = ptr[level + 1] - begin;
+    if (size != 0) f(begin, size);
+  }
+}
+
+template <class Index, class F>
+void ForEachLevelBackward(const std::vector<Index>& ptr, F&& f) {
+  for (size_t level = ptr.size() - 1; level > 0; --level) {
+    const auto begin = ptr[level - 1];
+    const auto size = ptr[level] - begin;
+    if (size != 0) f(begin, size);
+  }
+}
+
+/*! \brief Capture what record() launches into the stream as a graph, ready to be launched. */
+template <class F>
+void CaptureGraph(cudaStream_t stream, cudaGraphExec_t& exec, F&& record) {
+  cudaGraph_t graph;
+  gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  record();
+  gpuErrChk(cudaStreamEndCapture(stream, &graph));
+  gpuErrChk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  gpuErrChk(cudaGraphDestroy(graph));
+}
+
 /*! \brief Threads per block of the sync-free kernels. */
 constexpr unsigned kSyncFreeThreads = 128;
 
@@ -1553,17 +1583,10 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
    * depend on the previous factors. ---*/
   if (ilu_exact && ilu_can_refine) {
     if (ilu_build_graph_exec == nullptr) {
-      cudaGraph_t graph;
-      gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
-      for (auto level = 0ul; level + 1 < precond_level_ptr.size(); ++level) {
-        const auto begin = precond_level_ptr[level];
-        const auto size = precond_level_ptr[level + 1] - begin;
-        if (size == 0) continue;
-        launchFactor(d_precond_level_idx, begin, size);
-      }
-      gpuErrChk(cudaStreamEndCapture(aux_stream, &graph));
-      gpuErrChk(cudaGraphInstantiate(&ilu_build_graph_exec, graph, nullptr, nullptr, 0));
-      gpuErrChk(cudaGraphDestroy(graph));
+      CaptureGraph(aux_stream, ilu_build_graph_exec, [&]() {
+        ForEachLevel(precond_level_ptr,
+                     [&](auto begin, auto size) { launchFactor(d_precond_level_idx, begin, size); });
+      });
     }
     gpuErrChk(cudaGraphLaunch(ilu_build_graph_exec, aux_stream));
     gpuErrChk(cudaStreamSynchronize(aux_stream));
@@ -1574,12 +1597,7 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
   /*--- Once the matrix is transposed the factors cannot be refined, see ilu_can_refine, so
    * launch by levels instead of colors to eliminate the dependence on previous factors. ---*/
   if (!ilu_can_refine) {
-    for (auto level = 0ul; level + 1 < precond_level_ptr.size(); ++level) {
-      const auto begin = precond_level_ptr[level];
-      const auto size = precond_level_ptr[level + 1] - begin;
-      if (size == 0) continue;
-      launchFactor(d_precond_level_idx, begin, size);
-    }
+    ForEachLevel(precond_level_ptr, [&](auto begin, auto size) { launchFactor(d_precond_level_idx, begin, size); });
     gpuErrChk(cudaStreamSynchronize(aux_stream));
     gpuErrChk(cudaGetLastError());
     return;
@@ -1596,21 +1614,11 @@ void CSysMatrix<ScalarType>::BuildILUPreconditionerGPU() {
    * set low (even 1), each call refines the previous one's result rather than reconverging from
    * scratch, relying on the matrix changing little between outer/pseudo-time iterations. ---*/
   if (ilu_build_graph_exec == nullptr) {
-    cudaGraph_t graph;
-    gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
-
-    for (unsigned short sweep = 0; sweep < ilu_gpu_sweeps; ++sweep) {
-      for (auto color = 0ul; color + 1 < ilu_color_ptr.size(); ++color) {
-        const auto begin = ilu_color_ptr[color];
-        const auto size = ilu_color_ptr[color + 1] - begin;
-        if (size == 0) continue;
-        launchFactor(d_ilu_color_idx, begin, size);
+    CaptureGraph(aux_stream, ilu_build_graph_exec, [&]() {
+      for (unsigned short sweep = 0; sweep < ilu_gpu_sweeps; ++sweep) {
+        ForEachLevel(ilu_color_ptr, [&](auto begin, auto size) { launchFactor(d_ilu_color_idx, begin, size); });
       }
-    }
-
-    gpuErrChk(cudaStreamEndCapture(aux_stream, &graph));
-    gpuErrChk(cudaGraphInstantiate(&ilu_build_graph_exec, graph, nullptr, nullptr, 0));
-    gpuErrChk(cudaGraphDestroy(graph));
+    });
   }
 
   gpuErrChk(cudaGraphLaunch(ilu_build_graph_exec, aux_stream));
@@ -1704,66 +1712,55 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
       d_ilu_tickets = GPUMemoryAllocation::gpu_alloc<unsigned, true>(4 * sizeof(unsigned));
       d_ilu_tmp = GPUMemoryAllocation::gpu_alloc<ScalarType>(nPointDomain * nVar * sizeof(ScalarType));
     }
-    cudaGraph_t graph;
-    gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
+    CaptureGraph(aux_stream, precond_fwd_graph_exec, [&]() {
+      const auto permBlocks =
+          static_cast<unsigned>(std::min<unsigned long>((nPointDomain * nVar + 255) / 256, 65535ul));
+      if (ilu_rcm) {
+        IluGatherKernel<ScalarType><<<permBlocks, 256, 0, aux_stream>>>(nPointDomain, static_cast<unsigned>(nVar),
+                                                                        d_ilu_perm, d_precond_ptrs, d_ilu_pvec);
+      }
 
-    const unsigned permBlocks = static_cast<unsigned>(std::min<unsigned long>((nPointDomain * nVar + 255) / 256, 65535ul));
-    if (ilu_rcm) {
-      IluGatherKernel<ScalarType><<<permBlocks, 256, 0, aux_stream>>>(nPointDomain, static_cast<unsigned>(nVar),
-                                                                      d_ilu_perm, d_precond_ptrs, d_ilu_pvec);
-    }
+      /*--- Triangular solves, (L+I).prod = vec then U.prod = prod. The packed kernels do the same
+       * arithmetic as the one-block-per-row ones (IluForwardKernel / IluBackwardKernel), which are used for
+       * nVar > 5. Of the packed ones the sync-free pair is used (one launch per direction, see
+       * IluForwardSyncFreeKernel), and the level-scheduled pair (one exact pass over the levels in each
+       * direction, see IluForwardPackedKernel) on devices without the sync-free kernels. ---*/
+      const bool packed = !legacy && DispatchPackedNVar(nVar, [&](auto nv) {
+        constexpr int N = decltype(nv)::value;
+        if (jacobi) {
+          LaunchIluJacobi<ScalarType, N>(aux_stream, M, solveSlots, d_ilu_tmp, d_ilu_tmp + nPointDomain * nVar,
+                                         nPointDomain, jacobiSweeps);
+        } else if (syncFree) {
+          LaunchIluSyncFree<ScalarType, N>(aux_stream, reinterpret_cast<const uint4*>(d_precond_rec_l),
+                                           reinterpret_cast<const uint4*>(d_precond_rec_u),
+                                           reinterpret_cast<const uint2*>(d_ilu_chunks),
+                                           static_cast<unsigned>(ilu_n_chunks), static_cast<unsigned>(nLevels), M,
+                                           solveSlots, nPointDomain,
+                                           d_ilu_tmp, d_ilu_tickets);
+        } else {
+          LaunchIluLevelsPacked<ScalarType, N>(aux_stream, precond_level_ptr,
+                                               reinterpret_cast<const uint4*>(d_precond_rec_l),
+                                               reinterpret_cast<const uint4*>(d_precond_rec_u), M, solveSlots,
+                                               nPointDomain);
+        }
+      });
 
-    /*--- Triangular solves, (L+I).prod = vec then U.prod = prod. The packed kernels do the same
-     * arithmetic as the one-block-per-row ones (IluForwardKernel / IluBackwardKernel), which are used for
-     * nVar > 5. Of the packed ones the sync-free pair is used (one launch per direction, see
-     * IluForwardSyncFreeKernel), and the level-scheduled pair (one exact pass over the levels in each
-     * direction, see IluForwardPackedKernel) on devices without the sync-free kernels. ---*/
-    const bool packed = !legacy && DispatchPackedNVar(nVar, [&](auto nv) {
-      constexpr int N = decltype(nv)::value;
-      if (jacobi) {
-        LaunchIluJacobi<ScalarType, N>(aux_stream, M, solveSlots, d_ilu_tmp, d_ilu_tmp + nPointDomain * nVar,
-                                       nPointDomain, jacobiSweeps);
-      } else if (syncFree) {
-        LaunchIluSyncFree<ScalarType, N>(aux_stream, reinterpret_cast<const uint4*>(d_precond_rec_l),
-                                         reinterpret_cast<const uint4*>(d_precond_rec_u),
-                                         reinterpret_cast<const uint2*>(d_ilu_chunks),
-                                         static_cast<unsigned>(ilu_n_chunks), static_cast<unsigned>(nLevels), M,
-                                         solveSlots, nPointDomain,
-                                         d_ilu_tmp, d_ilu_tickets);
-      } else {
-        LaunchIluLevelsPacked<ScalarType, N>(aux_stream, precond_level_ptr,
-                                             reinterpret_cast<const uint4*>(d_precond_rec_l),
-                                             reinterpret_cast<const uint4*>(d_precond_rec_u), M, solveSlots,
-                                             nPointDomain);
+      if (!packed) {
+        ForEachLevel(precond_level_ptr, [&](auto begin, auto size) {
+          IluForwardKernel<ScalarType>
+              <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, solveSlots);
+        });
+        ForEachLevelBackward(precond_level_ptr, [&](auto begin, auto size) {
+          IluBackwardKernel<ScalarType><<<size, threads, sharedBackward, aux_stream>>>(
+              d_precond_level_idx, begin, size, nPointDomain, nVar, M, solveSlots + 1);
+        });
+      }
+
+      if (ilu_rcm) {
+        IluScatterKernel<ScalarType><<<permBlocks, 256, 0, aux_stream>>>(
+            nPointDomain, static_cast<unsigned>(nVar), d_ilu_perm, d_ilu_pvec + nPointDomain * nVar, d_precond_ptrs);
       }
     });
-
-    if (!packed) {
-      for (auto level = 0ul; level < nLevels; ++level) {
-        const auto begin = precond_level_ptr[level];
-        const auto size = precond_level_ptr[level + 1] - begin;
-        if (size == 0) continue;
-        IluForwardKernel<ScalarType>
-            <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, solveSlots);
-      }
-      for (auto level = nLevels; level > 0;) {
-        --level;
-        const auto begin = precond_level_ptr[level];
-        const auto size = precond_level_ptr[level + 1] - begin;
-        if (size == 0) continue;
-        IluBackwardKernel<ScalarType><<<size, threads, sharedBackward, aux_stream>>>(
-            d_precond_level_idx, begin, size, nPointDomain, nVar, M, solveSlots + 1);
-      }
-    }
-
-    if (ilu_rcm) {
-      IluScatterKernel<ScalarType><<<permBlocks, 256, 0, aux_stream>>>(
-          nPointDomain, static_cast<unsigned>(nVar), d_ilu_perm, d_ilu_pvec + nPointDomain * nVar, d_precond_ptrs);
-    }
-
-    gpuErrChk(cudaStreamEndCapture(aux_stream, &graph));
-    gpuErrChk(cudaGraphInstantiate(&precond_fwd_graph_exec, graph, nullptr, nullptr, 0));
-    gpuErrChk(cudaGraphDestroy(graph));
   }
 
   /*--- Point the graph at the current vectors, ordered before it on the same stream. The source of the copy is
@@ -1920,34 +1917,25 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSForwardGPU(const CSysVector<ScalarType
   if (precond_fwd_graph_exec == nullptr) {
     SU2_ZONE_SCOPED_N("LU-SGS fwd graph capture")
 
-    cudaGraph_t graph;
-    gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
-
-    const auto nLevels = precond_level_ptr.size() - 1;
-    /*--- Forward substitution: compute x* = D^{-1}.(vec - L.x*). Whether the off-diagonal blocks
-     * are quantized is fixed for the lifetime of the matrix (Initialize decides it from the
-     * preconditioner type), so it selects the kernel instantiation here rather than being tested
-     * by every thread: inside the kernel it is a compile-time constant and the unused branch is
-     * not compiled at all. ---*/
-    auto RecordSweep = [&](auto quantized) {
-      for (auto level = 0ul; level < nLevels; ++level) {
-        const auto begin = precond_level_ptr[level];
-        const auto size = precond_level_ptr[level + 1] - begin;
-        if (size == 0) continue;
-        LU_SGS_ForwardKernel<ScalarType, QuantType, QuantScaleType, decltype(quantized)::value>
-            <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, d_q_blocks.l,
-                                                           d_q_scale.l, d_invM, d_precond_ptrs);
+    CaptureGraph(aux_stream, precond_fwd_graph_exec, [&]() {
+      /*--- Forward substitution: compute x* = D^{-1}.(vec - L.x*). Whether the off-diagonal blocks
+       * are quantized is fixed for the lifetime of the matrix (Initialize decides it from the
+       * preconditioner type), so it selects the kernel instantiation here rather than being tested
+       * by every thread: inside the kernel it is a compile-time constant and the unused branch is
+       * not compiled at all. ---*/
+      auto RecordSweep = [&](auto quantized) {
+        ForEachLevel(precond_level_ptr, [&](auto begin, auto size) {
+          LU_SGS_ForwardKernel<ScalarType, QuantType, QuantScaleType, decltype(quantized)::value>
+              <<<size, threads, sharedForward, aux_stream>>>(d_precond_level_idx, begin, size, nVar, M, d_q_blocks.l,
+                                                             d_q_scale.l, d_invM, d_precond_ptrs);
+        });
+      };
+      if (quantized_mode) {
+        RecordSweep(std::true_type{});
+      } else {
+        RecordSweep(std::false_type{});
       }
-    };
-    if (quantized_mode) {
-      RecordSweep(std::true_type{});
-    } else {
-      RecordSweep(std::false_type{});
-    }
-
-    gpuErrChk(cudaStreamEndCapture(aux_stream, &graph));
-    gpuErrChk(cudaGraphInstantiate(&precond_fwd_graph_exec, graph, nullptr, nullptr, 0));
-    gpuErrChk(cudaGraphDestroy(graph));
+    });
   }
 
   ScalarType* ptrs[2] = {const_cast<ScalarType*>(d_vec), d_prod};
@@ -1991,32 +1979,22 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSBackwardGPU(CSysVector<ScalarType>& pr
   if (precond_bwd_graph_exec == nullptr) {
     SU2_ZONE_SCOPED_N("LU-SGS bwd graph capture")
 
-    cudaGraph_t graph;
-    gpuErrChk(cudaStreamBeginCapture(aux_stream, cudaStreamCaptureModeThreadLocal));
-
-    const auto nLevels = precond_level_ptr.size() - 1;
-    /*--- Backward substitution: compute x* = D^{-1}.(D.x* - U.x) = x* - D^{-1}.U.x. Quantization
-     * selects the kernel instantiation, see the forward sweep. ---*/
-    auto RecordSweep = [&](auto quantized) {
-      for (auto level = nLevels; level > 0;) {
-        --level;
-        const auto begin = precond_level_ptr[level];
-        const auto size = precond_level_ptr[level + 1] - begin;
-        if (size == 0) continue;
-        LU_SGS_BackwardKernel<ScalarType, QuantType, QuantScaleType, decltype(quantized)::value>
-            <<<size, threads, sharedBackward, aux_stream>>>(d_precond_level_idx, begin, size, nPointDomain, nVar, M,
-                                                            d_q_blocks.u, d_q_scale.u, d_invM, d_precond_ptrs + 2);
+    CaptureGraph(aux_stream, precond_bwd_graph_exec, [&]() {
+      /*--- Backward substitution: compute x* = D^{-1}.(D.x* - U.x) = x* - D^{-1}.U.x. Quantization
+       * selects the kernel instantiation, see the forward sweep. ---*/
+      auto RecordSweep = [&](auto quantized) {
+        ForEachLevelBackward(precond_level_ptr, [&](auto begin, auto size) {
+          LU_SGS_BackwardKernel<ScalarType, QuantType, QuantScaleType, decltype(quantized)::value>
+              <<<size, threads, sharedBackward, aux_stream>>>(d_precond_level_idx, begin, size, nPointDomain, nVar, M,
+                                                              d_q_blocks.u, d_q_scale.u, d_invM, d_precond_ptrs + 2);
+        });
+      };
+      if (quantized_mode) {
+        RecordSweep(std::true_type{});
+      } else {
+        RecordSweep(std::false_type{});
       }
-    };
-    if (quantized_mode) {
-      RecordSweep(std::true_type{});
-    } else {
-      RecordSweep(std::false_type{});
-    }
-
-    gpuErrChk(cudaStreamEndCapture(aux_stream, &graph));
-    gpuErrChk(cudaGraphInstantiate(&precond_bwd_graph_exec, graph, nullptr, nullptr, 0));
-    gpuErrChk(cudaGraphDestroy(graph));
+    });
   }
 
   ScalarType* ptr = d_prod;
@@ -2358,6 +2336,90 @@ namespace SU2_GPU_TEST {
 
 void SetIluLegacyKernels(bool on) { iluLegacyKernels = on; }
 
+namespace {
+
+/*!
+ * \brief A small triangular system on the device for the tests: its levels (rows in increasing order within a level of
+ *        the L pattern), the data, the level records, the pointer slots {rhs, prod} and a stream of its own.
+ */
+template <class T>
+struct IluTestSystem {
+  std::vector<su2uint> levelPtr;
+  su2uint nLevels = 0;
+  unsigned long nRows;
+  size_t nVal;
+  cudaStream_t stream;
+  su2uint* dLevelIdx;
+  T *dProd, *dVec;
+  uint4 *dRecL, *dRecU;
+  T** dSlots;
+  DeviceLDU<T> M;
+  std::vector<void*> allocations;
+
+  template <class E>
+  E* Alloc(size_t n) {
+    E* d = nullptr;
+    gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d), std::max<size_t>(1, n) * sizeof(E)));
+    allocations.push_back(d);
+    return d;
+  }
+
+  template <class E>
+  E* Upload(const std::vector<E>& v) {
+    E* d = Alloc<E>(v.size());
+    gpuErrChk(cudaMemcpy(d, v.data(), v.size() * sizeof(E), cudaMemcpyHostToDevice));
+    return d;
+  }
+
+  IluTestSystem(unsigned nVar, unsigned long nRows_, const IluPattern& pattern, const std::vector<T>& valL,
+                const std::vector<T>& valU, const std::vector<T>& valD, const std::vector<T>& rhs)
+      : nRows(nRows_), nVal(nRows_ * nVar) {
+    std::vector<su2uint> level(nRows, 0), levelIdx(nRows);
+    for (unsigned long i = 0; i < nRows; ++i) {
+      su2uint lv = 0;
+      for (auto k = pattern.ptrL[i]; k < pattern.ptrL[i + 1]; ++k)
+        lv = std::max<su2uint>(lv, level[pattern.colL[k]] + 1);
+      level[i] = lv;
+      nLevels = std::max<su2uint>(nLevels, lv + 1);
+    }
+    levelPtr.assign(nLevels + 1, 0);
+    for (unsigned long i = 0; i < nRows; ++i) ++levelPtr[level[i] + 1];
+    for (su2uint l = 0; l < nLevels; ++l) levelPtr[l + 1] += levelPtr[l];
+    std::vector<su2uint> fill(levelPtr.begin(), levelPtr.end() - 1);
+    for (unsigned long i = 0; i < nRows; ++i) levelIdx[fill[level[i]]++] = static_cast<su2uint>(i);
+
+    su2uint* dPtrL = Upload(pattern.ptrL);
+    su2uint* dPtrU = Upload(pattern.ptrU);
+    M = DeviceLDU<T>{Upload(valD),          Upload(valL), Upload(valU),         dPtrL,
+                     Upload(pattern.colL), dPtrU,        Upload(pattern.colU)};
+    dVec = Upload(rhs);
+    dLevelIdx = Upload(levelIdx);
+    dProd = Alloc<T>(nVal);
+    dRecL = Alloc<uint4>(nRows);
+    dRecU = Alloc<uint4>(nRows);
+    dSlots = Alloc<T*>(2);
+    T* hSlots[2] = {dVec, dProd};
+    gpuErrChk(cudaMemcpy(dSlots, hSlots, sizeof(hSlots), cudaMemcpyHostToDevice));
+
+    gpuErrChk(cudaStreamCreate(&stream));
+    const unsigned blocks = static_cast<unsigned>((nRows + 127) / 128);
+    BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrL, dRecL);
+    BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrU, dRecU);
+  }
+
+  ~IluTestSystem() {
+    cudaStreamDestroy(stream);
+    for (void* p : allocations) cudaFree(p);
+  }
+
+  void Fetch(std::vector<T>& out) const {
+    out.resize(nVal);
+    gpuErrChk(cudaMemcpy(out.data(), dProd, nVal * sizeof(T), cudaMemcpyDeviceToHost));
+  }
+};
+
+}  // namespace
+
 template <class T>
 IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPattern& pattern,
                                  const std::vector<T>& valL, const std::vector<T>& valU, const std::vector<T>& valD,
@@ -2365,130 +2427,65 @@ IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPa
   IluTriSolveResult res;
   if (nVar < 1 || nVar > 5 || nRows == 0 || !DeviceSupportsSyncFree()) return res;
 
-  /*--- Levels of the L pattern, rows in increasing order within a level. ---*/
-  std::vector<su2uint> level(nRows, 0), level_ptr(1, 0), level_idx;
-  su2uint nLevels = 0;
-  for (unsigned long i = 0; i < nRows; ++i) {
-    su2uint lv = 0;
-    for (auto k = pattern.ptrL[i]; k < pattern.ptrL[i + 1]; ++k) lv = std::max<su2uint>(lv, level[pattern.colL[k]] + 1);
-    level[i] = lv;
-    nLevels = std::max<su2uint>(nLevels, lv + 1);
-  }
-  level_ptr.assign(nLevels + 1, 0);
-  for (unsigned long i = 0; i < nRows; ++i) ++level_ptr[level[i] + 1];
-  for (su2uint l = 0; l < nLevels; ++l) level_ptr[l + 1] += level_ptr[l];
-  level_idx.resize(nRows);
-  {
-    std::vector<su2uint> fill(level_ptr.begin(), level_ptr.end() - 1);
-    for (unsigned long i = 0; i < nRows; ++i) level_idx[fill[level[i]]++] = static_cast<su2uint>(i);
-  }
-  const unsigned maxRows = 32 / (nVar * nVar);
-  const auto chunks = BuildSyncFreeChunks(level_ptr, maxRows);
-  res.nLevels = nLevels;
+  IluTestSystem<T> sys(nVar, nRows, pattern, valL, valU, valD, rhs);
+  const auto chunks = BuildSyncFreeChunks(sys.levelPtr, 32 / (nVar * nVar));
+  res.nLevels = sys.nLevels;
   res.nChunks = static_cast<unsigned>(chunks.size());
 
-  auto up = [](const auto& v) {
-    using E = typename std::decay_t<decltype(v)>::value_type;
-    E* d = nullptr;
-    gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d), std::max<size_t>(1, v.size()) * sizeof(E)));
-    gpuErrChk(cudaMemcpy(d, v.data(), v.size() * sizeof(E), cudaMemcpyHostToDevice));
-    return d;
-  };
-  su2uint* dPtrL = up(pattern.ptrL);
-  su2uint* dColL = up(pattern.colL);
-  su2uint* dPtrU = up(pattern.ptrU);
-  su2uint* dColU = up(pattern.colU);
-  T* dL = up(valL);
-  T* dU = up(valU);
-  T* dD = up(valD);
-  T* dVec = up(rhs);
-  su2uint* dLevelIdx = up(level_idx);
-  uint2* dChunks = up(chunks);
-  T* dProd = nullptr;
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dProd), nRows * nVar * sizeof(T)));
-  unsigned* dTickets = nullptr;
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dTickets), 4 * sizeof(unsigned)));
+  uint2* dChunks = sys.Upload(chunks);
+  unsigned* dTickets = sys.template Alloc<unsigned>(4);
   gpuErrChk(cudaMemset(dTickets, 0, 4 * sizeof(unsigned)));
-  T* dTmp = nullptr;
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dTmp), nRows * nVar * sizeof(T)));
-  uint4 *dRecL = nullptr, *dRecU = nullptr;
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dRecL), nRows * sizeof(uint4)));
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dRecU), nRows * sizeof(uint4)));
-  T** dSlots = nullptr;
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dSlots), 2 * sizeof(T*)));
-  T* hSlots[2] = {dVec, dProd};
-  gpuErrChk(cudaMemcpy(dSlots, hSlots, sizeof(hSlots), cudaMemcpyHostToDevice));
+  T* dTmp = sys.template Alloc<T>(sys.nVal);
 
-  cudaStream_t stream;
-  gpuErrChk(cudaStreamCreate(&stream));
-  const unsigned blocks = static_cast<unsigned>((nRows + 127) / 128);
-  BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrL, dRecL);
-  BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrU, dRecU);
-
-  const DeviceLDU<T> M{dD, dL, dU, dPtrL, dColL, dPtrU, dColU};
-  const std::vector<su2uint>& lp = level_ptr;
-
-  auto fetch = [&](std::vector<T>& out) {
-    out.resize(nRows * nVar);
-    gpuErrChk(cudaMemcpy(out.data(), dProd, out.size() * sizeof(T), cudaMemcpyDeviceToHost));
+  auto levels = [&]() {
+    DispatchPackedNVar(nVar, [&](auto nv) {
+      constexpr int N = decltype(nv)::value;
+      LaunchIluLevelsPacked<T, N>(sys.stream, sys.levelPtr, sys.dRecL, sys.dRecU, sys.M, sys.dSlots, nRows);
+    });
   };
 
   /*--- Reference: level-scheduled solve. ---*/
-  DispatchPackedNVar(nVar, [&](auto nv) {
-    constexpr int N = decltype(nv)::value;
-    LaunchIluLevelsPacked<T, N>(stream, lp, dRecL, dRecU, M, dSlots, nRows);
-  });
-  gpuErrChk(cudaStreamSynchronize(stream));
+  levels();
+  gpuErrChk(cudaStreamSynchronize(sys.stream));
   gpuErrChk(cudaGetLastError());
   std::vector<T> ref, got;
-  fetch(ref);
+  sys.Fetch(ref);
 
   /*--- Sync-free solve in a graph, replayed. The output is filled with NaN bytes before every replay, so a row
    * that reads a neighbour before it is done produces NaN. ---*/
-  cudaGraph_t graph;
   cudaGraphExec_t exec;
-  gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-  DispatchPackedNVar(nVar, [&](auto nv) {
-    constexpr int N = decltype(nv)::value;
-    LaunchIluSyncFree<T, N>(stream, dRecL, dRecU, dChunks, res.nChunks, res.nLevels, M, dSlots, nRows, dTmp, dTickets,
-                            warps);
+  CaptureGraph(sys.stream, exec, [&]() {
+    DispatchPackedNVar(nVar, [&](auto nv) {
+      constexpr int N = decltype(nv)::value;
+      LaunchIluSyncFree<T, N>(sys.stream, sys.dRecL, sys.dRecU, dChunks, res.nChunks, res.nLevels, sys.M, sys.dSlots,
+                              nRows, dTmp, dTickets, warps);
+    });
   });
-  gpuErrChk(cudaStreamEndCapture(stream, &graph));
-  gpuErrChk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-  gpuErrChk(cudaGraphDestroy(graph));
 
   for (unsigned r = 0; r < reps; ++r) {
-    gpuErrChk(cudaMemsetAsync(dProd, 0xff, nRows * nVar * sizeof(T), stream));
-    gpuErrChk(cudaGraphLaunch(exec, stream));
-    gpuErrChk(cudaStreamSynchronize(stream));
+    gpuErrChk(cudaMemsetAsync(sys.dProd, 0xff, sys.nVal * sizeof(T), sys.stream));
+    gpuErrChk(cudaGraphLaunch(exec, sys.stream));
+    gpuErrChk(cudaStreamSynchronize(sys.stream));
     gpuErrChk(cudaGetLastError());
-    fetch(got);
+    sys.Fetch(got);
     ++res.nRuns;
     if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(T)) != 0) ++res.nMismatch;
   }
 
   /*--- Optional timing of the two solves, per apply, as replayed graphs. ---*/
   if (timing) {
-    cudaGraph_t graphL;
     cudaGraphExec_t execL;
-    gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    DispatchPackedNVar(nVar, [&](auto nv) {
-      constexpr int N = decltype(nv)::value;
-      LaunchIluLevelsPacked<T, N>(stream, lp, dRecL, dRecU, M, dSlots, nRows);
-    });
-    gpuErrChk(cudaStreamEndCapture(stream, &graphL));
-    gpuErrChk(cudaGraphInstantiate(&execL, graphL, nullptr, nullptr, 0));
-    gpuErrChk(cudaGraphDestroy(graphL));
+    CaptureGraph(sys.stream, execL, levels);
     cudaEvent_t e0, e1;
     gpuErrChk(cudaEventCreate(&e0));
     gpuErrChk(cudaEventCreate(&e1));
     constexpr int nTime = 50;
     for (int pass = 0; pass < 2; ++pass) {
       cudaGraphExec_t ex = pass == 0 ? execL : exec;
-      for (int w = 0; w < 5; ++w) gpuErrChk(cudaGraphLaunch(ex, stream));
-      gpuErrChk(cudaEventRecord(e0, stream));
-      for (int w = 0; w < nTime; ++w) gpuErrChk(cudaGraphLaunch(ex, stream));
-      gpuErrChk(cudaEventRecord(e1, stream));
+      for (int w = 0; w < 5; ++w) gpuErrChk(cudaGraphLaunch(ex, sys.stream));
+      gpuErrChk(cudaEventRecord(e0, sys.stream));
+      for (int w = 0; w < nTime; ++w) gpuErrChk(cudaGraphLaunch(ex, sys.stream));
+      gpuErrChk(cudaEventRecord(e1, sys.stream));
       gpuErrChk(cudaEventSynchronize(e1));
       float ms = 0;
       gpuErrChk(cudaEventElapsedTime(&ms, e0, e1));
@@ -2501,13 +2498,6 @@ IluTriSolveResult RunIluTriSolve(unsigned nVar, unsigned long nRows, const IluPa
 
   res.reference.assign(ref.begin(), ref.end());
   cudaGraphExecDestroy(exec);
-  cudaStreamDestroy(stream);
-  for (void* p : {static_cast<void*>(dPtrL), static_cast<void*>(dColL), static_cast<void*>(dPtrU),
-                  static_cast<void*>(dColU), static_cast<void*>(dL), static_cast<void*>(dU), static_cast<void*>(dD),
-                  static_cast<void*>(dVec), static_cast<void*>(dLevelIdx), static_cast<void*>(dChunks),
-                  static_cast<void*>(dProd), static_cast<void*>(dTickets), static_cast<void*>(dTmp), static_cast<void*>(dRecL),
-                  static_cast<void*>(dRecU), static_cast<void*>(dSlots)})
-    cudaFree(p);
   return res;
 }
 
@@ -2531,97 +2521,40 @@ IluJacobiResult RunIluJacobi(unsigned nVar, unsigned long nRows, const IluPatter
   IluJacobiResult res;
   if (nVar < 1 || nVar > 5 || nRows == 0 || sweeps == 0) return res;
 
-  /*--- Levels of the L pattern for the exact reference (level scheduled solve). ---*/
-  std::vector<su2uint> level(nRows, 0), level_ptr, level_idx(nRows);
-  su2uint nLevels = 0;
-  for (unsigned long i = 0; i < nRows; ++i) {
-    su2uint lv = 0;
-    for (auto k = pattern.ptrL[i]; k < pattern.ptrL[i + 1]; ++k) lv = std::max<su2uint>(lv, level[pattern.colL[k]] + 1);
-    level[i] = lv;
-    nLevels = std::max<su2uint>(nLevels, lv + 1);
-  }
-  level_ptr.assign(nLevels + 1, 0);
-  for (unsigned long i = 0; i < nRows; ++i) ++level_ptr[level[i] + 1];
-  for (su2uint l = 0; l < nLevels; ++l) level_ptr[l + 1] += level_ptr[l];
-  {
-    std::vector<su2uint> fill(level_ptr.begin(), level_ptr.end() - 1);
-    for (unsigned long i = 0; i < nRows; ++i) level_idx[fill[level[i]]++] = static_cast<su2uint>(i);
-  }
-  res.nLevels = nLevels;
-
-  auto up = [](const auto& v) {
-    using E = typename std::decay_t<decltype(v)>::value_type;
-    E* d = nullptr;
-    gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&d), std::max<size_t>(1, v.size()) * sizeof(E)));
-    gpuErrChk(cudaMemcpy(d, v.data(), v.size() * sizeof(E), cudaMemcpyHostToDevice));
-    return d;
-  };
-  su2uint* dPtrL = up(pattern.ptrL);
-  su2uint* dColL = up(pattern.colL);
-  su2uint* dPtrU = up(pattern.ptrU);
-  su2uint* dColU = up(pattern.colU);
-  T* dL = up(valL);
-  T* dU = up(valU);
-  T* dD = up(valD);
-  T* dVec = up(rhs);
-  su2uint* dLevelIdx = up(level_idx);
-  const size_t nVal = nRows * nVar;
-  T *dProd = nullptr, *dWork = nullptr;
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dProd), nVal * sizeof(T)));
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dWork), 2 * nVal * sizeof(T)));
-  uint4 *dRecL = nullptr, *dRecU = nullptr;
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dRecL), nRows * sizeof(uint4)));
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dRecU), nRows * sizeof(uint4)));
-  T** dSlots = nullptr;
-  gpuErrChk(cudaMalloc(reinterpret_cast<void**>(&dSlots), 2 * sizeof(T*)));
-  T* hSlots[2] = {dVec, dProd};
-  gpuErrChk(cudaMemcpy(dSlots, hSlots, sizeof(hSlots), cudaMemcpyHostToDevice));
-
-  cudaStream_t stream;
-  gpuErrChk(cudaStreamCreate(&stream));
-  const unsigned blocks = static_cast<unsigned>((nRows + 127) / 128);
-  BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrL, dRecL);
-  BuildLevelRecordsKernel<<<blocks, 128, 0, stream>>>(dLevelIdx, nRows, dPtrU, dRecU);
-
-  const DeviceLDU<T> M{dD, dL, dU, dPtrL, dColL, dPtrU, dColU};
-  auto fetch = [&](std::vector<T>& out) {
-    out.resize(nVal);
-    gpuErrChk(cudaMemcpy(out.data(), dProd, nVal * sizeof(T), cudaMemcpyDeviceToHost));
-  };
+  IluTestSystem<T> sys(nVar, nRows, pattern, valL, valU, valD, rhs);
+  res.nLevels = sys.nLevels;
+  T* dWork = sys.template Alloc<T>(2 * sys.nVal);
 
   /*--- Exact solve, level scheduled. ---*/
   DispatchPackedNVar(nVar, [&](auto nv) {
     constexpr int N = decltype(nv)::value;
-    LaunchIluLevelsPacked<T, N>(stream, level_ptr, dRecL, dRecU, M, dSlots, nRows);
+    LaunchIluLevelsPacked<T, N>(sys.stream, sys.levelPtr, sys.dRecL, sys.dRecU, sys.M, sys.dSlots, nRows);
   });
-  gpuErrChk(cudaStreamSynchronize(stream));
+  gpuErrChk(cudaStreamSynchronize(sys.stream));
   gpuErrChk(cudaGetLastError());
   std::vector<T> exact, first, got;
-  fetch(exact);
+  sys.Fetch(exact);
 
   /*--- Jacobi solve in a graph, replayed, with prod and the work vectors poisoned before every replay. ---*/
-  cudaGraph_t graph;
   cudaGraphExec_t exec;
-  gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-  DispatchPackedNVar(nVar, [&](auto nv) {
-    constexpr int N = decltype(nv)::value;
-    LaunchIluJacobi<T, N>(stream, M, dSlots, dWork, dWork + nVal, nRows, sweeps);
+  CaptureGraph(sys.stream, exec, [&]() {
+    DispatchPackedNVar(nVar, [&](auto nv) {
+      constexpr int N = decltype(nv)::value;
+      LaunchIluJacobi<T, N>(sys.stream, sys.M, sys.dSlots, dWork, dWork + sys.nVal, nRows, sweeps);
+    });
   });
-  gpuErrChk(cudaStreamEndCapture(stream, &graph));
-  gpuErrChk(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-  gpuErrChk(cudaGraphDestroy(graph));
 
   for (unsigned r = 0; r < std::max(reps, 1u); ++r) {
-    gpuErrChk(cudaMemsetAsync(dProd, 0xff, nVal * sizeof(T), stream));
-    gpuErrChk(cudaMemsetAsync(dWork, 0xff, 2 * nVal * sizeof(T), stream));
-    gpuErrChk(cudaGraphLaunch(exec, stream));
-    gpuErrChk(cudaStreamSynchronize(stream));
+    gpuErrChk(cudaMemsetAsync(sys.dProd, 0xff, sys.nVal * sizeof(T), sys.stream));
+    gpuErrChk(cudaMemsetAsync(dWork, 0xff, 2 * sys.nVal * sizeof(T), sys.stream));
+    gpuErrChk(cudaGraphLaunch(exec, sys.stream));
+    gpuErrChk(cudaStreamSynchronize(sys.stream));
     gpuErrChk(cudaGetLastError());
-    fetch(got);
+    sys.Fetch(got);
     ++res.nRuns;
     if (r == 0) {
       first = got;
-    } else if (std::memcmp(first.data(), got.data(), nVal * sizeof(T)) != 0) {
+    } else if (std::memcmp(first.data(), got.data(), sys.nVal * sizeof(T)) != 0) {
       ++res.nMismatch;
     }
   }
@@ -2629,13 +2562,6 @@ IluJacobiResult RunIluJacobi(unsigned nVar, unsigned long nRows, const IluPatter
   res.exact.assign(exact.begin(), exact.end());
   res.jacobi.assign(first.begin(), first.end());
   cudaGraphExecDestroy(exec);
-  cudaStreamDestroy(stream);
-  for (void* p : {static_cast<void*>(dPtrL), static_cast<void*>(dColL), static_cast<void*>(dPtrU),
-                  static_cast<void*>(dColU), static_cast<void*>(dL), static_cast<void*>(dU), static_cast<void*>(dD),
-                  static_cast<void*>(dVec), static_cast<void*>(dLevelIdx), static_cast<void*>(dProd),
-                  static_cast<void*>(dWork), static_cast<void*>(dRecL), static_cast<void*>(dRecU),
-                  static_cast<void*>(dSlots)})
-    cudaFree(p);
   return res;
 }
 
