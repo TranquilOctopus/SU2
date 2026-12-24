@@ -53,6 +53,7 @@
 #include "../../SU2_CFD/include/solvers/CFlowStateDevice.hpp"
 #include "../../SU2_CFD/include/solvers/CIncNSSolver.hpp"
 #include "block_diff.hpp"
+#include "device_copy.hpp"
 
 /*============================================================================================================
  * The kernels do what the host code does, with the same operations in the same order, so the results agree up to the
@@ -65,26 +66,6 @@
 namespace {
 
 constexpr double kTolerance = 1e-12;
-
-template <class T>
-struct Dev {
-  T* ptr = nullptr;
-  size_t n = 0;
-  explicit Dev(size_t count) : n(count) {
-    REQUIRE(cudaMalloc(&ptr, std::max<size_t>(n, 1) * sizeof(T)) == cudaSuccess);
-  }
-  Dev(const std::vector<T>& host) : Dev(host.size()) { Up(host); }
-  ~Dev() { cudaFree(ptr); }
-  Dev(const Dev&) = delete;
-  void Up(const std::vector<T>& host) {
-    REQUIRE(cudaMemcpy(ptr, host.data(), n * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
-  }
-  std::vector<T> Down() const {
-    std::vector<T> host(n);
-    REQUIRE(cudaMemcpy(host.data(), ptr, n * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
-    return host;
-  }
-};
 
 double RelDiff(double a, double b) { return std::fabs(a - b) / std::max({std::fabs(a), std::fabs(b), 1e-300}); }
 
@@ -343,19 +324,19 @@ void RunState(const Case& c, unsigned seed) {
   REQUIRE(state.GetNPrim() == nPrim);
   if (setup.turbulent) state.SetTurbulenceInputs(muT.data(), nullptr);
 
-  Dev<double> dSol(solution0), dOld(solutionOld), dPrim(primitives0), dVel2(nPoint);
-  CHECK(state.ComputePrimitives(dSol.ptr, dOld.ptr, dPrim.ptr, dVel2.ptr) == p.config->GetNonphysical_Points());
+  DeviceCopy<double> dSol(solution0), dOld(solutionOld), dPrim(primitives0), dVel2(nPoint);
+  CHECK(state.ComputePrimitives(dSol.get(), dOld.get(), dPrim.get(), dVel2.get()) == p.config->GetNonphysical_Points());
 
-  const double maxVel2 = state.MaxVelocity2(dVel2.ptr);
+  const double maxVel2 = state.MaxVelocity2(dVel2.get());
   CHECK(RelDiff(std::max(1e-10, maxVel2), p.config->GetMax_Vel2()) <= kTolerance);
-  state.SetBetaInc2(dPrim.ptr, std::max(4.1, p.config->GetBeta_Factor()) * std::max(1e-10, maxVel2));
-  const auto range = state.ComputePressureRange(dPrim.ptr);
+  state.SetBetaInc2(dPrim.get(), std::max(4.1, p.config->GetBeta_Factor()) * std::max(1e-10, maxVel2));
+  const auto range = state.ComputePressureRange(dPrim.get());
   CHECK(range.min == p.config->GetRangePressure(0));
   CHECK(range.max == p.config->GetRangePressure(1));
 
-  const double worstPrim = MaxRelDiff(dPrim.Down(), hostPrim);
-  const double worstSol = MaxRelDiff(dSol.Down(), hostSolution);
-  const double worstVel2 = MaxRelDiff(dVel2.Down(), hostVel2);
+  const double worstPrim = MaxRelDiff(dPrim.Download(), hostPrim);
+  const double worstSol = MaxRelDiff(dSol.Download(), hostSolution);
+  const double worstVel2 = MaxRelDiff(dVel2.Download(), hostVel2);
   CHECK(worstPrim <= kTolerance);
   CHECK(worstSol <= kTolerance);
   CHECK(worstVel2 <= kTolerance);
@@ -367,7 +348,7 @@ void RunState(const Case& c, unsigned seed) {
   for (size_t i = 0; i < nPointDomain; ++i) hostDt[i] = p.nodes->GetDelta_Time(i);
   const std::vector<double> cfl(p.nodes->GetLocalCFLData(), p.nodes->GetLocalCFLData() + nPoint);
 
-  const auto dtRange = state.ComputeTimeStep(dSol.ptr, dPrim.ptr, cfl.data());
+  const auto dtRange = state.ComputeTimeStep(dSol.get(), dPrim.get(), cfl.data());
   std::vector<double> dt(nPoint);
   state.DownloadDeltaTime(dt.data(), nPointDomain);
   dt.resize(nPointDomain);
@@ -395,9 +376,9 @@ void RunState(const Case& c, unsigned seed) {
     p.solver->Source_Residual(p.geometry, p.test.solver, numerics.data(), p.config, MESH_0);
     const auto expected = Copy(p.solver->LinSysRes, nPoint * nVar);
     CHECK(expected != residual);
-    Dev<double> dRes(residual);
-    state.AddSourceResidual(dSol.ptr, dPrim.ptr, dRes.ptr);
-    worstSource = MaxRelDiff(dRes.Down(), expected);
+    DeviceCopy<double> dRes(residual);
+    state.AddSourceResidual(dSol.get(), dPrim.get(), dRes.get());
+    worstSource = MaxRelDiff(dRes.Download(), expected);
     CHECK(worstSource <= kTolerance);
   }
 
@@ -421,7 +402,7 @@ void RunState(const Case& c, unsigned seed) {
   /*--- Second pass with a truncation error of the multigrid, as on the coarse grids. ---*/
   std::vector<double> truncError(nPoint * nVar);
   for (auto& x : truncError) x = (uni(gen) - 0.5) * std::pow(10.0, 3.0 * uni(gen));
-  Dev<double> dTrunc(truncError);
+  DeviceCopy<double> dTrunc(truncError);
 
   for (const bool withTrunc : {false, true}) {
     for (size_t i = 0; i < nPoint; ++i) {
@@ -430,7 +411,7 @@ void RunState(const Case& c, unsigned seed) {
         p.nodes->GetResTruncError(i)[v] = withTrunc ? truncError[i * nVar + v] : 0.0;
       }
     }
-    double* trunc = withTrunc ? dTrunc.ptr : nullptr;
+    double* trunc = withTrunc ? dTrunc.get() : nullptr;
 
     if (implicit) {
       /*--- Vol/dt times the preconditioner added to the diagonal blocks (the identity where there is no time step). ---*/
@@ -443,11 +424,11 @@ void RunState(const Case& c, unsigned seed) {
       }
       p.solver->PrepareImplicitIteration(p.geometry, p.test.solver, p.config);
 
-      Dev<su2mixedfloat> dDiag(diagonal);
-      Dev<double> dRes(residual), dInc(std::vector<double>(nPoint * nVar, 7.0));
-      const auto norms = state.PrepareImplicitSystem(dDiag.ptr, dRes.ptr, dInc.ptr, trunc, dPrim.ptr);
+      DeviceCopy<su2mixedfloat> dDiag(diagonal);
+      DeviceCopy<double> dRes(residual), dInc(std::vector<double>(nPoint * nVar, 7.0));
+      const auto norms = state.PrepareImplicitSystem(dDiag.get(), dRes.get(), dInc.get(), trunc, dPrim.get());
 
-      const auto diagOut = dDiag.Down();
+      const auto diagOut = dDiag.Download();
       std::vector<double> diag(diagOut.begin(), diagOut.begin() + nPointDomain * nVar * nVar), hostDiag(diag.size());
       for (size_t i = 0; i < nPointDomain; ++i) {
         const auto* block = p.solver->Jacobian.GetBlock(i, i);
@@ -456,8 +437,8 @@ void RunState(const Case& c, unsigned seed) {
       /*--- Each entry is compared relative to the largest one of the block (float blocks in mixed precision). ---*/
       worstDiag = BlockRelDiff(diag, hostDiag, nVar * nVar);
       CHECK(worstDiag <= (sizeof(su2mixedfloat) == sizeof(double) ? kTolerance : 1e-6));
-      auto rhs = dRes.Down();
-      const auto inc = dInc.Down();
+      auto rhs = dRes.Download();
+      const auto inc = dInc.Download();
       CHECK(std::all_of(inc.begin(), inc.end(), [](double x) { return x == 0.0; }));
       for (size_t k = nPointDomain * nVar; k < nPoint * nVar; ++k) CHECK(rhs[k] == 0.0);
       rhs.resize(nPointDomain * nVar);
@@ -471,9 +452,9 @@ void RunState(const Case& c, unsigned seed) {
       for (size_t i = 0; i < nPoint; ++i)
         for (size_t v = 0; v < nVar; ++v) p.solver->LinSysSol(i, v) = increment[i * nVar + v];
       p.solver->CompleteImplicitIteration(p.geometry, p.test.solver, p.config);
-      Dev<double> dIncrement(increment);
-      state.UpdateSolution(dSol.ptr, dOld.ptr, dIncrement.ptr);
-      worstUpdate = MaxRelDiff(dSol.Down(), Copy(p.nodes->GetSolution()));
+      DeviceCopy<double> dIncrement(increment);
+      state.UpdateSolution(dSol.get(), dOld.get(), dIncrement.get());
+      worstUpdate = MaxRelDiff(dSol.Download(), Copy(p.nodes->GetSolution()));
       CHECK(worstUpdate <= kTolerance);
     } else {
       /*--- Explicit update with the inverse preconditioner, the stages of the Runge-Kutta scheme of the host. The old
@@ -488,12 +469,12 @@ void RunState(const Case& c, unsigned seed) {
         } else {
           p.solver->ExplicitEuler_Iteration(p.geometry, p.test.solver, p.config);
         }
-        Dev<double> dRes(residual);
+        DeviceCopy<double> dRes(residual);
         const double alpha = rk ? p.config->Get_Alpha_RKStep(iStage) : 1.0;
-        const auto norms = state.ExplicitUpdate(dSol.ptr, dOld.ptr, dRes.ptr, alpha, trunc, dPrim.ptr);
-        CHECK(dRes.Down() == residual);
+        const auto norms = state.ExplicitUpdate(dSol.get(), dOld.get(), dRes.get(), alpha, trunc, dPrim.get());
+        CHECK(dRes.Download() == residual);
         /*--- The preconditioner adds terms that cancel: relative to the largest variable of the point. ---*/
-        worstUpdate = std::max(worstUpdate, BlockRelDiff(dSol.Down(), Copy(p.nodes->GetSolution()), nVar));
+        worstUpdate = std::max(worstUpdate, BlockRelDiff(dSol.Download(), Copy(p.nodes->GetSolution()), nVar));
         compareNorms(norms);
       }
       CHECK(worstUpdate <= kTolerance);
@@ -650,16 +631,16 @@ void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
   REQUIRE(device.NumColors() > 3);
 
   /*--- Poisoned targets, to prove that the kernel clears them. ---*/
-  Dev<double> dRes(std::vector<double>(nPoint * nVar, 7.0));
-  Dev<su2mixedfloat> dDiag(std::vector<su2mixedfloat>(nPoint * blk, 7.0f));
-  Dev<su2mixedfloat> dLower(std::vector<su2mixedfloat>(nEdge * blk, 7.0f));
-  Dev<su2mixedfloat> dUpper(std::vector<su2mixedfloat>(nEdge * blk, 7.0f));
-  ef_device::AssemblyTargets targets{dRes.ptr, dDiag.ptr, dLower.ptr, dUpper.ptr, nEdge, nEdge};
+  DeviceCopy<double> dRes(std::vector<double>(nPoint * nVar, 7.0));
+  DeviceCopy<su2mixedfloat> dDiag(std::vector<su2mixedfloat>(nPoint * blk, 7.0f));
+  DeviceCopy<su2mixedfloat> dLower(std::vector<su2mixedfloat>(nEdge * blk, 7.0f));
+  DeviceCopy<su2mixedfloat> dUpper(std::vector<su2mixedfloat>(nEdge * blk, 7.0f));
+  ef_device::AssemblyTargets targets{dRes.get(), dDiag.get(), dLower.get(), dUpper.get(), nEdge, nEdge};
   std::vector<double> massFlux(nEdge, 0.0);
   REQUIRE(device.ComputeInc(setup, implicit, ramp, ef::FlowView(), view, targets, ef_device::ClearMode::ALL,
                             massFlux.data()));
 
-  const double worstRes = BlockRelDiff(dRes.Down(), hostRes, nVar);
+  const double worstRes = BlockRelDiff(dRes.Download(), hostRes, nVar);
   CHECK(worstRes <= kTolerance);
   CHECK(devCounter == hostCounter);
   if (setup.muscl && setup.energy) {
@@ -686,7 +667,8 @@ void RunEdges(const Case& c, unsigned seed, bool coincidentPoints = false) {
   double worstDiag = 0.0, worstOff = 0.0;
   if (implicit) {
     auto toDouble = [](const std::vector<su2mixedfloat>& x) { return std::vector<double>(x.begin(), x.end()); };
-    const auto diag = toDouble(dDiag.Down()), lower = toDouble(dLower.Down()), upper = toDouble(dUpper.Down());
+    const auto diag = toDouble(dDiag.Download());
+    const auto lower = toDouble(dLower.Download()), upper = toDouble(dUpper.Download());
     std::vector<double> hostDiag(diag.size()), hostLower(lower.size()), hostUpper(upper.size());
     for (size_t i = 0; i < nPoint; ++i) {
       const auto* block = p.solver->Jacobian.GetBlock(i, i);
@@ -825,8 +807,8 @@ void RunCenteredData(const Case& c, unsigned seed) {
 
   p.solver->Preprocessing(p.geometry, p.test.solver, p.config, MESH_0, NO_RK_ITER, RUNTIME_FLOW_SYS, false);
 
-  Dev<double> dSol(Copy(p.nodes->GetSolution())), dPrim(primBefore);
-  state.ComputeSpectralRadius(dPrim.ptr);
+  DeviceCopy<double> dSol(Copy(p.nodes->GetSolution())), dPrim(primBefore);
+  state.ComputeSpectralRadius(dPrim.get());
   auto download = [&](const double* ptr, size_t n) {
     std::vector<double> host(n);
     REQUIRE(cudaMemcpy(host.data(), ptr, n * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
@@ -840,8 +822,8 @@ void RunCenteredData(const Case& c, unsigned seed) {
   double worstSensor = 0.0, worstLaplacian = 0.0;
   if (p.config->GetKind_Centered_Flow() != CENTERED::LAX) {
     /*--- The primitives of the second evaluation (same density). ---*/
-    Dev<double> dNew(Copy(p.nodes->GetPrimitive()));
-    state.ComputeSensorAndLaplacian(dSol.ptr, dNew.ptr);
+    DeviceCopy<double> dNew(Copy(p.nodes->GetPrimitive()));
+    state.ComputeSensorAndLaplacian(dSol.get(), dNew.get());
     for (size_t i = 0; i < nPointDomain; ++i) {
       sensor[i] = p.nodes->GetSensor()(i);
       for (size_t v = 0; v < nVar; ++v) laplacian[i * nVar + v] = p.nodes->GetUndivided_Laplacian()(i, v);

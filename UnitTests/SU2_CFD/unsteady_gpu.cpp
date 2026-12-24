@@ -48,27 +48,11 @@
 #include "../../SU2_CFD/include/solvers/CIncNSSolver.hpp"
 #include "../../SU2_CFD/include/solvers/CTurbSADevice.hpp"
 #include "../../SU2_CFD/include/solvers/CTurbSSTDevice.hpp"
+#include "device_copy.hpp"
 
 namespace {
 
 constexpr double kTolerance = 1e-12;
-
-template <class T>
-struct Dev {
-  T* ptr = nullptr;
-  size_t n = 0;
-  explicit Dev(const std::vector<T>& host) : n(host.size()) {
-    REQUIRE(cudaMalloc(&ptr, std::max<size_t>(n, 1) * sizeof(T)) == cudaSuccess);
-    REQUIRE(cudaMemcpy(ptr, host.data(), n * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
-  }
-  ~Dev() { cudaFree(ptr); }
-  Dev(const Dev&) = delete;
-  std::vector<T> Down() const {
-    std::vector<T> host(n);
-    REQUIRE(cudaMemcpy(host.data(), ptr, n * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
-    return host;
-  }
-};
 
 std::vector<double> Download(const double* ptr, size_t n) {
   std::vector<double> host(n);
@@ -205,24 +189,24 @@ void RunDualTime(const FlowCase& c, unsigned seed) {
   const size_t nPrim = nodes->GetPrimitive().cols();
   const std::vector<double> solution(nodes->GetSolution().data(), nodes->GetSolution().data() + nPoint * nVar);
   const std::vector<double> primitives(nodes->GetPrimitive().data(), nodes->GetPrimitive().data() + nPoint * nPrim);
-  Dev<double> dSol(solution), dPrim(primitives), dRes(residual);
-  Dev<su2mixedfloat> dDiag(diagonal0);
+  DeviceCopy<double> dSol(solution), dPrim(primitives), dRes(residual);
+  DeviceCopy<su2mixedfloat> dDiag(diagonal0);
 
   state.UploadTimeLevels(solutionN.data(), c.secondOrder ? solutionN1.data() : nullptr,
                          densityN.empty() ? nullptr : densityN.data(), densityN1.empty() ? nullptr : densityN1.data());
   CHECK(state.TimeLevelsCurrent());
-  state.AddDualTimeSource(dSol.ptr, dPrim.ptr, config.GetDelta_UnstTimeND(), dRes.ptr,
-                          c.implicit ? dDiag.ptr : nullptr);
+  state.AddDualTimeSource(dSol.get(), dPrim.get(), config.GetDelta_UnstTimeND(), dRes.get(),
+                          c.implicit ? dDiag.get() : nullptr);
 
   std::vector<double> expected(nPoint * nVar);
   for (size_t i = 0; i < nPoint; ++i)
     for (size_t v = 0; v < nVar; ++v) expected[i * nVar + v] = solver->LinSysRes(i, v);
   CHECK(expected != residual);
-  const double worstRes = Difference(dRes.Down(), expected);
+  const double worstRes = Difference(dRes.Download(), expected);
   CHECK(worstRes <= kTolerance);
 
   double worstDiag = 0.0;
-  const auto diagOut = dDiag.Down();
+  const auto diagOut = dDiag.Download();
   std::vector<double> device(diagOut.begin(), diagOut.end()), host(diagOut.size());
   if (c.implicit) {
     for (size_t i = 0; i < nPoint; ++i) {
@@ -283,8 +267,8 @@ void RunTimeStep(unsigned nDim, bool timeStepping, unsigned seed) {
   const auto setup = solver->BuildDeviceFlowSetup(&config);
   std::vector<uint8_t> physBoundary(nPoint, 0);
   flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
-  Dev<double> dSol(solution), dPrim(primitives);
-  const auto range = state.ComputeTimeStep(dSol.ptr, dPrim.ptr, cfl.data());
+  DeviceCopy<double> dSol(solution), dPrim(primitives);
+  const auto range = state.ComputeTimeStep(dSol.get(), dPrim.get(), cfl.data());
   auto deviceDt = [&]() {
     std::vector<double> dt(nPoint);
     state.DownloadDeltaTime(dt.data(), nPointDomain);
@@ -364,18 +348,18 @@ void RunScalarDualTime(Device& device, CGeometry& geometry, CConfig& config, CSo
   device.UploadTimeLevels(solutionN.data(), secondOrder ? solutionN1.data() : nullptr);
   CHECK(device.TimeLevelsCurrent());
 
-  Dev<double> dRes(residual), dDensity(density), dN(densityN), dN1(densityN1);
-  Dev<su2mixedfloat> dDiag(std::vector<su2mixedfloat>(nPoint * nVar * nVar, 0));
+  DeviceCopy<double> dRes(residual), dDensity(density), dN(densityN), dN1(densityN1);
+  DeviceCopy<su2mixedfloat> dDiag(std::vector<su2mixedfloat>(nPoint * nVar * nVar, 0));
   turb_gpu::DualTimeInputs inputs;
   inputs.boundedScalar = bounded;
   inputs.timeStep = config.GetDelta_UnstTimeND();
   if (sst) {
-    inputs.density = dDensity.ptr;
-    inputs.densityN = dN.ptr;
-    inputs.densityN1 = dN1.ptr;
+    inputs.density = dDensity.get();
+    inputs.densityN = dN.get();
+    inputs.densityN1 = dN1.get();
     inputs.historyStride = nFlow;
   }
-  ef_device::AssemblyTargets targets{dRes.ptr, dDiag.ptr, nullptr, nullptr, 0, 0};
+  ef_device::AssemblyTargets targets{dRes.get(), dDiag.get(), nullptr, nullptr, 0, 0};
   device.AddDualTimeSource(inputs, targets);
 
   std::vector<double> expected(nPoint * nVar), hostDiag(nPoint * nVar * nVar);
@@ -385,8 +369,8 @@ void RunScalarDualTime(Device& device, CGeometry& geometry, CConfig& config, CSo
     for (size_t k = 0; k < nVar * nVar; ++k) hostDiag[i * nVar * nVar + k] = block[k];
   }
   CHECK(expected != residual);
-  const double worstRes = Difference(dRes.Down(), expected);
-  const auto diag = dDiag.Down();
+  const double worstRes = Difference(dRes.Download(), expected);
+  const auto diag = dDiag.Download();
   const double worstDiag = Difference(std::vector<double>(diag.begin(), diag.end()), hostDiag);
   CHECK(worstRes <= kTolerance);
   CHECK(worstDiag <= (sizeof(su2mixedfloat) == sizeof(double) ? kTolerance : 1e-6));

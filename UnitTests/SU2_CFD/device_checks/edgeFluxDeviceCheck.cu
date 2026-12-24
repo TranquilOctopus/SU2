@@ -40,6 +40,7 @@
 #include "../../../SU2_CFD/include/numerics_simd/device/convection/upwind_flux.hpp"
 #include "../../../SU2_CFD/include/numerics_simd/device/convection/centered_flux.hpp"
 #include "../../../SU2_CFD/include/numerics_simd/device/diffusion/viscous_terms.hpp"
+#include "deviceArray.hpp"
 
 namespace ef_device {
 namespace {
@@ -77,28 +78,6 @@ __global__ void EdgeFluxKernel(ef::FlowParams params, bool implicit, double umus
     }
   }
 }
-
-/*--- Device copy of an array of the host, released at the end of the scope. ---*/
-template <class T>
-class DeviceArray {
-  T* ptr_ = nullptr;
-  size_t n_ = 0;
-
- public:
-  DeviceArray(const T* host, size_t n) : n_(n) {
-    if (host == nullptr || n == 0) return;
-    gpuErrChk(cudaMalloc(&ptr_, n * sizeof(T)));
-    gpuErrChk(cudaMemcpy(ptr_, host, n * sizeof(T), cudaMemcpyHostToDevice));
-  }
-  ~DeviceArray() { cudaFree(ptr_); }
-  DeviceArray(const DeviceArray&) = delete;
-  DeviceArray& operator=(const DeviceArray&) = delete;
-
-  T* get() const { return ptr_; }
-  void ToHost(T* host) const {
-    if (ptr_ != nullptr) gpuErrChk(cudaMemcpy(host, ptr_, n_ * sizeof(T), cudaMemcpyDeviceToHost));
-  }
-};
 
 template <size_t nDim, class Flux, class Terms, bool Upwind>
 void Launch(const ef::FlowParams& params, bool implicit, double umusclRamp, const ef::FlowView& dView, size_t nEdge,

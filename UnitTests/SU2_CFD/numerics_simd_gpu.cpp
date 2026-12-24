@@ -58,6 +58,7 @@
 #include "device_checks/edgeFluxDeviceCheck.hpp"
 #include "../../SU2_CFD/include/numerics_simd/device/computeEdgeFluxesGPU.hpp"
 #include "block_diff.hpp"
+#include "device_copy.hpp"
 
 /*============================================================================================================
  * Compressible flow edge fluxes and Jacobians: SIMD (CPU) against one edge per thread (GPU).
@@ -438,27 +439,6 @@ void CheckAll() {
  *     colour by colour. The edge values differ from the device ones as in (1), and the sums of the cancelling terms
  *     are compared relative to the largest entry of the whole array.
  *============================================================================================================*/
-
-template <class T>
-class DeviceCopy {
-  T* ptr_ = nullptr;
-  size_t n_ = 0;
-
- public:
-  explicit DeviceCopy(const std::vector<T>& host) : n_(host.size()) {
-    REQUIRE(cudaMalloc(&ptr_, std::max<size_t>(1, n_) * sizeof(T)) == cudaSuccess);
-    REQUIRE(cudaMemcpy(ptr_, host.data(), n_ * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
-  }
-  ~DeviceCopy() { cudaFree(ptr_); }
-  DeviceCopy(const DeviceCopy&) = delete;
-  DeviceCopy& operator=(const DeviceCopy&) = delete;
-  T* get() const { return ptr_; }
-  std::vector<T> Download() const {
-    std::vector<T> host(n_);
-    REQUIRE(cudaMemcpy(host.data(), ptr_, n_ * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
-    return host;
-  }
-};
 
 /*--- Constants of the kernel of the device, from those of the host test. ---*/
 ef::EdgeKernelSetup MakeSetup(size_t nDim, ef::FluxScheme scheme, bool viscous, const ef::FlowParams& p) {

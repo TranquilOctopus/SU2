@@ -42,6 +42,7 @@
 #include "catch.hpp"
 #include "../UnitQuadTestCase.hpp"
 #include "../../SU2_CFD/include/solvers/CFlowStateDevice.hpp"
+#include "device_copy.hpp"
 
 /*============================================================================================================
  * The kernels do what the host code of CNSVariable::SetPrimVar, CFVMFlowSolverBase::SetTime_Step_impl,
@@ -55,24 +56,6 @@
 namespace {
 
 constexpr double kTolerance = 1e-12;
-
-template <class T>
-struct Dev {
-  T* ptr = nullptr;
-  size_t n = 0;
-  explicit Dev(size_t count) : n(count) { REQUIRE(cudaMalloc(&ptr, std::max<size_t>(n, 1) * sizeof(T)) == cudaSuccess); }
-  Dev(const std::vector<T>& host) : Dev(host.size()) { Up(host); }
-  ~Dev() { cudaFree(ptr); }
-  Dev(const Dev&) = delete;
-  void Up(const std::vector<T>& host) {
-    REQUIRE(cudaMemcpy(ptr, host.data(), n * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
-  }
-  std::vector<T> Down() const {
-    std::vector<T> host(n);
-    REQUIRE(cudaMemcpy(host.data(), ptr, n * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
-    return host;
-  }
-};
 
 double RelDiff(double a, double b) { return std::fabs(a - b) / std::max({std::fabs(a), std::fabs(b), 1e-300}); }
 
@@ -152,13 +135,13 @@ void RunStateComparison(unsigned nDim, const char* viscosity, unsigned seed) {
   for (size_t i = 0; i < nPoint; ++i) physBoundary[i] = geometry.nodes->GetPhysicalBoundary(i);
   flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
 
-  Dev<double> dSol(solution0), dOld(solutionOld), dPrim(nPoint * nPrim), dVel2(nPoint);
-  const auto devNonPhysical = state.ComputePrimitives(dSol.ptr, dOld.ptr, dPrim.ptr, dVel2.ptr);
+  DeviceCopy<double> dSol(solution0), dOld(solutionOld), dPrim(nPoint * nPrim), dVel2(nPoint);
+  const auto devNonPhysical = state.ComputePrimitives(dSol.get(), dOld.get(), dPrim.get(), dVel2.get());
   CHECK(devNonPhysical == hostNonPhysical);
 
-  const auto prim = dPrim.Down();
-  const auto sol = dSol.Down();
-  const auto vel2 = dVel2.Down();
+  const auto prim = dPrim.Download();
+  const auto sol = dSol.Download();
+  const auto vel2 = dVel2.Download();
   double worstPrim = 0.0, worstSol = 0.0, worstVel2 = 0.0;
   for (size_t k = 0; k < nPoint * nPrim; ++k) worstPrim = std::max(worstPrim, RelDiff(prim[k], hostPrim[k]));
   for (size_t k = 0; k < nPoint * nVar; ++k) worstSol = std::max(worstSol, RelDiff(sol[k], hostSolution[k]));
@@ -169,7 +152,7 @@ void RunStateComparison(unsigned nDim, const char* viscosity, unsigned seed) {
   CHECK(worstVel2 <= kTolerance);
 
   /*--- Time step. ---*/
-  const auto range = state.ComputeTimeStep(dSol.ptr, dPrim.ptr, cfl.data());
+  const auto range = state.ComputeTimeStep(dSol.get(), dPrim.get(), cfl.data());
   std::vector<double> dt(nPoint);
   state.DownloadDeltaTime(dt.data(), nPointDomain);
   double worstDt = 0.0;
@@ -188,12 +171,12 @@ void RunStateComparison(unsigned nDim, const char* viscosity, unsigned seed) {
   size_t planted = nPointDomain / 2;
   while (planted % 7 == 3) ++planted;  // not a point without time step
   res[planted * nVar + 1] = 1e9;       // a clear maximum
-  Dev<double> dDiag(diag), dRes(res), dInc(nPoint * nVar);
+  DeviceCopy<double> dDiag(diag), dRes(res), dInc(nPoint * nVar);
   std::vector<double> garbage(nPoint * nVar, 7.0);
   dInc.Up(garbage);
-  const auto norms = state.PrepareImplicitSystem(dDiag.ptr, dRes.ptr, dInc.ptr);
+  const auto norms = state.PrepareImplicitSystem(dDiag.get(), dRes.get(), dInc.get());
 
-  const auto diagOut = dDiag.Down(), rhs = dRes.Down(), inc = dInc.Down();
+  const auto diagOut = dDiag.Download(), rhs = dRes.Download(), inc = dInc.Download();
   std::vector<double> expSum(nVar, 0.0), expMax(nVar, 0.0);
   std::vector<size_t> expPoint(nVar, 0);
   double worstDiag = 0.0;
@@ -248,9 +231,9 @@ void RunStateComparison(unsigned nDim, const char* viscosity, unsigned seed) {
     for (size_t v = 0; v < nVar; ++v) increment[i * nVar + v] = scale * (uni(gen) - 0.5) * (v == nVar - 1 ? 3.0 : 1.0);
   }
   for (size_t v = 0; v < nVar; ++v) increment[7 * nVar + v] = -1e3 * sol[7 * nVar + v];  // below the threshold: zero
-  Dev<double> dInc2(increment);
-  state.UpdateSolution(dSol.ptr, dOld.ptr, dInc2.ptr);
-  const auto updated = dSol.Down();
+  DeviceCopy<double> dInc2(increment);
+  state.UpdateSolution(dSol.get(), dOld.get(), dInc2.get());
+  const auto updated = dSol.Download();
 
   const double allowable = config.GetMaxUpdateFractionFlow();
   double worstUpdate = 0.0;
@@ -286,10 +269,10 @@ void RunStateComparison(unsigned nDim, const char* viscosity, unsigned seed) {
     std::vector<double> stageRes(nPoint * nVar);
     for (auto& x : stageRes) x = (uni(gen) - 0.5) * std::pow(10.0, 3.0 * uni(gen));
     stageRes[planted * nVar + 2] = -1e9;  // a clear maximum
-    Dev<double> dSolE(solution0), dOldE(solutionOld), dResE(stageRes);
-    const auto stageNorms = state.ExplicitUpdate(dSolE.ptr, dOldE.ptr, dResE.ptr, alpha);
-    const auto stageSol = dSolE.Down();
-    CHECK(dResE.Down() == stageRes);  // the residual is not modified
+    DeviceCopy<double> dSolE(solution0), dOldE(solutionOld), dResE(stageRes);
+    const auto stageNorms = state.ExplicitUpdate(dSolE.get(), dOldE.get(), dResE.get(), alpha);
+    const auto stageSol = dSolE.Download();
+    CHECK(dResE.Download() == stageRes);  // the residual is not modified
 
     double worstStage = 0.0;
     std::vector<double> sumE(nVar, 0.0), maxE(nVar, 0.0);
@@ -362,18 +345,18 @@ void RunDissipationData(unsigned nDim, const char* scheme, bool lambda, bool sen
   for (size_t i = 0; i < nPoint; ++i) physBoundary[i] = geometry.nodes->GetPhysicalBoundary(i);
   flow_gpu::CFlowStateDevice state(geometry.GetDevice(&config), setup, physBoundary, {}, {}, {});
 
-  Dev<double> dSol(solution), dOld(solution), dPrim(nPoint * nPrim), dVel2(nPoint);
-  CHECK(state.ComputePrimitives(dSol.ptr, dOld.ptr, dPrim.ptr, dVel2.ptr) == 0);
+  DeviceCopy<double> dSol(solution), dOld(solution), dPrim(nPoint * nPrim), dVel2(nPoint);
+  CHECK(state.ComputePrimitives(dSol.get(), dOld.get(), dPrim.get(), dVel2.get()) == 0);
 
   double worstLambda = 0.0, worstSensor = 0.0, worstLaplacian = 0.0, largestSensor = 0.0;
   if (lambda) {
-    state.ComputeSpectralRadius(dPrim.ptr);
+    state.ComputeSpectralRadius(dPrim.get());
     std::vector<double> lam(nPoint);
     REQUIRE(cudaMemcpy(lam.data(), state.Lambda(), nPoint * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
     for (size_t i = 0; i < nPointDomain; ++i) worstLambda = std::max(worstLambda, RelDiff(lam[i], nodes->GetLambda(i)));
   }
   if (sensor) {
-    state.ComputeSensor(dPrim.ptr, msw);
+    state.ComputeSensor(dPrim.get(), msw);
     std::vector<double> sens(nPoint);
     REQUIRE(cudaMemcpy(sens.data(), state.Sensor(), nPoint * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess);
     for (size_t i = 0; i < nPointDomain; ++i) {
@@ -383,7 +366,7 @@ void RunDissipationData(unsigned nDim, const char* scheme, bool lambda, bool sen
     CHECK(largestSensor > 0.0);
   }
   if (laplacian) {
-    state.ComputeLaplacian(dSol.ptr, dPrim.ptr);
+    state.ComputeLaplacian(dSol.get(), dPrim.get());
     std::vector<double> lap(nPoint * nVar);
     REQUIRE(cudaMemcpy(lap.data(), state.Laplacian(), nPoint * nVar * sizeof(double), cudaMemcpyDeviceToHost) ==
             cudaSuccess);
@@ -460,7 +443,7 @@ void RunCFLAdaption(unsigned seed) {
     REQUIRE(cudaMemcpy(state.UnderRelaxation(), relaxFlow.data(), nPoint * sizeof(double), cudaMemcpyHostToDevice) ==
             cudaSuccess);
     const double* dRelaxTurb = turbulent ? state.UploadTurbulenceRelaxation(relaxTurb.data()) : nullptr;
-    Dev<double> dTurbCFL(std::vector<double>(nPoint, -1.0)), dTurbFlowCFL(std::vector<double>(nPoint, -1.0));
+    DeviceCopy<double> dTurbCFL(std::vector<double>(nPoint, -1.0)), dTurbFlowCFL(std::vector<double>(nPoint, -1.0));
 
     std::vector<double> expected = cfl;
     auto adaptOnHost = [&](flow_gpu::CFLRange& range) {
@@ -496,13 +479,13 @@ void RunCFLAdaption(unsigned seed) {
     flow_gpu::CFLRange expRange;
 
     /*--- Twice with the same host array: the second call starts from the device values. ---*/
-    state.AdaptLocalCFL(cfl.data(), rule, dRelaxTurb, turbReduction, dTurbCFL.ptr, dTurbFlowCFL.ptr);
+    state.AdaptLocalCFL(cfl.data(), rule, dRelaxTurb, turbReduction, dTurbCFL.get(), dTurbFlowCFL.get());
     adaptOnHost(expRange);
-    const auto range = state.AdaptLocalCFL(cfl.data(), rule, dRelaxTurb, turbReduction, dTurbCFL.ptr,
-                                           dTurbFlowCFL.ptr);
+    const auto range = state.AdaptLocalCFL(cfl.data(), rule, dRelaxTurb, turbReduction, dTurbCFL.get(),
+                                           dTurbFlowCFL.get());
     adaptOnHost(expRange);
     compare(range, expRange);
-    const auto turbCFL = dTurbCFL.Down(), turbFlowCFL = dTurbFlowCFL.Down();
+    const auto turbCFL = dTurbCFL.Download(), turbFlowCFL = dTurbFlowCFL.Download();
     for (size_t i = 0; i < nPoint; ++i) {
       CHECK(turbCFL[i] == (i < nPointDomain ? expected[i] * turbReduction : -1.0));
       CHECK(turbFlowCFL[i] == (i < nPointDomain ? expected[i] : -1.0));

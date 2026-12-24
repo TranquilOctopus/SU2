@@ -44,6 +44,7 @@
 #include "../../../SU2_CFD/include/numerics/turbulent/turb_sources.hpp"
 #include "../../../SU2_CFD/include/variables/CEulerVariable.hpp"
 #include "../../../SU2_CFD/include/variables/CIncEulerVariable.hpp"
+#include "deviceArray.hpp"
 
 namespace sa_device {
 namespace {
@@ -51,33 +52,6 @@ namespace {
 constexpr int BLOCK_SIZE = 128;
 
 inline unsigned NumBlocks(size_t n) { return static_cast<unsigned>((n + BLOCK_SIZE - 1) / BLOCK_SIZE); }
-
-/*--- Device copy of an array of the host, released at the end of the scope. ---*/
-template <class T>
-class DeviceArray {
-  T* ptr_ = nullptr;
-  size_t n_ = 0;
-
- public:
-  DeviceArray(const T* host, size_t n) : n_(n) {
-    if (host == nullptr || n == 0) return;
-    gpuErrChk(cudaMalloc(&ptr_, n * sizeof(T)));
-    gpuErrChk(cudaMemcpy(ptr_, host, n * sizeof(T), cudaMemcpyHostToDevice));
-  }
-  explicit DeviceArray(size_t n) : n_(n) {
-    if (n == 0) return;
-    gpuErrChk(cudaMalloc(&ptr_, n * sizeof(T)));
-    gpuErrChk(cudaMemset(ptr_, 0, n * sizeof(T)));
-  }
-  ~DeviceArray() { cudaFree(ptr_); }
-  DeviceArray(const DeviceArray&) = delete;
-  DeviceArray& operator=(const DeviceArray&) = delete;
-
-  T* get() const { return ptr_; }
-  void ToHost(T* host) const {
-    if (ptr_ != nullptr) gpuErrChk(cudaMemcpy(host, ptr_, n_ * sizeof(T), cudaMemcpyDeviceToHost));
-  }
-};
 
 /*============================================================================================================
  * Edge flux.

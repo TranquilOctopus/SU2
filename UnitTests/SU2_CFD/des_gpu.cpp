@@ -47,22 +47,12 @@
 #include "../../SU2_CFD/include/solvers/CFlowStateDevice.hpp"
 #include "../../SU2_CFD/include/solvers/CTurbSADevice.hpp"
 #include "../../SU2_CFD/include/variables/CNSVariable.hpp"
+#include "device_copy.hpp"
 
 namespace {
 
 /*--- The host is compiled with -ffast-math and the device with fused multiply-adds: round-off differences. ---*/
 constexpr double kTolerance = 1e-12;
-
-struct Dev {
-  double* ptr = nullptr;
-  size_t n = 0;
-  explicit Dev(const std::vector<double>& host) : n(host.size()) {
-    REQUIRE(cudaMalloc(&ptr, std::max<size_t>(n, 1) * sizeof(double)) == cudaSuccess);
-    REQUIRE(cudaMemcpy(ptr, host.data(), n * sizeof(double), cudaMemcpyHostToDevice) == cudaSuccess);
-  }
-  ~Dev() { cudaFree(ptr); }
-  Dev(const Dev&) = delete;
-};
 
 std::vector<double> Download(const double* ptr, size_t n) {
   std::vector<double> host(n);
@@ -270,11 +260,11 @@ void RunDES(const DESCase& c, unsigned seed) {
 
   auto& gradient = flowNodes->GetGradient_Primitive();
   const size_t gradLd = gradient.rows() * nDim;
-  Dev dPrim(std::vector<double>(primitives, primitives + nPoint * nPrim));
-  Dev dGrad(std::vector<double>(gradient.data(), gradient.data() + nPoint * gradLd));
+  DeviceCopy dPrim(std::vector<double>(primitives, primitives + nPoint * nPrim));
+  DeviceCopy dGrad(std::vector<double>(gradient.data(), gradient.data() + nPoint * gradLd));
   sa_gpu::FlowInputs flow;
-  flow.primitives = {dPrim.ptr, nPrim};
-  flow.gradPrim = {dGrad.ptr, gradLd, nDim};
+  flow.primitives = {dPrim.get(), nPrim};
+  flow.gradPrim = {dGrad.get(), gradLd, nDim};
   device.ComputeVorticityStrain(flow);
   device.ComputeDESLengthScale(flow);
 
@@ -344,10 +334,10 @@ void RunDES(const DESCase& c, unsigned seed) {
   auto source = [&](sa_gpu::CTurbSADevice& d) {
     d.UploadSolution(nuTilde.data());
     d.ComputeVorticityStrain(flow);
-    Dev residual(std::vector<double>(nPoint, 0.0));
-    ef_device::AssemblyTargets targets{residual.ptr, nullptr, nullptr, nullptr, 0, 0};
+    DeviceCopy residual(std::vector<double>(nPoint, 0.0));
+    ef_device::AssemblyTargets targets{residual.get(), nullptr, nullptr, nullptr, 0, 0};
     d.ComputeSourceResidual(flow, false, targets);
-    return Download(residual.ptr, nPoint);
+    return Download(residual.get(), nPoint);
   };
   const auto withDES = source(device), smooth = source(reference);
   CHECK(std::memcmp(withDES.data(), smooth.data(), nPoint * sizeof(double)) == 0);
@@ -420,11 +410,11 @@ void RunRoe(unsigned nDim, const std::string& kind, unsigned seed) {
 
   auto& gradient = nodes->GetGradient_Primitive();
   const size_t gradLd = gradient.rows() * nDim;
-  Dev dSol(std::vector<double>(nodes->GetSolution().data(), nodes->GetSolution().data() + nPoint * nVar));
-  Dev dPrim(std::vector<double>(primitives, primitives + nPoint * nPrim));
-  Dev dGrad(std::vector<double>(gradient.data(), gradient.data() + nPoint * gradLd));
-  state.ComputeVorticityStrain(dGrad.ptr, gradLd);
-  state.ComputeRoeDissipation(dSol.ptr, dPrim.ptr, dGrad.ptr, gradLd);
+  DeviceCopy dSol(std::vector<double>(nodes->GetSolution().data(), nodes->GetSolution().data() + nPoint * nVar));
+  DeviceCopy dPrim(std::vector<double>(primitives, primitives + nPoint * nPrim));
+  DeviceCopy dGrad(std::vector<double>(gradient.data(), gradient.data() + nPoint * gradLd));
+  state.ComputeVorticityStrain(dGrad.get(), gradLd);
+  state.ComputeRoeDissipation(dSol.get(), dPrim.get(), dGrad.get(), gradLd);
 
   size_t nonFinite = 0;
   const double worst = Difference(Download(state.RoeDissipation(), nPoint), hostDissipation, &nonFinite);
@@ -447,11 +437,11 @@ void RunRoe(unsigned nDim, const std::string& kind, unsigned seed) {
 
   /*--- Without a gradient (before the first one) it counts as zero. ---*/
   state.ComputeVorticityStrain(nullptr, 0);
-  state.ComputeRoeDissipation(dSol.ptr, dPrim.ptr, nullptr, 0);
-  Dev dZero(std::vector<double>(nPoint * gradLd, 0.0));
+  state.ComputeRoeDissipation(dSol.get(), dPrim.get(), nullptr, 0);
+  DeviceCopy dZero(std::vector<double>(nPoint * gradLd, 0.0));
   const auto without = Download(state.RoeDissipation(), nPoint);
-  state.ComputeVorticityStrain(dZero.ptr, gradLd);
-  state.ComputeRoeDissipation(dSol.ptr, dPrim.ptr, dZero.ptr, gradLd);
+  state.ComputeVorticityStrain(dZero.get(), gradLd);
+  state.ComputeRoeDissipation(dSol.get(), dPrim.get(), dZero.get(), gradLd);
   CHECK(std::memcmp(without.data(), Download(state.RoeDissipation(), nPoint).data(), nPoint * sizeof(double)) == 0);
 
   std::cout << std::scientific << std::setprecision(2) << "Roe " << kind << " " << nDim << "D: dissipation " << worst

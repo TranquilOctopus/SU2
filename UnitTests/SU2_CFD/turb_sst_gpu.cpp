@@ -59,6 +59,7 @@
 #include "../../SU2_CFD/include/variables/CNSVariable.hpp"
 #include "../../SU2_CFD/include/variables/CIncNSVariable.hpp"
 #include "../../SU2_CFD/include/variables/CTurbSSTVariable.hpp"
+#include "device_copy.hpp"
 
 /*============================================================================================================
  * The SST model on the device (CTurbSSTDevice, CScalarTurbDevice<2>) against the code of the host.
@@ -84,32 +85,6 @@ constexpr double kLimiterTolerance = 1e-13;
 constexpr unsigned NV = 2;
 
 using Indices = CEulerVariable::CIndices<unsigned short>;
-
-template <class T>
-class DeviceCopy {
-  T* ptr_ = nullptr;
-  size_t n_ = 0;
-
- public:
-  explicit DeviceCopy(const std::vector<T>& host) : n_(host.size()) {
-    REQUIRE(cudaMalloc(&ptr_, std::max<size_t>(1, n_) * sizeof(T)) == cudaSuccess);
-    REQUIRE(cudaMemcpy(ptr_, host.data(), n_ * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
-  }
-  DeviceCopy(const T* host, size_t n) : DeviceCopy(std::vector<T>(host, host + n)) {}
-  ~DeviceCopy() { cudaFree(ptr_); }
-  DeviceCopy(const DeviceCopy&) = delete;
-  DeviceCopy& operator=(const DeviceCopy&) = delete;
-  T* get() const { return ptr_; }
-  void Set(const std::vector<T>& host) {
-    REQUIRE(host.size() == n_);
-    REQUIRE(cudaMemcpy(ptr_, host.data(), n_ * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
-  }
-  std::vector<T> Download() const {
-    std::vector<T> host(n_);
-    REQUIRE(cudaMemcpy(host.data(), ptr_, n_ * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
-    return host;
-  }
-};
 
 std::vector<double> DownloadArray(const double* device, size_t n) {
   std::vector<double> host(n);
