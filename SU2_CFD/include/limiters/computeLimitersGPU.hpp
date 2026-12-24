@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "../../../Common/include/containers/CDeviceMirror.hpp"
@@ -131,7 +132,7 @@ namespace detail {
 
 /*!
  * @brief The limiter of one kind of any field that is on the device: "preprocess" on the host, then the kernel. The
- *        flow primitives (RunKind) and the scalar fields of the turbulence models (the solution of SA) use it.
+ *        flow primitives (ComputeLimiters) and the scalar fields of the turbulence models (the solution of SA) use it.
  * @param[in] field - Device array, one row of length fieldLd per point (all points).
  * @param[in] gradient - Device array, one row of length gradLd (variables stored times nDim) per point.
  * @param[out] limiter - Device array, one row of length limiterLd per point.
@@ -177,15 +178,28 @@ void RunKindOnField(CGeometry& geometry, const CGeometryDevice& device, const CC
                              varBegin, varEnd);
 }
 
-/*! @brief The limiter of one kind of the primitives: the mirrors of the flow data, then RunKindOnField. */
-template <LIMITER Kind>
-void RunKind(CFlowDeviceData& data, CGeometry& geometry, const CGeometryDevice& device, const CConfig& config,
-             su2double umusclKappa, const su2double* gradient, size_t nPrimVar, size_t nVarStore, size_t nVarLim,
-             size_t limiterLd) {
-  size_t bytesDown = 0;
-  RunKindOnField<Kind>(geometry, device, config, umusclKappa, data.primitives.DeviceRead(), nPrimVar, gradient,
-                       nVarStore * device.GetnDim(), data.limiter.DeviceWrite(), limiterLd, nVarLim, &bytesDown);
-  if (bytesDown > 0) data.AddTransfer(0, bytesDown, 0, 1);
+/*! @brief Calls f(std::integral_constant<LIMITER, kind>) after checking that the GPU has this limiter and size. */
+template <class F>
+void DispatchKind(LIMITER kind, size_t nVarLim, F&& f) {
+  if (nVarLim > LIMITER_MAX_NVAR) {
+    SU2_MPI::Error("Number of variables is too large for the limiters on the GPU, increase LIMITER_MAX_NVAR.",
+                   CURRENT_FUNCTION);
+  }
+  switch (kind) {
+#define SU2_LIMITER_CASE(KIND)                  \
+  case KIND:                                    \
+    f(std::integral_constant<LIMITER, KIND>{}); \
+    break;
+    SU2_LIMITER_CASE(LIMITER::BARTH_JESPERSEN)
+    SU2_LIMITER_CASE(LIMITER::VENKATAKRISHNAN)
+    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R3)
+    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R4)
+    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R5)
+    SU2_LIMITER_CASE(LIMITER::VENKATAKRISHNAN_WANG)
+#undef SU2_LIMITER_CASE
+    default:
+      SU2_MPI::Error("This limiter is not available on the GPU.", CURRENT_FUNCTION);
+  }
 }
 
 }  // namespace detail
@@ -204,26 +218,10 @@ void RunKind(CFlowDeviceData& data, CGeometry& geometry, const CGeometryDevice& 
 inline void ComputeFieldLimiter(CGeometry& geometry, const CGeometryDevice& device, const CConfig& config, LIMITER kind,
                                 su2double umusclKappa, const su2double* field, size_t fieldLd, const su2double* gradient,
                                 size_t gradLd, su2double* limiter, size_t limiterLd, size_t nVarLim) {
-  if (nVarLim > LIMITER_MAX_NVAR) {
-    SU2_MPI::Error("Number of variables is too large for the limiters on the GPU, increase LIMITER_MAX_NVAR.",
-                   CURRENT_FUNCTION);
-  }
-  switch (kind) {
-#define SU2_LIMITER_CASE(KIND)                                                                                 \
-  case KIND:                                                                                                   \
-    detail::RunKindOnField<KIND>(geometry, device, config, umusclKappa, field, fieldLd, gradient, gradLd,      \
-                                 limiter, limiterLd, nVarLim);                                                 \
-    break;
-    SU2_LIMITER_CASE(LIMITER::BARTH_JESPERSEN)
-    SU2_LIMITER_CASE(LIMITER::VENKATAKRISHNAN)
-    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R3)
-    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R4)
-    SU2_LIMITER_CASE(LIMITER::NISHIKAWA_R5)
-    SU2_LIMITER_CASE(LIMITER::VENKATAKRISHNAN_WANG)
-#undef SU2_LIMITER_CASE
-    default:
-      SU2_MPI::Error("This limiter is not available on the GPU.", CURRENT_FUNCTION);
-  }
+  detail::DispatchKind(kind, nVarLim, [&](auto k) {
+    detail::RunKindOnField<decltype(k)::value>(geometry, device, config, umusclKappa, field, fieldLd, gradient, gradLd,
+                                               limiter, limiterLd, nVarLim);
+  });
   device.GetHalo().Exchange(limiter, limiterLd, nVarLim);
 }
 
@@ -267,11 +265,6 @@ inline void ComputeLimiters(CFlowDeviceData& data, CGeometry& geometry, const CG
                             bool& firstCall) {
   const size_t nPoint = device.GetnPoint(), nDim = device.GetnDim();
 
-  if (nVarLim > LIMITER_MAX_NVAR) {
-    SU2_MPI::Error("Number of variables is too large for the limiters on the GPU, increase LIMITER_MAX_NVAR.",
-                   CURRENT_FUNCTION);
-  }
-
   auto& prim = data.primitives;
   /*--- The gradient that the CPU limiter reads is the reconstruction gradient, which the variables of the flow solvers
    * alias to the viscous gradient when the same method is used for both (CFlowVariable): then there is one host
@@ -298,34 +291,13 @@ inline void ComputeLimiters(CFlowDeviceData& data, CGeometry& geometry, const CG
   grad.ToDevice();
   const su2double* gradDevice = grad.DeviceRead();
 
-  switch (kind) {
-    case LIMITER::BARTH_JESPERSEN:
-      detail::RunKind<LIMITER::BARTH_JESPERSEN>(data, geometry, device, config, umusclKappa, gradDevice, nPrimVar,
-                                                nVarStore, nVarLim, limiterLd);
-      break;
-    case LIMITER::VENKATAKRISHNAN:
-      detail::RunKind<LIMITER::VENKATAKRISHNAN>(data, geometry, device, config, umusclKappa, gradDevice, nPrimVar,
-                                                nVarStore, nVarLim, limiterLd);
-      break;
-    case LIMITER::NISHIKAWA_R3:
-      detail::RunKind<LIMITER::NISHIKAWA_R3>(data, geometry, device, config, umusclKappa, gradDevice, nPrimVar,
-                                             nVarStore, nVarLim, limiterLd);
-      break;
-    case LIMITER::NISHIKAWA_R4:
-      detail::RunKind<LIMITER::NISHIKAWA_R4>(data, geometry, device, config, umusclKappa, gradDevice, nPrimVar,
-                                             nVarStore, nVarLim, limiterLd);
-      break;
-    case LIMITER::NISHIKAWA_R5:
-      detail::RunKind<LIMITER::NISHIKAWA_R5>(data, geometry, device, config, umusclKappa, gradDevice, nPrimVar,
-                                             nVarStore, nVarLim, limiterLd);
-      break;
-    case LIMITER::VENKATAKRISHNAN_WANG:
-      detail::RunKind<LIMITER::VENKATAKRISHNAN_WANG>(data, geometry, device, config, umusclKappa, gradDevice,
-                                                     nPrimVar, nVarStore, nVarLim, limiterLd);
-      break;
-    default:
-      SU2_MPI::Error("This limiter is not available on the GPU.", CURRENT_FUNCTION);
-  }
+  size_t bytesDown = 0;
+  detail::DispatchKind(kind, nVarLim, [&](auto k) {
+    detail::RunKindOnField<decltype(k)::value>(geometry, device, config, umusclKappa, prim.DeviceRead(), nPrimVar,
+                                               gradDevice, nVarStore * nDim, limiter.DeviceWrite(), limiterLd, nVarLim,
+                                               &bytesDown);
+  });
+  if (bytesDown > 0) data.AddTransfer(0, bytesDown, 0, 1);
 
   /*--- The halo rows from the owners, the same values as the CPU communication gives. ---*/
   auto& halo = device.GetHalo();

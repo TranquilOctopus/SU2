@@ -34,6 +34,7 @@
 #ifdef SU2_ENABLE_GEOMETRY_DEVICE
 
 #include <cstddef>
+#include <string>
 #include <vector>
 
 #include "../../../Common/include/containers/CDeviceMirror.hpp"
@@ -80,6 +81,56 @@ void CorrectGradientsSymmetry(const CGeometryDevice& geometry, size_t nDim, su2d
                               size_t varBegin, size_t varEnd, int idxVel);
 
 /*!
+ * @brief Attach the mirrors of the primitives and of one of the gradients (which) of a flow gradient, if they are not.
+ * @param[in] prefix - Of the names of the mirrors in the transfer report.
+ */
+inline void AttachGradientMirrors(CFlowDeviceData& data, const CGeometryDevice& geometry,
+                                  const su2double* hostPrimitives, size_t nPrimVar, su2double* hostGradient,
+                                  size_t nVarStore, int which, const std::string& prefix, bool& firstCall) {
+  const size_t nPoint = geometry.GetnPoint(), nDim = geometry.GetnDim();
+  auto& prim = data.primitives;
+  auto& grad = data.gradient[which];
+  firstCall = false;
+
+  if (!prim.IsAttached() || prim.HostData() != hostPrimitives) {
+    data.Attach(prim, const_cast<su2double*>(hostPrimitives), nPoint * nPrimVar, prefix + "primitives");
+    firstCall = true;
+  }
+  /*--- All the points: the halo rows are filled on the device by the halo exchange of the gradient. ---*/
+  if (!grad.IsAttached() || grad.HostData() != hostGradient) {
+    data.Attach(grad, hostGradient, nPoint * nVarStore * nDim,
+                prefix + (which ? "reconstruction gradient" : "gradient"));
+    firstCall = true;
+  }
+}
+
+/*!
+ * @brief What follows the computation of a flow gradient at the domain points: the halo rows from the owners (the same
+ *        values as the CPU communication gives; the pitch is the row of the container, the width the variables that are
+ *        computed, what the CPU sends for the gradient), and the download of those variables.
+ */
+inline void ExchangeAndDownloadGradient(CFlowDeviceData& data, const CGeometryDevice& geometry, int which,
+                                        size_t nVarStore, size_t nVarGrad) {
+  const size_t nDim = geometry.GetnDim();
+  auto& grad = data.gradient[which];
+
+  auto& halo = geometry.GetHalo();
+  const size_t up0 = halo.BytesUploaded(), down0 = halo.BytesDownloaded();
+  const size_t nUp0 = halo.NumUploads(), nDown0 = halo.NumDownloads();
+  halo.Exchange(grad.DeviceData(), nVarStore * nDim, nVarGrad * nDim);
+  data.AddHaloTraffic(halo.BytesUploaded() - up0, halo.BytesDownloaded() - down0, halo.NumUploads() - nUp0,
+                      halo.NumDownloads() - nDown0);
+
+  grad.DeviceModified();
+  if (data.deferHostCopies) return;
+  if (nVarStore == nVarGrad) {
+    grad.ToHost();
+  } else {
+    grad.ToHostRowPrefix(nVarGrad * nDim, nVarStore * nDim);
+  }
+}
+
+/*!
  * @brief Run the first and second parts of the Green-Gauss gradient of the primitive variables on the GPU
  *        (volume and boundary contributions, then the symmetry and Euler wall corrections).
  * @details Launches the kernels, fills the halo rows of the gradient on the device with the values of the owner
@@ -116,22 +167,10 @@ inline void ComputeGradientsGreenGauss(CFlowDeviceData& data, const CGeometryDev
                                        const std::vector<char>& markerSkipped, const su2double* hostPrimitives,
                                        size_t nPrimVar, su2double* hostGradient, size_t nVarStore,
                                        size_t nVarGrad, int idxVel, int which, bool& firstCall) {
-  const size_t nPoint = geometry.GetnPoint(), nDim = geometry.GetnDim();
-
+  const size_t nDim = geometry.GetnDim();
+  AttachGradientMirrors(data, geometry, hostPrimitives, nPrimVar, hostGradient, nVarStore, which, "GG ", firstCall);
   auto& prim = data.primitives;
   auto& grad = data.gradient[which];
-  firstCall = false;
-
-  if (!prim.IsAttached() || prim.HostData() != hostPrimitives) {
-    data.Attach(prim, const_cast<su2double*>(hostPrimitives), nPoint * nPrimVar, "GG primitives");
-    firstCall = true;
-  }
-  /*--- All the points: the halo rows are filled on the device by the halo exchange below. ---*/
-  if (!grad.IsAttached() || grad.HostData() != hostGradient) {
-    data.Attach(grad, hostGradient, nPoint * nVarStore * nDim,
-                which ? "GG reconstruction gradient" : "GG gradient");
-    firstCall = true;
-  }
 
   data.useMarker.resize(markerSkipped.size());
   for (size_t i = 0; i < markerSkipped.size(); ++i) data.useMarker[i] = !markerSkipped[i];
@@ -144,22 +183,7 @@ inline void ComputeGradientsGreenGauss(CFlowDeviceData& data, const CGeometryDev
                           data.useMarker);
   CorrectGradientsSymmetry(geometry, nDim, grad.DeviceWrite(), nVarStore, 0, nVarGrad, idxVel);
 
-  /*--- The halo rows from the owners, the same values as the CPU communication gives. The pitch is the row of the
-   * container, the width the variables that are computed (what the CPU sends for the gradient). ---*/
-  auto& halo = geometry.GetHalo();
-  const size_t up0 = halo.BytesUploaded(), down0 = halo.BytesDownloaded();
-  const size_t nUp0 = halo.NumUploads(), nDown0 = halo.NumDownloads();
-  halo.Exchange(grad.DeviceData(), nVarStore * nDim, nVarGrad * nDim);
-  data.AddHaloTraffic(halo.BytesUploaded() - up0, halo.BytesDownloaded() - down0, halo.NumUploads() - nUp0,
-                      halo.NumDownloads() - nDown0);
-
-  grad.DeviceModified();
-  if (data.deferHostCopies) return;
-  if (nVarStore == nVarGrad) {
-    grad.ToHost();
-  } else {
-    grad.ToHostRowPrefix(nVarGrad * nDim, nVarStore * nDim);
-  }
+  ExchangeAndDownloadGradient(data, geometry, which, nVarStore, nVarGrad);
 }
 
 }  // namespace gg_gpu

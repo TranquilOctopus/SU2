@@ -530,7 +530,7 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_GG_Device(CGeometry* geomet
    * thread. The barriers of the macros make the host data visible to it, and its results to all the threads. ---*/
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
-    if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
+    auto& data = FlowDeviceData(config);
 
     /*--- Same selection of markers as in the CPU implementation. ---*/
     std::vector<char> skipped(geometry->GetnMarker());
@@ -542,7 +542,7 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_GG_Device(CGeometry* geomet
     bool firstCall = false;
     /*--- The gradient container may store more variables per point than are computed here (nPrimVarGrad
      * of the solver can be smaller than that of the container), its row length is gradient.rows(). ---*/
-    gg_gpu::ComputeGradientsGreenGauss(*deviceData, device, skipped, primitives.data(), primitives.cols(),
+    gg_gpu::ComputeGradientsGreenGauss(data, device, skipped, primitives.data(), primitives.cols(),
                                        gradient.data(), gradient.rows(), nPrimVarGrad, prim_idx.Velocity(), reconstruction ? 1 : 0, firstCall);
     if (firstCall && rank == MASTER_NODE) {
       std::cout << "CUDA_OFFLOAD: the Green-Gauss gradient of the primitive variables is computed on the GPU"
@@ -606,10 +606,10 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Gradient_LS_Device(CGeometry* geomet
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
-    if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
+    auto& data = FlowDeviceData(config);
 
     bool firstCall = false;
-    ls_gpu::ComputeGradientsLeastSquares(*deviceData, device, weighted, primitives.data(), primitives.cols(),
+    ls_gpu::ComputeGradientsLeastSquares(data, device, weighted, primitives.data(), primitives.cols(),
                                          gradient.data(), gradient.rows(), nPrimVarGrad, prim_idx.Velocity(),
                                          reconstruction ? 1 : 0, firstCall);
     if (firstCall && rank == MASTER_NODE) {
@@ -662,10 +662,10 @@ void CFVMFlowSolverBase<V, R>::SetPrimitive_Limiter_Device(CGeometry* geometry, 
 
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     const auto& device = geometry->GetDevice(config);
-    if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
+    auto& data = FlowDeviceData(config);
 
     bool firstCall = false;
-    lim_gpu::ComputeLimiters(*deviceData, *geometry, device, *config, kindLimiter, umusclKappa, primitives.data(),
+    lim_gpu::ComputeLimiters(data, *geometry, device, *config, kindLimiter, umusclKappa, primitives.data(),
                              primitives.cols(), gradient.data(), gradient.rows(), nPrimVarGrad, limiter.data(),
                              limiter.cols(), firstCall);
     if (firstCall && rank == MASTER_NODE) {
@@ -2176,8 +2176,7 @@ void CFVMFlowSolverBase<V, R>::InitDeviceState(const CGeometry* geometry, CConfi
     SU2_MPI::Error("CUDA_OFFLOAD= (FLUXES): the device flow state is created by the preprocessing of the solver, "
                    "which has not run.", CURRENT_FUNCTION);
   }
-  if (!deviceData) { deviceData.reset(new CFlowDeviceData); deviceData->deferHostCopies = UseDeviceTurbulence(config); }
-  auto& d = *deviceData;
+  auto& d = FlowDeviceData(config);
   const auto& geomDevice = geometry->GetDevice(config);
 
   /*--- Mirrors of the flow state: device master, the host copies are brought back by rows or lazily. ---*/

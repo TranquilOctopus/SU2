@@ -61,6 +61,15 @@ class CFVMFlowSolverBase : public CSolver {
    * the nodes are deleted: the destructor of this class resets the pointer first thing. */
   std::unique_ptr<CFlowDeviceData> deviceData;
 
+  /*!< \brief The mirrors, created on first use. */
+  CFlowDeviceData& FlowDeviceData(const CConfig* config) {
+    if (!deviceData) {
+      deviceData.reset(new CFlowDeviceData);
+      deviceData->deferHostCopies = UseDeviceTurbulence(config);
+    }
+    return *deviceData;
+  }
+
   /*!< \brief Totals at the last ReportDeviceTransfers (CUDA_OFFLOAD_VERBOSE). */
   size_t reportedBytesUp = 0, reportedBytesDown = 0, reportedNumUp = 0, reportedNumDown = 0;
   size_t reportedHaloUp = 0, reportedHaloDown = 0;

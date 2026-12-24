@@ -89,20 +89,11 @@ void ComputeLeastSquaresDomain(const CGeometryDevice& geometry, size_t nDim, boo
 inline void ComputeGradientsLeastSquares(CFlowDeviceData& data, const CGeometryDevice& geometry, bool weighted,
                                          const su2double* hostPrimitives, size_t nPrimVar, su2double* hostGradient,
                                          size_t nVarStore, size_t nVarGrad, int idxVel, int which, bool& firstCall) {
-  const size_t nPoint = geometry.GetnPoint(), nDim = geometry.GetnDim();
-
+  const size_t nDim = geometry.GetnDim();
+  gg_gpu::AttachGradientMirrors(data, geometry, hostPrimitives, nPrimVar, hostGradient, nVarStore, which, "",
+                                firstCall);
   auto& prim = data.primitives;
   auto& grad = data.gradient[which];
-  firstCall = false;
-
-  if (!prim.IsAttached() || prim.HostData() != hostPrimitives) {
-    data.Attach(prim, const_cast<su2double*>(hostPrimitives), nPoint * nPrimVar, "primitives");
-    firstCall = true;
-  }
-  if (!grad.IsAttached() || grad.HostData() != hostGradient) {
-    data.Attach(grad, hostGradient, nPoint * nVarStore * nDim, which ? "reconstruction gradient" : "gradient");
-    firstCall = true;
-  }
 
   prim.ToDevice();
 
@@ -110,20 +101,7 @@ inline void ComputeGradientsLeastSquares(CFlowDeviceData& data, const CGeometryD
                             nVarGrad);
   gg_gpu::CorrectGradientsSymmetry(geometry, nDim, grad.DeviceWrite(), nVarStore, 0, nVarGrad, idxVel);
 
-  auto& halo = geometry.GetHalo();
-  const size_t up0 = halo.BytesUploaded(), down0 = halo.BytesDownloaded();
-  const size_t nUp0 = halo.NumUploads(), nDown0 = halo.NumDownloads();
-  halo.Exchange(grad.DeviceData(), nVarStore * nDim, nVarGrad * nDim);
-  data.AddHaloTraffic(halo.BytesUploaded() - up0, halo.BytesDownloaded() - down0, halo.NumUploads() - nUp0,
-                      halo.NumDownloads() - nDown0);
-
-  grad.DeviceModified();
-  if (data.deferHostCopies) return;
-  if (nVarStore == nVarGrad) {
-    grad.ToHost();
-  } else {
-    grad.ToHostRowPrefix(nVarGrad * nDim, nVarStore * nDim);
-  }
+  gg_gpu::ExchangeAndDownloadGradient(data, geometry, which, nVarStore, nVarGrad);
 }
 
 /*!
